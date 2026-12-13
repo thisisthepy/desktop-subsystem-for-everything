@@ -27,16 +27,21 @@ DSX는 설계 단계입니다. 아직 나온 릴리스가 없습니다.
 
 <table>
   <tr>
-    <td align="center" width="33%"><img src="../../.github/assets/dsl-logo.svg" width="80" height="80" alt="DSL 로고"><br><b>DSL</b><br>Desktop Subsystem for Linux<br><sub>Linux 배포판, 기본은 Ubuntu Server</sub></td>
-    <td align="center" width="33%"><img src="../../.github/assets/dsw-logo.svg" width="80" height="80" alt="DSW 로고"><br><b>DSW</b><br><sub>Microsoft Windows용 앱 실행</sub></td>
-    <td align="center" width="33%"><img src="../../.github/assets/dsg-logo.svg" width="80" height="80" alt="DSG 로고"><br><b>DSG</b><br><sub>macOS와 iOS용 앱 실행</sub></td>
+    <td align="center"><img src="../../.github/assets/dsl-logo.svg" width="80" height="80" alt="DSL 로고"><br><b>DSL</b><br>Desktop Subsystem for Linux<br><sub>Linux&nbsp;배포판,&nbsp;기본은&nbsp;Ubuntu&nbsp;Server</sub></td>
+    <td align="center"><img src="../../.github/assets/dsw-logo.svg" width="80" height="80" alt="DSW 로고"><br><b>DSW</b><br>Windmill<br><sub>Microsoft&nbsp;Windows용&nbsp;앱&nbsp;실행</sub></td>
+    <td align="center"><img src="../../.github/assets/dsg-logo.svg" width="80" height="80" alt="DSG 로고"><br><b>DSG</b><br>Galápagos<br><sub>macOS와&nbsp;iOS용&nbsp;앱&nbsp;실행</sub></td>
   </tr>
   <tr>
-    <td align="center"><sub>호스트: Windows, macOS, Linux, Android</sub></td>
-    <td align="center"><sub>호스트: Windows, macOS, Linux</sub></td>
-    <td align="center"><sub>호스트: Windows, macOS, Linux</sub></td>
+    <td align="center"><sub>호스트:&nbsp;Windows,&nbsp;macOS,&nbsp;Linux,&nbsp;Android</sub></td>
+    <td align="center"><sub>호스트:&nbsp;Windows,&nbsp;macOS,&nbsp;Linux</sub></td>
+    <td align="center"><sub>호스트:&nbsp;Windows,&nbsp;macOS,&nbsp;Linux</sub></td>
   </tr>
 </table>
+
+- **Windmill**: 풍차의 날개는 창틀처럼 생겼고 돌아갑니다. Windows 앱이 다른 운영체제 위에서
+  돌아간다는 뜻입니다.
+- **Galápagos**: macOS의 커널 쪽 이름 Darwin은 찰스 다윈에서 왔고, 갈라파고스는 다윈이 진화를
+  관찰한 섬들입니다. 따로 떨어진 섬처럼 앱마다 자기 칸에서 돕니다.
 
 Android 앱은 형제 프로젝트인
 [Desktop Subsystem for Android (DSA)](https://github.com/thisisthepy/desktop-subsystem-for-android)에서
@@ -68,7 +73,18 @@ Android 앱은 형제 프로젝트인
   메뉴, 작업 표시줄 미리 보기 같은 기능입니다. 게스트 바탕화면을 두 번째 화면으로 띄울 수도
   있습니다.
 
-## DSW 버전 지원
+## 버전 지원
+
+### DSL
+
+DSL은 커널을 직접 싣고, 그 위에서 배포판의 사용자 영역을 돌립니다. 기본 배포판인 Ubuntu
+Server는 24.04 LTS부터 지원하고, Canonical의 표준 지원이 끝난 LTS는 목록에서 빠집니다.
+
+<p align="center">
+  <img src="../../.github/assets/dsl-support.svg" alt="DSL은 Ubuntu Server 24.04 LTS와 26.04 LTS를 지원합니다" width="860">
+</p>
+
+### DSW
 
 DSW는 자기가 돌릴 Windows 빌드를 정하고, 커널 패치를 그 빌드에 맞춥니다.
 
@@ -78,6 +94,35 @@ DSW는 자기가 돌릴 Windows 빌드를 정하고, 커널 패치를 그 빌드
 
 DSW는 Windows를 싣지 않습니다. 사용자가 DSW를 통해 Microsoft에서 받고, Windows 라이선스와
 정품 인증은 사용자 몫입니다.
+
+### DSG
+
+DSG는 고정된 XNU 판에 패치를 적용하고, 그 판에 맞는 macOS 사용자 영역을 돌립니다.
+
+<p align="center">
+  <img src="../../.github/assets/dsg-support.svg" alt="DSG는 macOS 26을 지원합니다" width="860">
+</p>
+
+## 기여
+
+DSX는 아직 초기이고 안정화 중이라, 고칠 방법을 몰라도 알려 주시는 것 하나하나가 큰 도움이
+됩니다.
+
+<p>
+  <a href="https://github.com/thisisthepy/desktop-subsystem-for-everything/issues/new"><img alt="이슈 올리기" src="https://img.shields.io/badge/GitHub-%EC%9D%B4%EC%8A%88%20%EC%98%AC%EB%A6%AC%EA%B8%B0-24292f?logo=github&amp;logoColor=white"></a>
+  <a href="https://discord.gg/MtpQnR4eQQ"><img alt="Discord 참여하기" src="https://img.shields.io/badge/Discord-%EC%B0%B8%EC%97%AC%ED%95%98%EA%B8%B0-5865F2?logo=discord&amp;logoColor=white"></a>
+</p>
+
+- **버그를 찾았거나 아이디어가 있나요?** [이슈를 올려 주세요](https://github.com/thisisthepy/desktop-subsystem-for-everything/issues/new). 무엇을
+  했고 어떻게 되었는지와 함께 서브시스템(DSL, DSW, DSG), 호스트 운영체제와 그 버전, 게스트
+  버전을 적어 주세요.
+- **먼저 물어보거나 이야기 나누고 싶나요?** [Discord](https://discord.gg/MtpQnR4eQQ)에 남겨 주세요. 궁금한
+  점, 돌려 보려는 앱, 써 본 소감 모두 반갑습니다.
+- **변경을 보내 주시나요?** 작업은 `develop` 브랜치에서 하고, 릴리스는 `preview`에서
+  준비하며, `main`은 게시된 코드를 보여 줍니다.
+  버그 수정 풀 리퀘스트는 `preview`로, 새 기능은 `develop`으로 열어 주세요. 커밋 하나에 논리적 변경 하나, 동작 변경마다
+  테스트 하나를 둡니다. 생성된 프로토콜 코드는 손으로 고치지 않습니다. 글에 em 대시를 쓰지
+  말아 주세요. 저장소 검사가 거부합니다.
 
 ## 라이선스
 

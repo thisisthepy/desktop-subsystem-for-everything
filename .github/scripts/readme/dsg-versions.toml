@@ -1,0 +1,13 @@
+# The macOS version whose user space DSG runs.
+#
+# DSG patches XNU at one pinned release and runs the matching macOS user space, so this
+# file lists one version. Update it when DSG moves to a newer version, then run:
+#
+#   uv run .github/scripts/readme/version-timeline.py dsg
+#
+# label: the version as the README shows it.
+# released: the version's release date.
+
+[[version]]
+label = "macOS 26"
+released = 2025-09-15

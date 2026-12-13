@@ -29,16 +29,22 @@ DSX is in design. Nothing is released yet.
 
 <table>
   <tr>
-    <td align="center" width="33%"><img src=".github/assets/dsl-logo.svg" width="80" height="80" alt="DSL logo"><br><b>DSL</b><br>Desktop Subsystem for Linux<br><sub>Linux distributions, Ubuntu Server by default</sub></td>
-    <td align="center" width="33%"><img src=".github/assets/dsw-logo.svg" width="80" height="80" alt="DSW logo"><br><b>DSW</b><br><sub>runs apps built for Microsoft Windows</sub></td>
-    <td align="center" width="33%"><img src=".github/assets/dsg-logo.svg" width="80" height="80" alt="DSG logo"><br><b>DSG</b><br><sub>runs apps built for macOS and iOS</sub></td>
+    <td align="center"><img src=".github/assets/dsl-logo.svg" width="80" height="80" alt="DSL logo"><br><b>DSL</b><br>Desktop Subsystem for Linux<br><sub>Linux&nbsp;distributions,&nbsp;Ubuntu&nbsp;Server&nbsp;by&nbsp;default</sub></td>
+    <td align="center"><img src=".github/assets/dsw-logo.svg" width="80" height="80" alt="DSW logo"><br><b>DSW</b><br>Windmill<br><sub>runs&nbsp;apps&nbsp;built&nbsp;for&nbsp;Microsoft&nbsp;Windows</sub></td>
+    <td align="center"><img src=".github/assets/dsg-logo.svg" width="80" height="80" alt="DSG logo"><br><b>DSG</b><br>Galápagos<br><sub>runs&nbsp;apps&nbsp;built&nbsp;for&nbsp;macOS&nbsp;and&nbsp;iOS</sub></td>
   </tr>
   <tr>
-    <td align="center"><sub>hosts: Windows, macOS, Linux, Android</sub></td>
-    <td align="center"><sub>hosts: Windows, macOS, Linux</sub></td>
-    <td align="center"><sub>hosts: Windows, macOS, Linux</sub></td>
+    <td align="center"><sub>hosts:&nbsp;Windows,&nbsp;macOS,&nbsp;Linux,&nbsp;Android</sub></td>
+    <td align="center"><sub>hosts:&nbsp;Windows,&nbsp;macOS,&nbsp;Linux</sub></td>
+    <td align="center"><sub>hosts:&nbsp;Windows,&nbsp;macOS,&nbsp;Linux</sub></td>
   </tr>
 </table>
+
+- **Windmill**: a windmill's sails are shaped like window frames, and they turn: Windows
+  apps running on another system.
+- **Galápagos**: macOS's kernel side is called Darwin, after Charles Darwin, and the
+  Galápagos are the islands where he watched evolution. Like islands apart, each app runs in
+  its own compartment.
 
 Android apps run in the sibling project,
 [Desktop Subsystem for Android (DSA)](https://github.com/thisisthepy/desktop-subsystem-for-android).
@@ -71,7 +77,19 @@ carry ` (Sandbox)` after their names.
   layouts, the window menu and taskbar previews. The guest desktop can also appear as a
   second screen.
 
-## DSW version support
+## Version support
+
+### DSL
+
+DSL ships its own kernel and runs a distribution's user space on it. The default
+distribution, Ubuntu Server, is supported from 24.04 LTS on; an LTS leaves the list when
+Canonical ends its standard support.
+
+<p align="center">
+  <img src=".github/assets/dsl-support.svg" alt="DSL supports Ubuntu Server 24.04 LTS and 26.04 LTS" width="860">
+</p>
+
+### DSW
 
 DSW chooses the Windows build it runs and fits its kernel patches to that build.
 
@@ -81,6 +99,36 @@ DSW chooses the Windows build it runs and fits its kernel patches to that build.
 
 DSW does not ship Windows. You download it from Microsoft through DSW, and the Windows
 licence and activation are yours.
+
+### DSG
+
+DSG patches XNU at one pinned release and runs the matching macOS user space.
+
+<p align="center">
+  <img src=".github/assets/dsg-support.svg" alt="DSG supports macOS 26" width="860">
+</p>
+
+## Contributing
+
+DSX is young and still being stabilized, so every report helps, whether or not you have a
+fix in hand.
+
+<p>
+  <a href="https://github.com/thisisthepy/desktop-subsystem-for-everything/issues/new"><img alt="Open an issue" src="https://img.shields.io/badge/GitHub-open%20an%20issue-24292f?logo=github&amp;logoColor=white"></a>
+  <a href="https://discord.gg/MtpQnR4eQQ"><img alt="Join the Discord" src="https://img.shields.io/badge/Discord-join%20the%20chat-5865F2?logo=discord&amp;logoColor=white"></a>
+</p>
+
+- **Found a bug or have an idea?** [Open an issue](https://github.com/thisisthepy/desktop-subsystem-for-everything/issues/new). Say what you did and
+  what happened, with the subsystem (DSL, DSW or DSG), your host system and its version, and
+  the guest version.
+- **Want to ask first or just talk it through?** Come to the
+  [Discord](https://discord.gg/MtpQnR4eQQ). Questions, what you are trying to run, and early feedback are all
+  welcome there.
+- **Sending a change?** Work happens on the `develop` branch; releases are prepared on
+  `preview`, and `main` shows the published code.
+  Open bug fixes against `preview` and new features against `develop`, with one logical change per commit and a test for
+  every behaviour change. Generated protocol code is never edited by hand. Please do not use
+  em dashes in text: a repository check rejects them.
 
 ## License
 
