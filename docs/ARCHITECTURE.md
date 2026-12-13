@@ -4,6 +4,209 @@
 
 `dsx/`는 DSA 저장소와 이 저장소에 같은 내용으로 있다(INTENT D16). 이 저장소의 `dsx/`가 기준이다.
 
+## 구조 개요
+
+네 제품의 층을 같은 표 모양으로 적는다. 표에 없는 층은 아직 정하지 않은 것이다. 아래의 커널, fork, 샌드박스, 메모리 절은 DSA의 Windows 호스트를 기준으로 자세히 적는다.
+
+#### 설치와 계정 (DSA, DSX 모두)
+
+- 설치는 운영체제의 시스템 경로(Windows는 `Program Files`)에 한다. 사용자 경로에는 설치하지 않는다.
+- 호스트의 모든 사용자가 설치된 한 벌을 함께 쓴다.
+- 데이터는 사용자마다 따로 가진다.
+
+### DSA (Android 게스트)
+
+호스트: Windows, macOS, Linux, Android, WASM.
+
+| 층 | 구조 |
+| --- | --- |
+| 커널 | 진짜 Linux 커널(binder 포함), DSA 전용. Windows와 macOS에서는 커널 프로세스 하나(Windows는 `dsa-kernel.exe`). 커널 소스의 `arch/`만 새로 작성한다. Linux와 Android 호스트에서는 게스트 커널을 두고 대부분을 호스트 커널로 통과시킨다(검사는 게스트 커널, 실행은 호스트). WASM에서는 커널을 wasm으로 빌드한다 |
+| 사용자 영역 | bionic, ART, 프레임워크, 시스템 서비스를 진짜 그대로 쓴다. Android 프로세스마다 호스트 프로세스 하나 |
+| 시스템 콜 전달 | Windows: 프로세스마다 붙는 WHP 격리 칸. macOS: Hypervisor.framework 격리 칸. `syscall` 명령이 그대로 걸려 커널 프로세스로 가므로 앱 코드를 고치지 않는다. Linux와 Android: 통과 |
+| 앱 메모리 | 그 호스트 프로세스의 일반 메모리를 격리 칸에 연결한다. 호스트가 직접 관리한다 |
+| 파일 | 커널의 파일 시스템이 호스트 파일 위에서 호스트의 캐시를 쓴다. 캐시는 하나 |
+| HAL (소리, 카메라, 위치, 그래픽) | 호스트. 그래픽은 Vulkan API 원격, OpenGL ES는 그 위의 ANGLE. Linux와 Android 호스트는 GPU 장치를 통과시킨다 |
+| 창 | 앱마다 호스트 창 하나. 제목 표시줄은 호스트 창의 것으로 바꾼다. 앱 런처는 없다 |
+| Play 서비스 | 프로젝트가 싣지 않는다. 사용자 선택 |
+
+격리 칸은 Android도 커널도 품지 않는다. 하는 일은 앱 코드를 고치지 않고 돌리면서 시스템 콜을 빠짐없이 잡는 것뿐이다. x86에서 `syscall` 명령(2바이트)을 점프로 바꿔 쓰기 어려운 문제도 이것으로 피한다.
+
+### DSL (Linux 게스트)
+
+호스트: Windows, macOS, Linux, Android. 자세한 내용은 아래 DSL 절.
+
+| 층 | 구조 |
+| --- | --- |
+| 커널 | 진짜 Linux 커널, DSA와 따로 쓴다. Windows와 macOS에서는 DSA와 같은 커널 프로세스 구조. Linux와 Android 호스트에서는 게스트 커널 + 통과 |
+| 사용자 영역 | 배포판의 사용자 영역을 그대로 쓴다. 배포판 이미지에는 커널이 없다. 기본은 모든 호스트에서 Ubuntu Server. Windows, macOS, Linux 호스트의 배포판 추가 목록에서 Zorin OS(Core)를 추천하고, 다른 배포판도 추가할 수 있으며, 기본 배포판도 지울 수 있다 |
+| 시스템 콜 전달 | DSA와 같다 |
+| 앱 메모리 | DSA와 같다. VM 메모리 상한이 없다 |
+| 파일 | 호스트 파일을 가상 파일 시스템(9p) 없이 읽고 쓴다 |
+| 그래픽 | DSA와 같은 Vulkan 원격, OpenGL은 그 위 |
+| GPU 연산 (CUDA) | Windows: CUDA 드라이버 API 원격(`libcuda.so`를 DSL의 것으로 바꾸고 호스트의 `nvcuda.dll`을 부른다). dxg는 쓰지 않는다. Linux: `/dev/nvidia*` 통과. macOS: CUDA 없음 |
+| 창 | 게스트의 창 모양을 그대로 두고 호스트의 창 기능을 옮겨 붙인다 |
+| 터미널 | Windows Terminal에 등록한다 |
+
+### DSG (XNU 게스트, 내부 이름 Galápagos)
+
+호스트: Windows, macOS, Linux. iOS 앱도 DSG로 돈다.
+
+| 층 | 구조 |
+| --- | --- |
+| 커널 | 진짜 XNU를 커널 프로세스로 둔다. DSA와 같은 구조 |
+| 시스템 콜 전달 | 프로세스마다 격리 칸. BSD 시스템 콜과 Mach 트랩 모두 XNU가 처리한다. 호스트 시스템 콜로 번역하지 않는다 |
+| 앱 메모리 | DSA와 같다 |
+| 파일 | DSA와 같다. XNU의 파일 시스템이 호스트 파일 위에서 돈다 |
+| 창 | macOS 앱: 게스트의 창 모양을 그대로 두고 호스트의 창 기능을 옮겨 붙인다. iOS 앱: 시뮬레이터 화면 없이 앱이 바로 돌고, 제목 표시줄은 macOS 창 디자인에 통합한다. 모든 호스트에서 같은 디자인이다 |
+
+**DSG의 Metal:** darlinghq의 `indium`(Metal을 Vulkan 위에 구현, 0BSD)과 그 안의 AIR→SPIR-V 번역기 Iridium을 기반으로 하고, 그 위쪽 구현을 DSG가 쌓는다. 앱이 싣고 온 `metallib`를 번역해 호스트의 Vulkan으로 그린다. indium에 없는 기능(인자 버퍼 마무리, 레이 트레이싱, 함수 표, 메시 셰이더 등)은 DSG가 채운다.
+
+#### DSG의 프레임워크
+
+macOS 호스트에서는 Apple의 진짜 프레임워크를 쓴다. Windows와 Linux 호스트에서는 Apple 코드를 쓰지 않고, 앱이 기대하는 시스템을 다시 구현한다. Apple이 만든 코드는 사용자가 가져온 앱뿐이다. 앱은 Apple 프레임워크의 기호와 클래스 배치에 바로 묶여 있으므로, 다시 구현한 것은 API뿐 아니라 바이너리 수준에서 같아야 한다.
+
+**가져다 쓰는 층** (2026-12-13 확인):
+
+| 층 | 가져올 것 | 라이선스 |
+| --- | --- | --- |
+| 커널 | XNU | APSL 2.0 |
+| 로더, C 라이브러리 | `dyld`, `Libc`, `libpthread`, `libmalloc`, `Libsystem` | APSL 2.0 |
+| Objective-C 런타임 | `objc4` | APSL 2.0 |
+| 비동기 | `libdispatch` | Apache-2.0 |
+| Swift | Swift 런타임과 표준 라이브러리, swift-foundation | Apache-2.0 |
+| Foundation, CoreFoundation | swift-corelibs-foundation | Apache-2.0 |
+| 웹 | WebKit | 구성 요소마다 LGPL 또는 BSD |
+| 글꼴과 텍스트 바탕 | HarfBuzz, FreeType | MIT, FreeType 라이선스 |
+| 미디어 바탕 | FFmpeg (LGPL 빌드, GPL 부품 제외) | LGPL 2.1+ |
+| Metal | `indium`, Iridium | 0BSD |
+
+**직접 만드는 층:**
+
+| 층 | 참고 |
+| --- | --- |
+| UIKit | 쓸 만한 공개 구현이 없다 |
+| SwiftUI | 상태와 레이아웃은 OpenSwiftUI(MIT). 그리는 층은 DSG가 만든다 |
+| Core Animation | 레이어 트리를 호스트 합성기에 넘겨 그린다 |
+| CoreGraphics, CoreText | CoreText는 HarfBuzz와 FreeType 위에 |
+| AppKit | GNUstep 라이브러리(LGPL)를 참고한다 |
+| 오디오와 미디어 | CoreAudio, AVFoundation, VideoToolbox를 호스트 장치 위에 |
+| launchd와 시스템 서비스 | Apple이 공개한 launchd와 CoreFoundation은 2021년 판에서 멈췄으므로 직접 만든다 |
+| iOS 앱의 CPU | iOS 앱은 arm64뿐이므로 x86 호스트에서는 ARM 코드를 번역한다 |
+
+**UIKit과 iOS 앱:** UIKit은 DSG가 한 번 만들고, Windows와 Linux 호스트에서 같은 것을 쓴다. UIKit은 DSG의 macOS 사용자 영역 위에 놓이므로 호스트별 코드가 없다. UIKit과 AppKit은 Core Animation, CoreGraphics, CoreText를 함께 쓴다. 목표는 macOS의 iOS 지원 층과 같이 App Store용 실기기 앱을 그대로 돌리는 것이다. macOS 호스트에서는 Apple의 UIKit으로 iOS 앱을 돌린다. Apple 시뮬레이터는 쓰지 않는다. Xcode와 Apple SDK 약관이 Apple이 아닌 하드웨어에서 실행하거나 그렇게 하도록 돕는 것을 금지하기 때문이다(2.5, 2.7조).
+
+iCloud, App Store, 푸시처럼 Apple 서버에 묶인 기능은 제공하지 않는다. 앱은 암호가 풀린 IPA여야 한다.
+
+**APSL 코드 다루기:** APSL 2.0은 파일 단위 카피레프트다. 고친 APSL 파일은 APSL로 남고, 배포하면 소스를 공개한다. 그래서 XNU와 `dyld` 같은 APSL 소스는 저장소에 넣지 않고, 고정된 판을 받아 와 패치를 적용한다(AOSP, gfxstream과 같은 방식). 패치는 APSL로 공개하고, DSG 자신의 코드는 별도 파일에 Apache-2.0으로 둔다.
+
+### DSW (Windows 게스트, 내부 이름 Windmill)
+
+호스트: Windows, macOS, Linux.
+
+| 층 | 구조 |
+| --- | --- |
+| 창 | 게스트의 창 모양을 그대로 두고 호스트의 창 기능을 옮겨 붙인다 |
+
+**DSW의 커널:** 진짜 `ntoskrnl.exe`를 바이너리 패치해 커널 프로세스로 돌린다. DSA가 소스 단계에서 `arch/`를 바꾸는 일을 바이너리 단계에서 한다. 패치하는 곳은 하드웨어를 만지는 부분(HAL, 특권 명령, 페이지 표, 인터럽트)과 PatchGuard이고, 객체 관리자, 메모리 관리, 스케줄러, 레지스트리, I/O 관리자, win32k는 진짜를 그대로 쓴다. Windows 앱은 앱마다 호스트 프로세스와 격리 칸에서 돌고, 사용자 영역도 진짜 Windows다. VM은 쓰지 않는다.
+
+**Windows 판 통제:** Android처럼 DSW가 쓰는 Windows 빌드를 DSW가 정한다. 패치는 그 빌드에 맞춘다.
+
+**Windows 받기:** Parallels와 같은 정책을 따른다. DSW는 Windows 파일을 싣거나 재배포하지 않고, 사용자가 누르는 버튼으로 Microsoft 배포 경로에서 받아 온다. Windows 라이선스와 정품 인증은 사용자 몫이다.
+
+**선례 (2026-12-13 조사):** 진짜 `ntoskrnl.exe`를 호스트 프로세스로 돌린 공개 프로젝트는 없다. 가장 가까운 것은 둘이고, 둘 다 Microsoft 소스를 고쳐 만들었으며 공개되지 않았다.
+
+| 선례 | 한 일 | DSW와 같은 점 |
+| --- | --- | --- |
+| Drawbridge (Microsoft Research, 2011) | Windows 7을 라이브러리 OS로 만들어 앱마다 피코 프로세스에서 돌림. Office가 돈다. 그래픽은 RDP | 앱마다 호스트 프로세스 |
+| Xen의 Windows XP 반가상화 (Cambridge, 2003~04) | XP의 HAL과 메모리 관리를 바꿈. 간단한 사용자 프로세스까지 도달 | NT의 하드웨어 층 교체 |
+
+다시 구현한 쪽(ring3k, Neptune OS, Wine)은 참고만 한다.
+
+**장애물:**
+
+- Windows 10부터 HAL 대부분이 `ntoskrnl` 안에 합쳐져 있어, 하드웨어를 만지는 코드가 커널 곳곳에 있다.
+- PatchGuard는 난독화돼 있어 패치마다 함께 무력화한다.
+- VBS와 HVCI는 끈다.
+- 진짜 `win32k.sys`를 완전한 커널 밖에서 돌린 선례는 없다.
+- Windows 사용권은 역공학과 수정을 금지한다. 패치한 커널은 배포하지 않고, 사용자가 받은 파일을 설치할 때 패치한다.
+
+**커널 위의 층:**
+
+- **win32k와 창:** 진짜 `win32k`가 창을 관리하고 그린다. DSW는 창마다의 화면을 받아 호스트 창 하나씩에 띄운다. 게스트 창 모양은 그대로 두고 호스트 창 기능을 붙인다.
+- **GPU:** Windows의 커널 모드 디스플레이 드라이버 자리에 DSW 드라이버를 두고, 사용자 모드 D3D 드라이버도 DSW 것을 둔다. 명령은 호스트로 넘겨 Vulkan으로 실행한다. NVIDIA나 AMD가 자기 드라이버를 넣는 자리와 같다.
+- **장치:** 디스크, 네트워크, 소리, 입력, 카메라는 Windows 드라이버 모양의 DSW 드라이버가 맡고, 드라이버는 호스트 API를 다른 호스트 프로그램처럼 부른다. 장치를 넘기는 단계와 가상 하드웨어가 없다. 파일은 호스트 파일을 바로 쓴다.
+
+#### DSW의 창
+
+- **창마다의 화면:** DWM(`dwm.exe`)을 패치한다. DWM은 바탕화면 한 장으로 합성하지 않고, 최상위 창마다의 화면 트리를 호스트로 넘긴다. 합성은 호스트가 한다. DSA에서 hwcomposer가 레이어를 넘기는 자리다.
+- **창의 정보:** 게스트 안의 DSW 에이전트(Windows 서비스)가 위치, 크기, 겹침 순서, 제목, 아이콘, 최대화와 최소화 상태, 제목 표시줄 단추 영역을 `win32k`의 창 이벤트(`SetWinEventHook`)로 받아 호스트로 보낸다.
+- **제목 표시줄:** 호스트 창에는 테두리가 없고 게스트가 그린 제목 표시줄이 보인다. 단추 영역을 호스트 창의 hit test에 써서, 스냅 레이아웃, 끌기, 두 번 눌러 최대화, 창 메뉴가 호스트 방식으로 동작한다. 호스트에서 바꾼 위치와 크기는 게스트 창에 반영한다.
+- **입력:** 마우스, 키보드, 터치, 펜은 DSW 입력 드라이버(HID)로 넣는다. 글자 입력은 호스트 IME로 조합하고, 게스트 안의 DSW TSF 텍스트 서비스가 받는다.
+- **바탕화면:** 원하면 DWM이 합성한 게스트 바탕화면을 호스트의 두 번째 화면에 보여 준다. 그 밖으로 끌어낸 창은 호스트 창 하나가 된다.
+- **모니터:** 게스트의 가상 모니터 배치, 해상도, 배율은 호스트를 그대로 따른다.
+
+#### DSW의 GPU
+
+Windows의 GPU 구조(사용자 모드 드라이버, `dxgkrnl`, 커널 모드 드라이버)에서 `dxgkrnl`은 진짜를 쓰고, 두 드라이버 자리에 DSW 드라이버를 둔다.
+
+- **커널 모드 드라이버(KMD):** WDDM 드라이버로 등록한다. GPU 메모리 할당은 호스트 프로세스의 공유 메모리로 두어 호스트 Vulkan이 복사 없이 쓴다. 사용자 모드 드라이버가 만든 명령 버퍼를 링으로 호스트에 넘기고, 완료는 펜스로 돌려받는다. 드라이버 서명 검사는 커널 패치에서 끈다.
+- **사용자 모드 드라이버(UMD):**
+
+| API | 방식 |
+| --- | --- |
+| Vulkan | 호스트로 그대로 원격 (DSA의 Vulkan 원격과 같은 길) |
+| D3D12 | Vulkan으로 바꾼다. vkd3d-proton(LGPL-2.1)을 바탕으로 한다 |
+| D3D11, D3D10, D3D9 | Vulkan으로 바꾼다. DXVK(zlib)를 바탕으로 한다 |
+| OpenGL | Vulkan 위에서 |
+| DirectML, 컴퓨트 | D3D12 컴퓨트를 거쳐 Vulkan 컴퓨트로 |
+| CUDA | DSL과 같은 CUDA 드라이버 API 원격 |
+
+DXVK와 vkd3d-proton은 API 흉내로 쓰지 않고, 진짜 Windows의 드라이버 자리에 들어가는 DSW 드라이버의 일부로 쓴다. vkd3d-proton은 LGPL이므로 별도 DLL로 두고 소스와 함께 배포한다.
+
+**Windows 호스트 (DSW 샌드박스):** 호스트 커널을 함께 쓰므로 진짜 GPU 드라이버를 그대로 쓴다.
+
+#### DSW의 장치와 메모리
+
+진짜 Windows의 드라이버 자리에 DSW 드라이버를 두고, 실제 일은 호스트가 한다. 커널이 호스트 프로세스이므로 드라이버는 가상 하드웨어 없이 호스트 호출을 바로 부른다.
+
+| 장치 | DSW 드라이버 자리 | 호스트 쪽 |
+| --- | --- | --- |
+| 시스템 디스크 | 저장 장치 드라이버(Storport 미니포트) | 호스트의 희소 이미지 파일 하나. NTFS는 진짜. 쓴 블록만 차지한다 |
+| 사용자 파일 | 파일 시스템 리디렉터 | 호스트 폴더를 드라이브로 붙인다. 9p나 SMB 없이 호스트 파일 API를 바로 부른다 |
+| 네트워크 | NDIS 미니포트 | 호스트 소켓을 쓴다. 호스트에 가상 네트워크 어댑터가 없다. 게스트는 호스트와 같은 IP를 쓴다 |
+| 소리 | WaveRT 미니포트 | 호스트 오디오의 출력과 마이크 |
+| 입력 | HID 미니드라이버 | 호스트 창의 마우스, 키보드, 터치, 펜 |
+| 카메라 | AVStream 드라이버 | 호스트 카메라. 게스트 앱이 열 때 호스트에서 열고 닫으면 놓는다 |
+| 배터리, 전원 | ACPI 배터리 드라이버 | 호스트의 배터리 상태와 전원 이벤트 |
+| 시간 | 커널 패치의 타이머 | 호스트 시계 |
+| 클립보드, 끌어 놓기 | DSW 에이전트 | 호스트 클립보드와 끌어 놓기 |
+| USB | USB 드라이버 | 호스트의 USB 장치를 호스트 API로 연다. 게스트 앱이 열 때 열고 닫으면 놓는다 |
+| 프린터 | 프린터 드라이버 | 호스트 프린터 |
+
+**메모리:** Windows의 메모리 관리자는 진짜이고, 그 아래 물리 메모리는 호스트 프로세스 메모리다. Windows가 비운 페이지는 커널 패치가 호스트에 돌려준다. Windows 자체의 메모리 압축은 끄고, 압축은 호스트가 한다.
+
+**Windows 호스트 (DSW 샌드박스):** 호스트 커널과 드라이버를 그대로 쓴다.
+
+#### DSW의 커널 패치 방식
+
+2026-12-13 이 PC의 `ntoskrnl.exe` 10.0.26100.9974를 함수 38,079개 단위로 디스어셈블해 특권 명령을 셌다: `cr8` 읽기 2,757과 쓰기 2,368, `cli` 801, `sti` 485, `cr3` 232, `swapgs`·`iretq`·`sysretq` 184, `rdmsr`·`wrmsr` 987, 포트 입출력 약 260, 그 밖 약 500.
+
+- **자주 도는 곳은 함수째 다시 쓴다** (`cr8`, `cli`/`sti`, `cr3`). IRQL과 인터럽트 상태는 메모리 변수로 둔다. 함수를 새 구역에 옮겨 쓰고 원래 첫머리는 새 함수로 점프한다. 함수 경계는 `.pdata`, 함수 안의 참조(점프 표 등)는 Microsoft 공개 심볼(PDB)로 찾는다.
+- **출입구는 DSW 것으로 갈아 끼운다.** `swapgs`, `iretq`, `sysretq`가 있는 시스템 콜과 인터럽트 진입 함수다.
+- **드문 곳은 잡아서 흉내 낸다** (`rdmsr`/`wrmsr`, `cr0`/`cr4`, 포트 입출력 등). 커널 프로세스에서 난 예외를 호스트의 예외 처리기가 잡아 결과를 흉내 낸다.
+- **PatchGuard**는 초기화 지점을 패치해 켜지지 않게 한다. VBS와 HVCI는 DSW에 하이퍼바이저가 없어 처음부터 없다.
+- **패치는 데이터로 싣는다.** Windows 빌드마다 CI가 패치 목록을 만들고, 설치 때 사용자가 받은 파일의 해시를 확인한 뒤 적용한다.
+
+#### DSW 샌드박스의 격리 (Windows 호스트)
+
+- 호스트 커널을 함께 쓴다. VM과 Windows Sandbox는 쓰지 않는다.
+- **격리 수단:** AppContainer(더 좁게는 LPAC)와 작업 개체. 호스트 파일, 레지스트리, 다른 프로세스, 네트워크, 장치(카메라, 마이크, USB)는 권한 단위로 막고 허락한 것만 열어 준다.
+- **설치 위치:** 앱이 설치하며 쓰는 파일과 레지스트리는 앱마다의 가상 파일 시스템과 가상 레지스트리에 모은다. 앱을 지우면 흔적이 남지 않는다.
+- **Windows 판:** 호스트 Windows를 그대로 쓴다. Windows 판을 DSW가 통제하는 원칙은 DSW 샌드박스에는 적용하지 않는다.
+- **창, GPU, 장치:** 호스트 것을 그대로 쓰되, 격리가 허락한 범위 안에서만 쓴다.
+
+- **샌드박스에서 돌 수 없는 앱:** 커널 드라이버나 관리자 권한이 꼭 필요한 앱(일부 안티치트, VPN 클라이언트)은 샌드박스에서 실행할 수 없다고 알리고, 같은 앱을 DSW(패치한 진짜 커널)에서 열도록 권한다.
+
 ## 1. 전체 그림
 
 게스트는 진짜 OS이고 VM은 없다(C1, C2). 구조는 세 가지 호스트 프로그램으로 이루어진다.
@@ -88,7 +291,7 @@ window.macos.rs      macOS
 | `subsystems/dsa/` | DSA | Android 게스트에만 필요한 것. DSA 저장소에 있고 이 저장소에는 없다 | D16 |
 | `subsystems/dsl/` | DSX | DSL 전용 Linux 커널의 `arch/`(DSA와 따로 둔 커널 하나, 배포판끼리는 namespace), 배포판 설치와 추가(기본 Ubuntu Server, 추천 Zorin OS Core), systemd를 최소 대상만 올리는 시작, 게스트 안의 Wayland 합성기와 XWayland가 창 표면을 복사 없이 넘기는 일, 호스트와 합치기(`.desktop` 파일을 시작 메뉴로, 클립보드, IME, 소리), `dsl shell`과 Windows Terminal 프로필, WSL과 함께 설치, 쉴 때 도는 것 줄이기, CUDA 드라이버 API 원격(Windows)과 `/dev/nvidia*` 통과(Linux) | D11, L-FR-1 ~ L-FR-8, L-NFR-1, L-NFR-2 |
 | `subsystems/dsw/` | DSX | `ntoskrnl.exe`의 바이너리 패치(HAL, 특권 명령, 페이지 표, 인터럽트, PatchGuard)와 빌드마다의 패치 데이터, 설치 때 해시 확인 뒤 적용, Microsoft 배포 경로에서 받는 일, DWM 패치로 최상위 창마다의 화면 트리를 넘기는 일과 DSW 에이전트(`SetWinEventHook`), HID 입력 드라이버와 TSF 텍스트 서비스, GPU 드라이버(WDDM 커널 모드 드라이버, Vulkan 원격, vkd3d-proton과 DXVK 바탕의 D3D), 장치 드라이버(Storport, 파일 시스템 리디렉터, NDIS, WaveRT, AVStream, ACPI 배터리, USB, 프린터), 메모리 반환, DSW 샌드박스(AppContainer, 작업 개체, 앱마다의 가상 파일 시스템과 레지스트리) | D12, D13, W-FR-1 ~ W-FR-12 |
-| `subsystems/dsg/` | DSX | 진짜 XNU를 커널 프로세스로 두는 일(BSD 시스템 콜과 Mach 트랩 모두 XNU), 프레임워크(macOS 호스트는 Apple의 진짜, Windows와 Linux 호스트는 바이너리 수준에서 같게 다시 구현한 UIKit, SwiftUI, Core Animation, CoreGraphics, CoreText, AppKit, CoreAudio, AVFoundation, VideoToolbox, launchd), `indium`과 Iridium 바탕의 Metal, iOS 앱 실행. APSL 소스는 저장소에 넣지 않는다 | D14, G-FR-1 ~ G-FR-6 |
+| `subsystems/dsg/` | DSX | 진짜 XNU를 커널 프로세스로 두는 일(BSD 시스템 콜과 Mach 트랩 모두 XNU), 프레임워크(macOS 호스트는 Apple의 진짜, Windows와 Linux 호스트는 바이너리 수준에서 같게 다시 구현한 UIKit, SwiftUI, Core Animation, CoreGraphics, CoreText, AppKit, CoreAudio, AVFoundation, VideoToolbox, launchd), `indium`과 Iridium 바탕의 Metal, iOS 앱 실행. APSL 소스는 저장소에 넣지 않는다 | D14, G-FR-1 ~ G-FR-7 |
 
 서브시스템의 장치 드라이버와 프레임워크는 그 게스트 OS 안의 자리(드라이버 자리, HAL 자리)에 들어가는 코드다. 그 아래에서 호스트 API를 부르는 일은 `dsx/hal/`이 맡는다(X-FR-7).
 
