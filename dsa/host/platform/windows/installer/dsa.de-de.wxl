@@ -1,9 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<!-- The package's own words in German, for a package built with -culture de-DE. -->
-<WixLocalization Culture="de-DE" Language="1031" xmlns="http://wixtoolset.org/schemas/v4/wxl">
-    <String Id="ArpComments" Value="Desktop Subsystem for Android ist ein unabhängiges Open-Source-Projekt. Es steht in keiner Verbindung zu Microsoft oder Google und wird von ihnen weder unterstützt noch gesponsert. Android ist eine Marke von Google LLC." />
-    <String Id="SettingsShortcutDescription" Value="Einstellungen und Status von Desktop Subsystem for Android" />
-    <String Id="ApkFileType" Value="APK-App-Paket" />
-    <String Id="ApkBundleType" Value="Geteiltes APK-Bundle" />
-    <String Id="NetFx481Needed" Value="Die ARM64-Version von Desktop Subsystem for Android benötigt .NET Framework 4.8.1 oder höher, das auf diesem PC fehlt. Es wurde nichts geändert. Installieren Sie es über Windows Update oder von Microsofts Downloadseite (https://dotnet.microsoft.com/download/dotnet-framework/net481) und führen Sie die Installation dann erneut aus." />
-</WixLocalization>

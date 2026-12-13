@@ -1,4 +1,0 @@
-# The default Vulkan driver, the host renderer's (vulkan.ranchu.so over the Hyper-V socket), as
-# the build.prop already says. The product build.prop of an image made with --dxg-drivers
-# imports this file when the boot asks for no other, so the import always finds a file.
-ro.hardware.vulkan=ranchu

@@ -1,9 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<!-- The package's own words in Turkish, for a package built with -culture tr-TR. -->
-<WixLocalization Culture="tr-TR" Language="1055" xmlns="http://wixtoolset.org/schemas/v4/wxl">
-    <String Id="ArpComments" Value="Desktop Subsystem for Android bağımsız bir açık kaynak projesidir. Microsoft veya Google ile bağlantılı değildir, onlar tarafından onaylanmamış ve desteklenmemektedir. Android, Google LLC'nin ticari markasıdır." />
-    <String Id="SettingsShortcutDescription" Value="Desktop Subsystem for Android ayarları ve durumu" />
-    <String Id="ApkFileType" Value="APK uygulama paketi" />
-    <String Id="ApkBundleType" Value="Bölünmüş APK paketi" />
-    <String Id="NetFx481Needed" Value="Desktop Subsystem for Android'in ARM64 sürümü .NET Framework 4.8.1 veya üstünü gerektirir ve bu bilgisayarda yok. Hiçbir şey değiştirilmedi. Windows Update üzerinden ya da Microsoft'un indirme sayfasından (https://dotnet.microsoft.com/download/dotnet-framework/net481) yükleyin, ardından kurulumu yeniden çalıştırın." />
-</WixLocalization>

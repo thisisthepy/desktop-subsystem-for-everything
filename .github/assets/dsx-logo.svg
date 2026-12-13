@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <!-- The DSX symbol: one window holding a tile for each guest. Draft, drawn in the style of the DSA symbol: one app window with a title bar. -->
+  <defs>
+    <linearGradient id="body" gradientUnits="userSpaceOnUse" x1="8" y1="12" x2="56" y2="60">
+      <stop offset="0" stop-color="#5a3fb8"/><stop offset="1" stop-color="#1e0f52"/>
+    </linearGradient>
+    <linearGradient id="bar" gradientUnits="userSpaceOnUse" x1="10" y1="2" x2="54" y2="28">
+      <stop offset="0" stop-color="#d9c8ff"/><stop offset=".5" stop-color="#a685ff"/><stop offset="1" stop-color="#7a52f0"/>
+    </linearGradient>
+  </defs>
+  <g>
+    <path d="M13 12h38a9 9 0 0 1 9 9v28a9 9 0 0 1-9 9H13a9 9 0 0 1-9-9V21a9 9 0 0 1 9-9z" fill="url(#body)"/>
+    <path d="M13 12h38a9 9 0 0 1 9 9v4H4v-4a9 9 0 0 1 9-9z" fill="url(#bar)"/>
+    <circle cx="40" cy="18.5" r="2.3" fill="#2e1a78"/>
+    <circle cx="48" cy="18.5" r="2.3" fill="#2e1a78"/>
+    <rect x="13" y="30" width="17" height="10" rx="3" fill="#3ddc84" opacity=".85"/>
+    <rect x="34" y="30" width="17" height="10" rx="3" fill="#ff9e4a" opacity=".85"/>
+    <rect x="13" y="43" width="17" height="10" rx="3" fill="#4aa8ff" opacity=".85"/>
+    <rect x="34" y="43" width="17" height="10" rx="3" fill="#2ed3c6" opacity=".85"/>
+  </g>
+</svg>

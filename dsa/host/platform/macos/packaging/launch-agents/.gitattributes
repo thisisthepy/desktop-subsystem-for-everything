@@ -1,4 +1,0 @@
-# The agents' property lists are copied into DSA.app as they are, and a test compares them
-# byte for byte with what the host writes. A checkout on Windows would otherwise turn their
-# line breaks into CRLF, so they keep LF on every system.
-*.plist text eol=lf

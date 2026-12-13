@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # Usage: ./.github/scripts/release/sync-release.sh [--write] [--source BRANCH] [--target BRANCH]
 #
-# Produces or updates the public branch from `develop`.
+# Produces or updates the public branch from `preview`.
 #
-# `develop` has everything. The public tree is the source code under dsa/, the
+# `preview`, where the next release is prepared, is made from `develop` and has
+# everything. The public tree is the source code under dsa/, the
 # root README.md, and the subdirectories of docs/ (docs/locales/ holds the README
 # translations). The internal planning documents (PROJECT.md, AGENTS.md, CLAUDE.md
 # if one is ever added, and everything directly under docs/, which is where
-# INTENT.md, SPEC.md and RESEARCH.md live) exist only on develop.
+# INTENT.md, SPEC.md and RESEARCH.md live) exist only on develop and preview.
 #
 # Adapted from the same script in DarkPyonix/compose-rust (Apache-2.0).
 #
@@ -18,7 +19,7 @@
 #
 #   --write            actually update the target branch. Without it, this is
 #                      a dry run that only prints what it would do.
-#   --source BRANCH    branch to take content from (default: develop)
+#   --source BRANCH    branch to take content from (default: preview)
 #   --target BRANCH    branch to write (default: release)
 #
 #
@@ -32,14 +33,14 @@
 # Instead this script never touches any working tree or any checkout. It
 # builds the target tree entirely in memory:
 #
-#   1. read `develop`'s tree into a *temporary* index (GIT_INDEX_FILE), which
+#   1. read `preview`'s tree into a *temporary* index (GIT_INDEX_FILE), which
 #      is a scratch file in $TMPDIR -- the repository's real index is not
 #      opened, let alone modified;
 #   2. drop the private paths from that temporary index with
 #      `git rm --cached`, which by construction only edits the index;
 #   3. `git write-tree` to turn it into a real tree object;
 #   4. `git commit-tree` that tree with the previous target first, `main` next
-#      when the target's history lacks it (see below), and `develop` last, then
+#      when the target's history lacks it (see below), and `preview` last, then
 #      move refs/heads/<target> to the result.
 #
 # ## The extra parent: main
@@ -49,17 +50,17 @@
 # release -> main pull request conflicts. When main (refs/heads/main, else
 # refs/remotes/origin/main) is not already an ancestor of the new commit, it is
 # added as an extra parent, as `git merge -s ours main` would record it: main's
-# history is kept, its tree is not used, and release keeps develop's filtered
+# history is kept, its tree is not used, and release keeps preview's filtered
 # tree. A release whose tree is current but which lacks main is not "up to
 # date"; it still gets a new commit. In CI, fetch-depth: 0 provides origin/main.
 #
 # That makes the guarantees easy to state:
 #
 #   - Nothing in the working tree is ever created, modified or deleted. Not
-#     on develop, not on main, not on the branch you happen to be standing
+#     on preview, not on main, not on the branch you happen to be standing
 #     on. The only thing that changes is one ref.
-#   - Re-runnable. Because `develop` is recorded as a parent, the next run
-#     starts from the new develop and fast-forwards main's content; history
+#   - Re-runnable. Because `preview` is recorded as a parent, the next run
+#     starts from the new preview and fast-forwards main's content; history
 #     is append-only and `main` never needs a force push.
 #   - Idempotent. If the filtered tree already equals the target's tree, the
 #     script reports "up to date" and creates no commit.
@@ -71,7 +72,7 @@
 set -euo pipefail
 
 write=0
-source_branch="develop"
+source_branch="preview"
 target_branch="release"
 
 while (( $# )); do

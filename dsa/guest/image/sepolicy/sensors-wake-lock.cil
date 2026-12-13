@@ -1,9 +1,0 @@
-; Desktop Subsystem for Android (DSA)
-; The guest's sensors HAL holds a kernel wake lock while an event of a wake-up sensor (the
-; host's proximity or hinge angle sensor) waits for the framework, as Android asks of a sensors
-; HAL. It writes its lock's name to /sys/power/wake_lock and wake_unlock, which needs the
-; files (sysfs_wake_lock) and CAP_BLOCK_SUSPEND. make-image.py adds these rules only to a
-; platform policy that declares sysfs_wake_lock, so a policy without it still compiles.
-
-(allow hal_sensors_server sysfs_wake_lock (file (open read write getattr)))
-(allow hal_sensors_server self (capability2 (block_suspend)))

@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <!-- The DSG (Galapagos) symbol: a window with an island over the sea. Draft, drawn in the style of the DSA symbol: one app window with a title bar. -->
+  <defs>
+    <linearGradient id="body" gradientUnits="userSpaceOnUse" x1="8" y1="12" x2="56" y2="60">
+      <stop offset="0" stop-color="#138a80"/><stop offset="1" stop-color="#04363a"/>
+    </linearGradient>
+    <linearGradient id="bar" gradientUnits="userSpaceOnUse" x1="10" y1="2" x2="54" y2="28">
+      <stop offset="0" stop-color="#b8fff4"/><stop offset=".5" stop-color="#4ee6d2"/><stop offset="1" stop-color="#1fbfae"/>
+    </linearGradient>
+  </defs>
+  <g>
+    <path d="M13 12h38a9 9 0 0 1 9 9v28a9 9 0 0 1-9 9H13a9 9 0 0 1-9-9V21a9 9 0 0 1 9-9z" fill="url(#body)"/>
+    <path d="M13 12h38a9 9 0 0 1 9 9v4H4v-4a9 9 0 0 1 9-9z" fill="url(#bar)"/>
+    <circle cx="40" cy="18.5" r="2.3" fill="#06514d"/>
+    <circle cx="48" cy="18.5" r="2.3" fill="#06514d"/>
+    <path d="M17 44c3-7 8-11 15-11s12 4 15 11z" fill="#b8fff4" opacity=".9"/>
+    <path d="M12 48c4-3 8-3 12 0s8 3 12 0 8-3 12 0 4 2 4 2" stroke="#4ee6d2" stroke-width="2.6" stroke-linecap="round" fill="none"/>
+  </g>
+</svg>

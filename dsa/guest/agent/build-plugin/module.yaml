@@ -1,7 +1,0 @@
-product: jvm/amper-plugin
-
-settings:
-  jvm:
-    jdk:
-      version: 17
-    release: 17

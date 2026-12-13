@@ -1,6 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <string name="share_target_name">PC で共有</string>
-    <string name="share_unavailable">PC に接続できないため、PC で共有できません。</string>
-    <string name="share_failed">PC で共有できませんでした: %1$s</string>
-</resources>

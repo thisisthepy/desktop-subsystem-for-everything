@@ -1,9 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<!-- The package's own words in Traditional Chinese, for a package built with -culture zh-TW. -->
-<WixLocalization Culture="zh-TW" Language="1028" xmlns="http://wixtoolset.org/schemas/v4/wxl">
-    <String Id="ArpComments" Value="Desktop Subsystem for Android 是獨立的開放原始碼專案，與 Microsoft 或 Google 沒有任何關聯，也未獲得其背書或贊助。Android 是 Google LLC 的商標。" />
-    <String Id="SettingsShortcutDescription" Value="Desktop Subsystem for Android 的設定與狀態" />
-    <String Id="ApkFileType" Value="APK 應用程式套件" />
-    <String Id="ApkBundleType" Value="分割 APK 套件組合" />
-    <String Id="NetFx481Needed" Value="ARM64 版 Desktop Subsystem for Android 需要 .NET Framework 4.8.1 或更新版本，而這台電腦上沒有。未做任何變更。請透過 Windows Update 或 Microsoft 的下載頁面 (https://dotnet.microsoft.com/download/dotnet-framework/net481) 取得並安裝，然後再次安裝。" />
-</WixLocalization>
