@@ -139,6 +139,7 @@ VM과 다른 점: VM은 커널을 뚫어도 VM 안에 갇히지만, 이 구조�
 
 - **커널:** 진짜 Linux 커널, DSA와 따로 쓴다. Windows와 macOS에서는 DSL 전용 커널 프로세스 하나(D1, D2). 배포판을 여럿 설치해도 DSL 커널은 하나이고, 배포판끼리는 namespace로 나눈다. Linux와 Android 호스트에서는 게스트 커널 + 통과(D3).
 - **배포판:** 배포판 이미지에는 사용자 영역만 있고 커널은 DSL의 것을 쓴다. 기본 설치는 모든 호스트에서 Ubuntu Server이고, Canonical의 공식 이미지를 고치지 않고 쓴다. Windows, macOS, Linux 호스트의 배포판 추가 목록에서는 Zorin OS(무료판 Core)를 추천 항목으로 둔다. Zorin OS는 사용자가 고를 때 Zorin의 서버에서 받고, Pro는 넣지 않는다. 다른 배포판도 추가할 수 있고, 기본으로 설치된 것도 지울 수 있다.
+- **지원 판(2026-12-13 소유자):** 기본 배포판 Ubuntu Server는 24.04 LTS부터 지원한다. Canonical의 표준 지원이 끝난 LTS는 지원 목록에서 빠진다. 목록은 `.github/scripts/readme/dsl-versions.toml`이다.
 - **init:** systemd를 지원한다. 커널 부팅이 없고, systemd는 앱을 여는 데 필요한 최소 대상만 올린다.
 - **GUI 앱:** 앱 창마다 호스트 창 하나. 게스트 안의 Wayland 합성기가 창 표면을 호스트로 넘기고, X11 앱은 게스트 안의 XWayland로 돌린다. RDP를 거치지 않는다. 창 표면과 GPU 버퍼는 복사 없이 넘긴다. 바탕화면을 띄우는 것은 DSX의 기능이고, DSL은 앱 창이 기본이다.
 - **그래픽:** DSA와 같은 Vulkan 원격, OpenGL은 그 위.
@@ -205,6 +206,7 @@ VM과 다른 점: VM은 커널을 뚫어도 VM 안에 갇히지만, 이 구조�
 ### D14. DSG (Galápagos)
 
 - **커널:** 진짜 XNU를 커널 프로세스로 둔다. 프로세스마다 격리 칸을 두고, BSD 시스템 콜과 Mach 트랩 모두 XNU가 처리한다. 호스트 시스템 콜로 번역하지 않는다. 앱 메모리와 파일은 D4와 같고, XNU의 파일 시스템이 호스트 파일 위에서 돈다.
+- **지원 판(2026-12-13 소유자):** DSW처럼 판 하나를 고른다. XNU를 고정된 판에 맞춰 패치하고, 그 판에 맞는 macOS 사용자 영역을 돌린다. 지금은 macOS 26이다. 목록은 `.github/scripts/readme/dsg-versions.toml`이다.
 - **프레임워크:** macOS 호스트에서는 Apple의 진짜 프레임워크를 쓴다. Windows와 Linux 호스트에서는 Apple 코드를 쓰지 않고, 앱이 기대하는 시스템을 다시 구현한다. 앱은 Apple 프레임워크의 기호와 클래스 배치에 바로 묶여 있으므로, 다시 구현한 것은 API뿐 아니라 바이너리 수준에서 같아야 한다.
 - **가져다 쓰는 층:** XNU, `dyld`, `Libc`, `libpthread`, `libmalloc`, `Libsystem`, `objc4`(APSL 2.0), `libdispatch`, Swift 런타임과 표준 라이브러리, swift-foundation, swift-corelibs-foundation(Apache-2.0), WebKit(구성 요소마다 LGPL 또는 BSD), HarfBuzz와 FreeType, FFmpeg(LGPL 빌드, GPL 부품 제외), `indium`과 Iridium(0BSD). 라이선스 확인은 RESEARCH R8.
 - **직접 만드는 층:** UIKit(쓸 만한 공개 구현이 없다), SwiftUI(상태와 레이아웃은 OpenSwiftUI(MIT), 그리는 층은 DSG), Core Animation(레이어 트리를 호스트 합성기에 넘겨 그린다), CoreGraphics, CoreText(HarfBuzz와 FreeType 위), AppKit(GNUstep 라이브러리를 참고), CoreAudio, AVFoundation, VideoToolbox(호스트 장치 위), launchd와 시스템 서비스(Apple이 공개한 launchd와 CoreFoundation은 2021년 판에서 멈췄다).

@@ -1,13 +1,12 @@
 # /// script
 # requires-python = ">=3.11"
 # ///
-"""Draws the DSW version timeline for the README from dsw-versions.toml.
+"""Draws a subsystem's version timeline for the README from <name>-versions.toml.
 
-Usage: uv run .github/scripts/readme/dsw-timeline.py
+Usage: uv run .github/scripts/readme/version-timeline.py {dsl,dsw,dsg}
 
 Each listed version gets a row: a marker at its release and a solid band from there on,
-for as long as DSW runs it. DSW runs one version at a time, so the file normally holds
-one row. The picture follows GitHub's light or dark theme through prefers-color-scheme
+for as long as the subsystem supports it. The picture follows GitHub's light or dark theme through prefers-color-scheme
 inside the SVG.
 """
 
@@ -18,8 +17,6 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
-DATA = HERE / "dsw-versions.toml"
-OUT = ROOT / ".github" / "assets" / "dsw-support.svg"
 
 WIDTH = 860
 LEFT = 96
@@ -29,12 +26,12 @@ ROW = 38
 BAR = 18
 
 
-def load():
-    with DATA.open("rb") as f:
+def load(name):
+    with (HERE / f"{name}-versions.toml").open("rb") as f:
         return sorted(tomllib.load(f)["version"], key=lambda r: r["released"])
 
 
-def svg(rows):
+def svg(rows, product):
     start = dt.date(min(r["released"] for r in rows).year, 1, 1)
     end = dt.date(max(r["released"] for r in rows).year + 3, 1, 1)
     span = (end - start).days
@@ -47,7 +44,7 @@ def svg(rows):
     out = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{WIDTH}" height="{height}" '
         f'viewBox="0 0 {WIDTH} {height}" role="img" aria-labelledby="t">',
-        '<title id="t">The version DSW runs, by date</title>',
+        f'<title id="t">The versions {product} supports, by date</title>',
         "<style>",
         ":root{--fg:#0b2440;--muted:#5b6f80;--grid:#d5e0ea;--band:#2f86f0;"
         "--band-x:#a9cdf8;--line:#1a4f80;--bg:#ffffff}",
@@ -87,17 +84,20 @@ def svg(rows):
         f'<circle cx="{LEFT + 6}" cy="{ly - 4}" r="5" fill="none" stroke="var(--line)" stroke-width="2"/>',
         f'<text x="{LEFT + 16}" y="{ly}" class="m">release</text>',
         f'<rect x="{LEFT + 80}" y="{ly - 10}" width="28" height="12" rx="6" fill="var(--band)"/>',
-        f'<text x="{LEFT + 114}" y="{ly}" class="m">supported by DSW</text>',
+        f'<text x="{LEFT + 114}" y="{ly}" class="m">supported by {product}</text>',
         "</svg>",
     ]
     return "\n".join(out) + "\n"
 
 
 def main():
-    argparse.ArgumentParser(description=__doc__).parse_args()
-    OUT.parent.mkdir(parents=True, exist_ok=True)
-    OUT.write_text(svg(load()), encoding="utf-8", newline="\n")
-    print(f"wrote {OUT.relative_to(ROOT).as_posix()}")
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("name", choices=["dsl", "dsw", "dsg"])
+    name = ap.parse_args().name
+    out = ROOT / ".github" / "assets" / f"{name}-support.svg"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(svg(load(name), name.upper()), encoding="utf-8", newline="\n")
+    print(f"wrote {out.relative_to(ROOT).as_posix()}")
 
 
 if __name__ == "__main__":

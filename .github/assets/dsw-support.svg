@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="860" height="124" viewBox="0 0 860 124" role="img" aria-labelledby="t">
-<title id="t">The version DSW runs, by date</title>
+<title id="t">The versions DSW supports, by date</title>
 <style>
 :root{--fg:#0b2440;--muted:#5b6f80;--grid:#d5e0ea;--band:#2f86f0;--band-x:#a9cdf8;--line:#1a4f80;--bg:#ffffff}
 @media (prefers-color-scheme: dark){:root{--fg:#e6eef8;--muted:#8fa1b2;--grid:#24344d;--band:#69b4ff;--band-x:#1d3f66;--line:#7fa9d6;--bg:#0d1117}}

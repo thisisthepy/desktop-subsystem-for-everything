@@ -144,6 +144,10 @@ DSL은 WSL과 함께 설치할 수 있고, 사용자의 WSL 설정(`.wslconfig`)
 - Linux: `/dev/nvidia*`의 ioctl을 호스트 드라이버로 통과시키고, 게스트의 사용자 영역 드라이버는 호스트 드라이버와 같은 버전을 쓴다.
 - 수용 기준: 게스트에서 고치지 않은 PyTorch가 CUDA 장치를 찾고 학습을 돌린다.
 
+### L-FR-9 지원 판 (`Draft`)
+기본 배포판 Ubuntu Server는 24.04 LTS부터 지원한다. Canonical의 표준 지원이 끝난 LTS는 지원 목록에서 빠진다. 지원 목록은 `.github/scripts/readme/dsl-versions.toml` 하나이고, README의 그림은 이 파일에서 만든다.
+- 수용 기준: 목록에 있는 Ubuntu Server 판마다 기본 설치와 GUI 앱 실행이 된다.
+
 ### L-NFR-1 쉴 때 도는 것 (`Draft`)
 앱 창 모드에서 늘 도는 것은 systemd, journald(메모리 로그 크기 제한), D-Bus뿐이다. 사용자 세션의 서비스는 D-Bus나 소켓 활성화로 부를 때 켜지고 쓸 사람이 없으면 꺼진다. 데스크톱 셸, 파일 색인, 일정과 연락처 서버, 화면 설정 데몬은 띄우지 않는다. 주기 작업은 묶거나 호스트가 쉬는 때에 돌린다. 포트를 기다리는 서버는 사용자가 켤 때만 소켓 활성화로 돈다.
 - 수용 기준: 앱 창이 없을 때 게스트 프로세스 목록이 위 셋과 활성화된 서비스뿐이다.
@@ -222,6 +226,10 @@ iCloud, App Store, 푸시처럼 Apple 서버에 묶인 기능을 제공하지 �
 ### G-FR-6 APSL 패치 (`Draft`)
 XNU와 `dyld` 같은 APSL 소스는 저장소에 넣지 않고 고정된 판을 받아 와 패치를 적용한다. 패치는 APSL로 공개하고, DSG 자신의 코드는 별도 파일에 Apache-2.0으로 둔다.
 - 수용 기준: 저장소에 APSL 파일이 없고, 패치 파일은 APSL 머리말을 가진다.
+
+### G-FR-7 지원 판 (`Draft`)
+판 하나를 지원한다. XNU를 고정된 판에 맞춰 패치하고, 그 판에 맞는 macOS 사용자 영역을 돌린다. 지금은 macOS 26이다. 지원 판은 `.github/scripts/readme/dsg-versions.toml`에 적고, README의 그림은 이 파일에서 만든다.
+- 수용 기준: 고정한 XNU 판이 목록의 macOS 판과 맞고, 그 판의 앱이 실행된다.
 
 ## 6. 수동 확인
 

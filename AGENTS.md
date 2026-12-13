@@ -27,6 +27,8 @@ guest are platform neutral so Linux and macOS hosts can follow.
 - `docs/RESEARCH.md`: the investigations behind decisions: what was checked, how, and what
   was found.
 - `docs/SPEC.md`: requirements (`FR-*`, `NFR-*`, `PR-*`) with acceptance criteria.
+- `docs/INTENT_legacy.md`, `docs/SPEC_legacy.md`: the VM structure `preview` ships up to 1.2.x,
+  with the old IDs that existing test names use.
 - `PROJECT.md`: the roadmap: what comes next, deferred work, and questions not decided yet.
 
 The layout above is the agreed shape. Most of those folders do not exist yet; a folder is
@@ -529,9 +531,9 @@ Never introduce anything that violates these. If a task seems to require it, sto
 - **Two structures, one per branch.** `preview` (1.2.0) keeps today's structure: the
   dedicated VM below. `develop` (1.3.0) builds the new one: the guest's real kernel as one
   host process, and every guest process as a host process with its own isolation
-  compartment (D34). A bug fix for the VM goes to `preview`; work on the new structure goes
+  compartment (D1). A bug fix for the VM goes to `preview`; work on the new structure goes
   to `develop` and never back into `preview`.
-- **The new structure (D34), on `develop`.** No VM. The real kernel runs as a host program
+- **The new structure (D1), on `develop`.** No VM. The real kernel runs as a host program
   (`dsa-kernel.exe` on Windows); only its `arch/` is new, and everything above it (VFS,
   network, scheduler, memory management, SELinux) stays the real kernel's. Each Android
   process is one host process, and its compartment (WHP on Windows, Hypervisor.framework on
@@ -546,7 +548,7 @@ Never introduce anything that violates these. If a task seems to require it, sto
   the system, the compartment between apps and the host, and a low-privilege token (such as
   AppContainer) between the kernel process and the host. Never add a VM, a compatibility
   layer or a snapshot to it.
-- **A dedicated VM, not the user's WSL (D1), on `preview`.** Android runs in its own
+- **A dedicated VM, not the user's WSL (D1 in `docs/INTENT_legacy.md`), on `preview`.** Android runs in its own
   lightweight VM, created through HCS with WSL's memory return settings. Never change the
   user's `.wslconfig`, WSL kernel or WSL distributions.
 - **The project ships the kernel (D2).** The guest kernel has binder built in and ships with
@@ -563,17 +565,17 @@ Never introduce anything that violates these. If a task seems to require it, sto
   protocol messages over vsock (hvsocket on Windows); on `develop` the kernel process calls
   the host directly. Never hand a guest system call to the host kernel in place of the
   guest kernel; on a Linux host, only calls the guest kernel has already checked pass
-  through (D34).
+  through (D1).
 - **The host is the shell (D6).** No launcher, no SystemUI, no keyboard app in the guest
   image. Text input goes through the host IME and the agent's `InputConnection`; never
   round-trip composition through a guest keyboard.
 - **Lifecycle (D7).** Doze is the idle state. Freeze is opt-in. Do not add a code path that
   freezes the guest by default.
-- **Platform neutral core (D9).** The protocol, the guest and `dsa/host/core/` never name a
+- **Platform neutral core (D13).** The protocol, the guest and `dsa/host/core/` never name a
   host OS API. Everything platform specific is under `dsa/host/platform/<os>/`. In the
   shared core (`dsx/`), the same line runs between a layer's plain file and its suffixed
   files ("Repositories" 4): the plain file is the core, the suffixed files are the adapters.
-- **Policy in core, adapters thin (D9).** A behaviour that does not depend on the OS lives
+- **Policy in core, adapters thin (D13).** A behaviour that does not depend on the OS lives
   once in `dsa/host/core/`, and every platform calls it. Examples are resize pacing, title bar
   rules and layout, memory sizing and growth, image selection, boot planning and session
   lifecycle. `dsa/host/platform/<os>/` holds only what must touch that OS: its window system,
