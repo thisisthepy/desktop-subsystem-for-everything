@@ -15,6 +15,18 @@ text{font-family:ui-monospace,'JetBrains Mono','Cascadia Mono',Consolas,monospac
 .hl{stroke:var(--hot);stroke-width:2;fill:none}
 .rule{stroke:var(--rule);stroke-width:1;stroke-dasharray:2 4}
 .dev{fill:var(--fill);stroke:var(--ink);stroke-width:1}
+.flow{stroke-dasharray:6 6;animation:flow 1.2s linear infinite}
+.up{stroke-dasharray:4 5;animation:flow 1.6s linear infinite}
+.cell{animation:breathe 4s ease-in-out infinite}
+.k{animation:beat 2.4s ease-in-out infinite}
+.dev{animation:lit 7s linear infinite}
+.d2{animation-delay:1s}.d3{animation-delay:2s}.d4{animation-delay:3s}.d5{animation-delay:4s}.d6{animation-delay:5s}.d7{animation-delay:6s}
+.c2{animation-delay:1.3s}.c3{animation-delay:2.6s}
+@keyframes flow{to{stroke-dashoffset:-24}}
+@keyframes breathe{0%,100%{stroke-width:1.5}50%{stroke-width:3}}
+@keyframes beat{0%,100%{stroke-width:2.5}50%{stroke-width:4}}
+@keyframes lit{0%,10%{stroke:var(--hot);stroke-width:2}16%,100%{stroke:var(--ink);stroke-width:1}}
+@media (prefers-reduced-motion: reduce){*{animation:none!important}.pkt{display:none}}
 </style>
 <defs>
 <pattern id="hatch" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
@@ -38,15 +50,15 @@ text{font-family:ui-monospace,'JetBrains Mono','Cascadia Mono',Consolas,monospac
 <rect x="74" y="208" width="142" height="104" class="cell"/><text x="84" y="232" class="hot b">compartment</text><text x="84" y="256">guest app,</text><text x="84" y="274">unmodified</text><text x="84" y="296" class="sm">own address space</text>
 <text x="70" y="354" class="sm">window · input · IME</text>
 <rect x="250" y="176" width="170" height="194" class="box"/><text x="260" y="196" class="sm">app process</text>
-<rect x="264" y="208" width="142" height="104" class="cell"/><text x="274" y="232" class="hot b">compartment</text><text x="274" y="256">guest app,</text><text x="274" y="274">unmodified</text><text x="274" y="296" class="sm">own address space</text>
+<rect x="264" y="208" width="142" height="104" class="cell c2"/><text x="274" y="232" class="hot b">compartment</text><text x="274" y="256">guest app,</text><text x="274" y="274">unmodified</text><text x="274" y="296" class="sm">own address space</text>
 <text x="260" y="354" class="sm">window · input · IME</text>
 <rect x="440" y="176" width="170" height="194" class="box"/><text x="450" y="196" class="sm">app process</text>
-<rect x="454" y="208" width="142" height="104" class="cell"/><text x="464" y="232" class="hot b">compartment</text><text x="464" y="256">guest app,</text><text x="464" y="274">unmodified</text><text x="464" y="296" class="sm">own address space</text>
+<rect x="454" y="208" width="142" height="104" class="cell c3"/><text x="464" y="232" class="hot b">compartment</text><text x="464" y="256">guest app,</text><text x="464" y="274">unmodified</text><text x="464" y="296" class="sm">own address space</text>
 <text x="450" y="354" class="sm">window · input · IME</text>
-<line x1="145" y1="176" x2="145" y2="116" class="ln" marker-end="url(#ai)"/>
-<line x1="335" y1="176" x2="335" y2="116" class="ln" marker-end="url(#ai)"/>
-<line x1="525" y1="176" x2="525" y2="116" class="ln" marker-end="url(#ai)"/>
-<rect x="690" y="176" width="242" height="194" class="box" stroke-width="2.5"/>
+<line x1="145" y1="176" x2="145" y2="116" class="ln up" marker-end="url(#ai)"/>
+<line x1="335" y1="176" x2="335" y2="116" class="ln up" marker-end="url(#ai)"/>
+<line x1="525" y1="176" x2="525" y2="116" class="ln up" marker-end="url(#ai)"/>
+<rect x="690" y="176" width="242" height="194" class="box k" stroke-width="2.5"/>
 <text x="704" y="200" class="sm">kernel process</text>
 <text x="704" y="230" class="b">the guest's own kernel</text>
 <text x="704" y="252" class="sm">Linux · NT · XNU</text>
@@ -55,19 +67,25 @@ text{font-family:ui-monospace,'JetBrains Mono','Cascadia Mono',Consolas,monospac
 <text x="704" y="308">files, IPC</text>
 <rect x="704" y="324" width="214" height="30" fill="var(--fill)" stroke="var(--hot)" stroke-width="1.5"/>
 <text x="716" y="344" class="hot b">HAL drivers</text>
-<path d="M216 240 H250 M406 240 H440" class="hl" stroke-dasharray="3 3"/>
-<path d="M596 240 H688" class="hl" marker-end="url(#ah)"/>
+<path d="M216 240 H250 M406 240 H440" class="hl flow"/>
+<path d="M596 240 H688" class="hl flow" marker-end="url(#ah)"/>
 <text x="614" y="230" class="hot">syscall</text>
 <text x="614" y="264" class="sm">no VM</text>
-<path d="M811 354 V466" class="hl" marker-end="url(#ah)"/>
+<path d="M811 354 V466" class="hl flow" marker-end="url(#ah)"/>
 <text x="822" y="416" class="hot">HAL</text>
 <rect x="60" y="430" width="872" height="86" class="box"/>
 <text x="74" y="454" class="sm">host kernel and drivers</text>
 <rect x="74" y="468" width="104" height="34" class="dev"/><text x="86" y="490">GPU</text>
-<rect x="188" y="468" width="104" height="34" class="dev"/><text x="200" y="490">audio</text>
-<rect x="302" y="468" width="104" height="34" class="dev"/><text x="314" y="490">camera</text>
-<rect x="416" y="468" width="104" height="34" class="dev"/><text x="428" y="490">network</text>
-<rect x="530" y="468" width="104" height="34" class="dev"/><text x="542" y="490">files</text>
-<rect x="644" y="468" width="104" height="34" class="dev"/><text x="656" y="490">USB</text>
-<rect x="758" y="468" width="160" height="34" class="dev"/><text x="770" y="490">memory</text>
+<rect x="188" y="468" width="104" height="34" class="dev d2"/><text x="200" y="490">audio</text>
+<rect x="302" y="468" width="104" height="34" class="dev d3"/><text x="314" y="490">camera</text>
+<rect x="416" y="468" width="104" height="34" class="dev d4"/><text x="428" y="490">network</text>
+<rect x="530" y="468" width="104" height="34" class="dev d5"/><text x="542" y="490">files</text>
+<rect x="644" y="468" width="104" height="34" class="dev d6"/><text x="656" y="490">USB</text>
+<rect x="758" y="468" width="160" height="34" class="dev d7"/><text x="770" y="490">memory</text>
+<g class="pkt" fill="var(--hot)">
+<circle r="4"><animateMotion dur="3s" repeatCount="indefinite" path="M216 240 H688"/></circle>
+<circle r="4"><animateMotion dur="3s" begin="-1s" repeatCount="indefinite" path="M406 240 H688"/></circle>
+<circle r="4"><animateMotion dur="3s" begin="-2s" repeatCount="indefinite" path="M596 240 H688"/></circle>
+<circle r="4"><animateMotion dur="1.5s" begin="-.5s" repeatCount="indefinite" path="M811 354 V466"/></circle>
+</g>
 </svg>
