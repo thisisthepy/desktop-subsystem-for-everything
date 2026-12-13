@@ -1,0 +1,15 @@
+# The Windows version DSW runs.
+#
+# DSW chooses the one Windows build it runs and fits its kernel patches to that build, so
+# this file lists one version. Update it when DSW moves to a newer version, then run:
+#
+#   uv run .github/scripts/readme/dsw-timeline.py
+#
+# which rewrites .github/assets/dsw-support.svg for the README.
+#
+# label: the version as the README shows it, without the product name.
+# released: the version's general availability date.
+
+[[version]]
+label = "26H2"
+released = 2026-09-29

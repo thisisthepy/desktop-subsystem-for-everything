@@ -1,19 +1,24 @@
-# Keeps the public branch in step with develop, through a pull request.
+# Keeps the public branch in step with preview, through a pull request.
 #
 # `main` is protected, so nothing pushes to it directly. This workflow rebuilds the
-# `release` branch from develop with .github/scripts/release/sync-release.sh (which drops the internal
+# `release` branch from preview with .github/scripts/release/sync-release.sh (which drops the internal
 # planning documents) and opens a pull request from release into main. A human merges it.
 #
 # `main` is always an ancestor of `release`, so merging that pull request leaves main with
 # exactly the tree the script produced.
+#
+# preview is where the next release is prepared: it is made from develop and merged back
+# into it, while develop moves on to later work. Releases are published by hand from
+# release (reviewed) or preview (pre-releases); this workflow only rebuilds the branch and
+# opens the pull request, and builds nothing.
 name: Release sync
 
 on:
-  # develop on purpose, and the one workflow that should watch it. This is not a check on
-  # develop; it is the thing that turns develop into the published branch, so it has to
-  # run where the work lands.
+  # preview on purpose, and the one workflow that should watch it. This is not a check on
+  # preview; it is the thing that turns preview into the published branch, so it has to
+  # run where the release is prepared.
   push:
-    branches: [develop]
+    branches: [preview]
   workflow_dispatch:
 
 permissions:
@@ -26,9 +31,9 @@ concurrency:
 jobs:
   sync:
     name: Rebuild the release branch and open the pull request
-    # Only the official repository turns develop into its published branch
-    # (.github/scripts/release/official-repository.sh); a fork keeps its develop as it is.
-    if: github.repository == 'thisisthepy/desktop-subsystem-for-android'
+    # Only the official repository turns preview into its published branch
+    # (.github/scripts/release/official-repository.sh); a fork keeps its preview as it is.
+    if: github.repository == 'thisisthepy/desktop-subsystem-for-everything'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -40,11 +45,15 @@ jobs:
           # The script reads history from both branches, so a shallow clone will not do.
           fetch-depth: 0
 
-      - name: Rebuild the release branch from develop
+      - name: Rebuild the release branch from preview
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          ./.github/scripts/release/sync-release.sh --write
+          # A run started by hand on another branch has preview only as origin/preview.
+          if ! git rev-parse --verify -q refs/heads/preview >/dev/null; then
+            git update-ref refs/heads/preview refs/remotes/origin/preview
+          fi
+          ./.github/scripts/release/sync-release.sh --write --source preview
 
       - name: Push the release branch
         id: push
@@ -80,8 +89,8 @@ jobs:
           gh pr create \
             --base main \
             --head release \
-            --title "Publish develop to main" \
-            --body "Rebuilt from \`develop\` by \`.github/scripts/release/sync-release.sh\`.
+            --title "Publish preview to main" \
+            --body "Rebuilt from \`preview\` by \`.github/scripts/release/sync-release.sh\`.
 
           The internal planning documents (\`PROJECT.md\`, \`AGENTS.md\`, and the files directly under \`docs/\`) are excluded; the source, \`README.md\` and \`docs/locales/\` are not.
 

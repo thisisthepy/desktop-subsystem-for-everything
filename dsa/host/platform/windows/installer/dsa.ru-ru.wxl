@@ -1,8 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<!-- The package's own words in Russian, for a package built with -culture ru-RU. -->
-<WixLocalization Culture="ru-RU" Language="1049" xmlns="http://wixtoolset.org/schemas/v4/wxl">
-    <String Id="ArpComments" Value="Desktop Subsystem for Android является независимым проектом с открытым исходным кодом. Он не связан с Microsoft или Google, не одобрен и не спонсируется ими. Android является товарным знаком Google LLC." />
-    <String Id="SettingsShortcutDescription" Value="Параметры и состояние Desktop Subsystem for Android" />
-    <String Id="ApkFileType" Value="Пакет приложения APK" />
-    <String Id="ApkBundleType" Value="Набор разделённых APK" />
-</WixLocalization>

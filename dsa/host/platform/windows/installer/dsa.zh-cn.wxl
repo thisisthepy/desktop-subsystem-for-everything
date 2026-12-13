@@ -1,8 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<!-- The package's own words in Simplified Chinese, for a package built with -culture zh-CN. -->
-<WixLocalization Culture="zh-CN" Language="2052" xmlns="http://wixtoolset.org/schemas/v4/wxl">
-    <String Id="ArpComments" Value="Desktop Subsystem for Android 是一个独立的开源项目，与 Microsoft 或 Google 没有关联，也未获得二者的认可或赞助。Android 是 Google LLC 的商标。" />
-    <String Id="SettingsShortcutDescription" Value="Desktop Subsystem for Android 的设置和状态" />
-    <String Id="ApkFileType" Value="APK 应用包" />
-    <String Id="ApkBundleType" Value="拆分 APK 包" />
-</WixLocalization>

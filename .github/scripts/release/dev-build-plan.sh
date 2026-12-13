@@ -58,7 +58,7 @@ needs() {
     echo false
 }
 
-# The commit of the newest successful Development build on develop that still has the
+# The commit of the newest successful Development build on preview that still has the
 # artifact <name>, and its run, as "<run> <sha>"; nothing when there is none.
 last_with() {
     local name="$1" run sha has
@@ -70,7 +70,7 @@ last_with() {
             echo "$run $sha"
             return
         fi
-    done < <(gh run list --workflow dev-build.yml --branch develop --status success --limit 30 \
+    done < <(gh run list --workflow dev-build.yml --branch preview --status success --limit 30 \
         --json databaseId,headSha --jq '.[] | "\(.databaseId) \(.headSha)"')
 }
 

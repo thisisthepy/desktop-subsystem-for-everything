@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <!-- The DSL symbol: a window with a shell prompt. Draft, drawn in the style of the DSA symbol: one app window with a title bar. -->
+  <defs>
+    <linearGradient id="body" gradientUnits="userSpaceOnUse" x1="8" y1="12" x2="56" y2="60">
+      <stop offset="0" stop-color="#b8571a"/><stop offset="1" stop-color="#4a1c05"/>
+    </linearGradient>
+    <linearGradient id="bar" gradientUnits="userSpaceOnUse" x1="10" y1="2" x2="54" y2="28">
+      <stop offset="0" stop-color="#ffd9a8"/><stop offset=".5" stop-color="#ffa24d"/><stop offset="1" stop-color="#f07a1f"/>
+    </linearGradient>
+  </defs>
+  <g>
+    <path d="M13 12h38a9 9 0 0 1 9 9v28a9 9 0 0 1-9 9H13a9 9 0 0 1-9-9V21a9 9 0 0 1 9-9z" fill="url(#body)"/>
+    <path d="M13 12h38a9 9 0 0 1 9 9v4H4v-4a9 9 0 0 1 9-9z" fill="url(#bar)"/>
+    <circle cx="40" cy="18.5" r="2.3" fill="#6b2a08"/>
+    <circle cx="48" cy="18.5" r="2.3" fill="#6b2a08"/>
+    <path d="M15 33l8 6-8 6" stroke="#ffd9a8" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+    <path d="M28 47h14" stroke="#ffd9a8" stroke-width="3.6" stroke-linecap="round"/>
+  </g>
+</svg>

@@ -1,0 +1,107 @@
+# Brings the shared core (dsx/) and AGENTS.md over from the other repository.
+#
+# DSA (desktop-subsystem-for-android) and DSX (desktop-subsystem-for-everything) keep dsx/
+# and AGENTS.md identical ("Repositories" 5 in AGENTS.md). Both are public, so each reads the
+# other's develop without a credential and opens the sync pull request in itself with its own
+# GITHUB_TOKEN. Nothing needs a token that reaches across repositories.
+#
+# GitHub sends no event here when the other repository changes, and a timer that asks again
+# and again is not used. So the sync runs when this repository's develop moves, and by hand
+# (workflow_dispatch) right after the other repository merged a core change.
+name: Core sync
+
+on:
+  push:
+    branches: [develop]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: core-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Open the sync pull request with the other repository's core changes
+    if: >-
+      github.repository == 'thisisthepy/desktop-subsystem-for-android' ||
+      github.repository == 'thisisthepy/desktop-subsystem-for-everything'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: develop
+          fetch-depth: 0
+
+      - name: Pick the other repository
+        id: peer
+        run: |
+          if [[ "$GITHUB_REPOSITORY" == thisisthepy/desktop-subsystem-for-android ]]; then
+            echo "name=dsx" >> "$GITHUB_OUTPUT"
+            echo "repo=thisisthepy/desktop-subsystem-for-everything" >> "$GITHUB_OUTPUT"
+          else
+            echo "name=dsa" >> "$GITHUB_OUTPUT"
+            echo "repo=thisisthepy/desktop-subsystem-for-android" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Read the other repository
+        env:
+          PEER: ${{ steps.peer.outputs.repo }}
+        run: git clone -q --branch develop "https://github.com/${PEER}.git" "$RUNNER_TEMP/peer"
+
+      - name: Replay its core commits here
+        id: replay
+        env:
+          NAME: ${{ steps.peer.outputs.name }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # Start after the last commit already brought over, as the trailers here record;
+          # before the first sync, from where the two histories last met.
+          last="$(git log --format=%B develop | sed -n "s/^Core-Sync-From: ${NAME}@\([0-9a-f]\{40\}\)$/\1/p" | head -1)"
+          if [[ -n "$last" ]] && git -C "$RUNNER_TEMP/peer" cat-file -e "$last^{commit}" 2>/dev/null; then
+            before="$last"
+          else
+            git fetch -q "$RUNNER_TEMP/peer" develop
+            before="$(git merge-base develop FETCH_HEAD)"
+          fi
+          cd "$RUNNER_TEMP/peer"
+          set +e
+          branch="$(bash "$GITHUB_WORKSPACE/.github/scripts/core-sync/core-sync.sh" "$before" HEAD "$GITHUB_WORKSPACE" "$NAME" 2>"$RUNNER_TEMP/failed.txt")"
+          status=$?
+          set -e
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          cat "$RUNNER_TEMP/failed.txt"
+          if (( status != 0 && status != 2 )); then exit "$status"; fi
+
+      - name: Open or update the pull request
+        if: steps.replay.outputs.branch != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PEER: ${{ steps.peer.outputs.repo }}
+          NAME: ${{ steps.peer.outputs.name }}
+          BRANCH: ${{ steps.replay.outputs.branch }}
+        run: |
+          git push -q --force origin "$BRANCH"
+          if [[ -z "$(gh pr list --head "$BRANCH" --state open --json number -q '.[].number')" ]]; then
+            body="Commits that changed the shared core or AGENTS.md in ${PEER}. Each keeps its author and carries a Core-Sync-From trailer, so it is not sent back."
+            if [[ -s "$RUNNER_TEMP/failed.txt" ]]; then
+              body="$body"$'\n\n'"These did not apply and need to be carried by hand:"$'\n'"$(cat "$RUNNER_TEMP/failed.txt")"
+            fi
+            gh pr create --base develop --head "$BRANCH" \
+              --title "Chore: Sync the shared core from ${NAME^^}" --body "$body"
+          fi
+
+      - name: Report commits that did not apply
+        if: steps.replay.outputs.status == '2'
+        run: |
+          echo "::error::Some core commits from the other repository did not apply here."
+          cat "$RUNNER_TEMP/failed.txt"
+          exit 1

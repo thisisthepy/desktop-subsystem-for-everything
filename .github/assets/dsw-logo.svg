@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <!-- The DSW (Windmill) symbol: a window with windmill sails. Draft, drawn in the style of the DSA symbol: one app window with a title bar. -->
+  <defs>
+    <linearGradient id="body" gradientUnits="userSpaceOnUse" x1="8" y1="12" x2="56" y2="60">
+      <stop offset="0" stop-color="#1f62b8"/><stop offset="1" stop-color="#071f4a"/>
+    </linearGradient>
+    <linearGradient id="bar" gradientUnits="userSpaceOnUse" x1="10" y1="2" x2="54" y2="28">
+      <stop offset="0" stop-color="#bfe1ff"/><stop offset=".5" stop-color="#69b4ff"/><stop offset="1" stop-color="#2f86f0"/>
+    </linearGradient>
+  </defs>
+  <g>
+    <path d="M13 12h38a9 9 0 0 1 9 9v28a9 9 0 0 1-9 9H13a9 9 0 0 1-9-9V21a9 9 0 0 1 9-9z" fill="url(#body)"/>
+    <path d="M13 12h38a9 9 0 0 1 9 9v4H4v-4a9 9 0 0 1 9-9z" fill="url(#bar)"/>
+    <circle cx="40" cy="18.5" r="2.3" fill="#0b3570"/>
+    <circle cx="48" cy="18.5" r="2.3" fill="#0b3570"/>
+    <g transform="translate(32 41)" fill="#bfe1ff">
+      <path d="M0 0L2.5-12.5a3 3 0 0 0-5 0z" transform="rotate(20)"/>
+      <path d="M0 0L2.5-12.5a3 3 0 0 0-5 0z" transform="rotate(110)"/>
+      <path d="M0 0L2.5-12.5a3 3 0 0 0-5 0z" transform="rotate(200)"/>
+      <path d="M0 0L2.5-12.5a3 3 0 0 0-5 0z" transform="rotate(290)"/>
+      <circle r="2.6" fill="#0b3570"/>
+    </g>
+  </g>
+</svg>
