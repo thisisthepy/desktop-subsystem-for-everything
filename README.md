@@ -105,7 +105,7 @@ licence and activation are yours.
 DSG patches XNU at one pinned release and runs the matching macOS user space.
 
 <p align="center">
-  <img src=".github/assets/dsg-support.svg" alt="DSG supports macOS 26" width="860">
+  <img src=".github/assets/dsg-support.svg" alt="DSG supports macOS 27" width="860">
 </p>
 
 ## Contributing

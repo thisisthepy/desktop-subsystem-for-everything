@@ -100,7 +100,7 @@ DSW는 Windows를 싣지 않습니다. 사용자가 DSW를 통해 Microsoft에�
 DSG는 고정된 XNU 판에 패치를 적용하고, 그 판에 맞는 macOS 사용자 영역을 돌립니다.
 
 <p align="center">
-  <img src="../../.github/assets/dsg-support.svg" alt="DSG는 macOS 26을 지원합니다" width="860">
+  <img src="../../.github/assets/dsg-support.svg" alt="DSG는 macOS 27을 지원합니다" width="860">
 </p>
 
 ## 기여

@@ -1,8 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="860" height="162" viewBox="0 0 860 162" role="img" aria-labelledby="t">
 <title id="t">The versions DSL supports, by date</title>
 <style>
-:root{--fg:#0b2440;--muted:#5b6f80;--grid:#d5e0ea;--band:#2f86f0;--band-x:#a9cdf8;--line:#1a4f80;--bg:#ffffff}
-@media (prefers-color-scheme: dark){:root{--fg:#e6eef8;--muted:#8fa1b2;--grid:#24344d;--band:#69b4ff;--band-x:#1d3f66;--line:#7fa9d6;--bg:#0d1117}}
+:root{--fg:#3a1a06;--muted:#5b6f80;--grid:#f0dcc8;--band:#f07a1f;--band-x:#ffd9a8;--line:#b8571a;--ink:#4a1c05;--bg:#ffffff}
+@media (prefers-color-scheme: dark){:root{--fg:#e6eef8;--muted:#8fa1b2;--grid:#2a3140;--band:#ffa24d;--band-x:#6b2a08;--line:#ffd9a8;--bg:#0d1117}}
 text{font-family:'Segoe UI',system-ui,-apple-system,sans-serif;fill:var(--fg)}
 .m{fill:var(--muted);font-size:12px}.v{font-size:14px;font-weight:600}
 </style>
@@ -22,12 +22,12 @@ text{font-family:'Segoe UI',system-ui,-apple-system,sans-serif;fill:var(--fg)}
 <rect x="142.6" y="56.0" width="693.4" height="18" rx="9.0" fill="var(--band)"/>
 <rect x="776.0" y="56.0" width="60.0" height="18" rx="9.0" fill="var(--band-x)"/>
 <circle cx="142.6" cy="65.0" r="5" fill="var(--bg)" stroke="var(--line)" stroke-width="2"/>
-<text x="154.6" y="69.0" font-size="11" fill="#061a33" style="fill:#061a33">supported, released Apr 2024</text>
+<text x="154.6" y="69.0" font-size="11" fill="var(--ink)" style="fill:var(--ink)">supported, released Apr 2024</text>
 <text x="16" y="108.0" class="v">26.04 LTS</text>
 <rect x="437.4" y="94.0" width="398.6" height="18" rx="9.0" fill="var(--band)"/>
 <rect x="776.0" y="94.0" width="60.0" height="18" rx="9.0" fill="var(--band-x)"/>
 <circle cx="437.4" cy="103.0" r="5" fill="var(--bg)" stroke="var(--line)" stroke-width="2"/>
-<text x="449.4" y="107.0" font-size="11" fill="#061a33" style="fill:#061a33">supported, released Apr 2026</text>
+<text x="449.4" y="107.0" font-size="11" fill="var(--ink)" style="fill:var(--ink)">supported, released Apr 2026</text>
 <circle cx="102" cy="146" r="5" fill="none" stroke="var(--line)" stroke-width="2"/>
 <text x="112" y="150" class="m">release</text>
 <rect x="176" y="140" width="28" height="12" rx="6" fill="var(--band)"/>
