@@ -153,20 +153,22 @@ This file is shared by both repositories and kept identical in them (rule 5).
 
 ## Branches
 
-`develop` is where work happens. `release` and `main` are produced from it by
-`.github/scripts/release/sync-release.sh`, which strips `PROJECT.md`, `AGENTS.md`,
-`CLAUDE.md` if present, and everything directly under `docs/`. A file on `main` must
-therefore never depend on those documents; a comment may name them only as being on
-`develop`.
+`develop` is where work happens. `preview` is where the next release is prepared: it is
+made from `develop`, and its changes are merged back into `develop`. `release` and `main`
+are produced from `preview` by `.github/scripts/release/sync-release.sh`, which strips
+`PROJECT.md`, `AGENTS.md`, `CLAUDE.md` if present, and everything directly under `docs/`.
+A file on `main` must therefore never depend on those documents; a comment may name them
+only as being on `develop`.
 
-1. **Publishing is one way: develop to release to main.** A push to `develop` runs "Release
+1. **Publishing is one way: preview to release to main.** A push to `preview` runs "Release
    sync", which rebuilds `release` and opens a pull request from `release` into `main`. A
-   person merges it. Never merge `release` or `main` back into `develop`: their history
-   contains the deletion of the planning documents, and merging it replays that deletion as
-   if someone intended it.
-   Releases follow the same line. A release run from `main` is the reviewed release; one
-   from `develop` is a development build. Below 1.0 both are pre-releases; from 1.0 only
-   `main` may publish to the stable channel. The release workflow refuses any other branch.
+   person merges it. `main` only shows the published code. Never merge `release` or `main`
+   back into `develop` or `preview`: their history contains the deletion of the planning
+   documents, and merging it replays that deletion as if someone intended it.
+   Releases are published by hand, never on a push. A release run from `release` is the
+   reviewed release; one from `preview` is a pre-release or a Development build. Below 1.0
+   both are pre-releases; from 1.0 only `release` may publish to the stable channel. The
+   release workflow refuses any other branch, `main` and `develop` included.
 2. **Start every branch and worktree from `develop`.** A worktree created from the default
    branch starts on `main`, which has neither the planning documents nor the recent work.
    Check with `git log --oneline -1` before touching anything. Merging `develop` in
@@ -195,11 +197,11 @@ therefore never depend on those documents; a comment may name them only as being
       handles paths longer than 260 characters). Reporting "the folder is left" does not
       finish the cleanup: a folder still there at the end of the turn is listed in the
       report, and the next session removes it first (see "Where files go" 6).
-9. **Only `main`, `develop` and `release` stay on the remote.** A branch merged into
+9. **Only `main`, `develop`, `preview` and `release` stay on the remote.** A branch merged into
    `develop` is deleted; its commits are in `develop`, so nothing is kept for it.
 10. **Integrate on `develop` without waiting for CI.** Feature branches go into `develop` as soon as
     they are pushed; nobody waits for a pull request's checks. CI runs only on `develop`, and only
-    when started by hand (only Release sync starts on a push to `develop`), where the dispatching session builds and tests the integrated whole once and fixes what
+    when started by hand (nothing starts on a push to `develop`; Release sync starts on a push to `preview`), where the dispatching session builds and tests the integrated whole once and fixes what
     breaks there. Waiting for every branch's own run cost days of queues and conflicts.
 
 ## CI naming
@@ -212,8 +214,8 @@ Workflow files and names, in `.github/workflows/`:
   nothing. Development tests run only when started by hand, never on a push.
 - `checks.yml`, "Checks": every development test in one run, each as a job calling its
   workflow; its inputs choose which. Prefer it to starting several runs.
-- `release-sync.yml`, "Release sync": develop to main sync; its script is
-  `.github/scripts/release/sync-release.sh`.
+- `release-sync.yml`, "Release sync": preview to main sync, through `release`; its script
+  is `.github/scripts/release/sync-release.sh`.
 - `test-<target>.yml`, "<Target> test": a special check for one target, such as
   `test-kernel.yml` for the guest kernel.
 
@@ -524,9 +526,26 @@ Never introduce anything that violates these. If a task seems to require it, sto
 
 ## Architecture rules
 
-- **A dedicated VM, not the user's WSL (D1).** Android runs in its own lightweight VM, created
-  through HCS with WSL's memory return settings. Never change the user's `.wslconfig`, WSL
-  kernel or WSL distributions. A WSL container is only a later, second backend.
+- **Two structures, one per branch.** `preview` (1.2.0) keeps today's structure: the
+  dedicated VM below. `develop` (1.3.0) builds the new one: the guest's real kernel as one
+  host process, and every guest process as a host process with its own isolation
+  compartment (D34). A bug fix for the VM goes to `preview`; work on the new structure goes
+  to `develop` and never back into `preview`.
+- **The new structure (D34), on `develop`.** No VM. The real kernel runs as a host program
+  (`dsa-kernel.exe` on Windows); only its `arch/` is new, and everything above it (VFS,
+  network, scheduler, memory management, SELinux) stays the real kernel's. Each Android
+  process is one host process, and its compartment (WHP on Windows, Hypervisor.framework on
+  macOS) runs the app's code unmodified and sends every `syscall` to the kernel process.
+  App memory is the host process's ordinary memory: no reserved memory, no memory limit, no
+  guest zram. Files use the host's cache, so there is one cache. Devices are reached by host
+  calls behind the HAL: host sockets for the network, host files for sharing, only the USB
+  device the user picked. The sandbox has three layers: the guest kernel between apps and
+  the system, the compartment between apps and the host, and a low-privilege token (such as
+  AppContainer) between the kernel process and the host. Never add a VM, a compatibility
+  layer or a snapshot to it.
+- **A dedicated VM, not the user's WSL (D1), on `preview`.** Android runs in its own
+  lightweight VM, created through HCS with WSL's memory return settings. Never change the
+  user's `.wslconfig`, WSL kernel or WSL distributions.
 - **The project ships the kernel (D2).** The guest kernel has binder built in and ships with
   DSA. Never require a user to build or replace a kernel. Do not look up unexported kernel
   symbols at run time. Do not depend on ashmem; use memfd.
@@ -537,8 +556,11 @@ Never introduce anything that violates these. If a task seems to require it, sto
   remoting. The dxg path is research, recorded in `docs/RESEARCH.md`, until the owner
   decides otherwise.
 - **The boundary is the HAL (D5).** The kernel, ART and the framework stay in the guest.
-  Devices move to the host behind guest HAL services that send generated protocol
-  messages over vsock (hvsocket on Windows). Never forward system calls.
+  Devices move to the host behind guest HAL services. On `preview` they send generated
+  protocol messages over vsock (hvsocket on Windows); on `develop` the kernel process calls
+  the host directly. Never hand a guest system call to the host kernel in place of the
+  guest kernel; on a Linux host, only calls the guest kernel has already checked pass
+  through (D34).
 - **The host is the shell (D6).** No launcher, no SystemUI, no keyboard app in the guest
   image. Text input goes through the host IME and the agent's `InputConnection`; never
   round-trip composition through a guest keyboard.

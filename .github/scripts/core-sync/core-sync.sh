@@ -39,7 +39,7 @@ failed=()
 for c in "${commits[@]}"; do
   if (( ${#failed[@]} )); then failed+=("$c"); continue; fi
   head="$(git -C "$peer" rev-parse HEAD)"
-  if git format-patch -1 --stdout "$c" -- "${paths[@]}" | git -C "$peer" am -3 --empty=drop -q; then
+  if git format-patch -1 --stdout "$c" -- "${paths[@]}" | git -C "$peer" am -3 --empty=drop -q >&2; then
     if [[ "$(git -C "$peer" rev-parse HEAD)" != "$head" ]]; then
       git -C "$peer" commit -q --amend --no-edit --trailer "Core-Sync-From: $self@$c"
     fi

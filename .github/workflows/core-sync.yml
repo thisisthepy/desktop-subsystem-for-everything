@@ -73,7 +73,7 @@ jobs:
           fi
           cd "$RUNNER_TEMP/peer"
           set +e
-          branch="$("$GITHUB_WORKSPACE/.github/scripts/core-sync/core-sync.sh" "$before" HEAD "$GITHUB_WORKSPACE" "$NAME" 2>"$RUNNER_TEMP/failed.txt")"
+          branch="$(bash "$GITHUB_WORKSPACE/.github/scripts/core-sync/core-sync.sh" "$before" HEAD "$GITHUB_WORKSPACE" "$NAME" 2>"$RUNNER_TEMP/failed.txt")"
           status=$?
           set -e
           echo "branch=$branch" >> "$GITHUB_OUTPUT"

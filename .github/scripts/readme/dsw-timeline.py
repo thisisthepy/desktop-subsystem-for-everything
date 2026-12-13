@@ -1,0 +1,104 @@
+# /// script
+# requires-python = ">=3.11"
+# ///
+"""Draws the DSW version timeline for the README from dsw-versions.toml.
+
+Usage: uv run .github/scripts/readme/dsw-timeline.py
+
+Each listed version gets a row: a marker at its release and a solid band from there on,
+for as long as DSW runs it. DSW runs one version at a time, so the file normally holds
+one row. The picture follows GitHub's light or dark theme through prefers-color-scheme
+inside the SVG.
+"""
+
+import argparse
+import datetime as dt
+import tomllib
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[2]
+DATA = HERE / "dsw-versions.toml"
+OUT = ROOT / ".github" / "assets" / "dsw-support.svg"
+
+WIDTH = 860
+LEFT = 96
+RIGHT = 24
+TOP = 46
+ROW = 38
+BAR = 18
+
+
+def load():
+    with DATA.open("rb") as f:
+        return sorted(tomllib.load(f)["version"], key=lambda r: r["released"])
+
+
+def svg(rows):
+    start = dt.date(min(r["released"] for r in rows).year, 1, 1)
+    end = dt.date(max(r["released"] for r in rows).year + 3, 1, 1)
+    span = (end - start).days
+    plot = WIDTH - LEFT - RIGHT
+
+    def x(day):
+        return LEFT + plot * (day - start).days / span
+
+    height = TOP + ROW * len(rows) + 40
+    out = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{WIDTH}" height="{height}" '
+        f'viewBox="0 0 {WIDTH} {height}" role="img" aria-labelledby="t">',
+        '<title id="t">The version DSW runs, by date</title>',
+        "<style>",
+        ":root{--fg:#0b2440;--muted:#5b6f80;--grid:#d5e0ea;--band:#2f86f0;"
+        "--band-x:#a9cdf8;--line:#1a4f80;--bg:#ffffff}",
+        "@media (prefers-color-scheme: dark){:root{--fg:#e6eef8;--muted:#8fa1b2;"
+        "--grid:#24344d;--band:#69b4ff;--band-x:#1d3f66;--line:#7fa9d6;"
+        "--bg:#0d1117}}",
+        "text{font-family:'Segoe UI',system-ui,-apple-system,sans-serif;fill:var(--fg)}",
+        ".m{fill:var(--muted);font-size:12px}.v{font-size:14px;font-weight:600}",
+        "</style>",
+        f'<rect width="{WIDTH}" height="{height}" rx="12" fill="var(--bg)"/>',
+    ]
+    for year in range(start.year, end.year + 1):
+        gx = x(dt.date(year, 1, 1))
+        out.append(f'<line x1="{gx:.1f}" y1="{TOP - 14}" x2="{gx:.1f}" '
+                   f'y2="{TOP + ROW * len(rows)}" stroke="var(--grid)"/>')
+        if year < end.year:
+            mid = x(dt.date(year, 7, 1))
+            out.append(f'<text x="{mid:.1f}" y="{TOP - 20}" text-anchor="middle" '
+                       f'class="m">{year}</text>')
+    for i, r in enumerate(rows):
+        cy = TOP + ROW * i + ROW / 2
+        rx = x(r["released"])
+        ex = x(end)
+        out.append(f'<text x="16" y="{cy + 5:.1f}" class="v">{r["label"]}</text>')
+        out.append(f'<rect x="{rx:.1f}" y="{cy - BAR / 2:.1f}" width="{ex - rx:.1f}" '
+                   f'height="{BAR}" rx="{BAR / 2}" fill="var(--band)"/>')
+        fade = min(60.0, ex - rx)
+        out.append(f'<rect x="{ex - fade:.1f}" y="{cy - BAR / 2:.1f}" width="{fade:.1f}" '
+                   f'height="{BAR}" rx="{BAR / 2}" fill="var(--band-x)"/>')
+        out.append(f'<circle cx="{rx:.1f}" cy="{cy:.1f}" r="5" fill="var(--bg)" '
+                   f'stroke="var(--line)" stroke-width="2"/>')
+        out.append(f'<text x="{rx + 12:.1f}" y="{cy + 4:.1f}" font-size="11" '
+                   f'fill="#061a33" style="fill:#061a33">supported, released '
+                   f'{r["released"]:%b %Y}</text>')
+    ly = height - 12
+    out += [
+        f'<circle cx="{LEFT + 6}" cy="{ly - 4}" r="5" fill="none" stroke="var(--line)" stroke-width="2"/>',
+        f'<text x="{LEFT + 16}" y="{ly}" class="m">release</text>',
+        f'<rect x="{LEFT + 80}" y="{ly - 10}" width="28" height="12" rx="6" fill="var(--band)"/>',
+        f'<text x="{LEFT + 114}" y="{ly}" class="m">supported by DSW</text>',
+        "</svg>",
+    ]
+    return "\n".join(out) + "\n"
+
+
+def main():
+    argparse.ArgumentParser(description=__doc__).parse_args()
+    OUT.parent.mkdir(parents=True, exist_ok=True)
+    OUT.write_text(svg(load()), encoding="utf-8", newline="\n")
+    print(f"wrote {OUT.relative_to(ROOT).as_posix()}")
+
+
+if __name__ == "__main__":
+    main()
