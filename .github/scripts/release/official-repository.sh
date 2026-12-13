@@ -11,7 +11,7 @@
 
 set -euo pipefail
 
-official="thisisthepy/desktop-subsystem-for-android"
+official="thisisthepy/desktop-subsystem-for-everything"
 
 case "${1:-}" in
     "")
@@ -20,7 +20,7 @@ case "${1:-}" in
     --require)
         repo="${GITHUB_REPOSITORY:?the repository is not set (GITHUB_REPOSITORY)}"
         if [[ "$repo" != "$official" ]]; then
-            echo "::error::This run is in $repo. Only $official publishes DSA (releases, image and program lists, the site, the release branch); a fork makes Development builds, which publish nothing (dev-build.yml)." >&2
+            echo "::error::This run is in $repo. Only $official publishes DSX (releases and the release branch); a fork publishes nothing." >&2
             exit 1
         fi
         echo "publishing from the official repository $official"

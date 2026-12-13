@@ -33,7 +33,7 @@ jobs:
     name: Rebuild the release branch and open the pull request
     # Only the official repository turns preview into its published branch
     # (.github/scripts/release/official-repository.sh); a fork keeps its preview as it is.
-    if: github.repository == 'thisisthepy/desktop-subsystem-for-android'
+    if: github.repository == 'thisisthepy/desktop-subsystem-for-everything'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

@@ -538,8 +538,11 @@ Never introduce anything that violates these. If a task seems to require it, sto
   macOS) runs the app's code unmodified and sends every `syscall` to the kernel process.
   App memory is the host process's ordinary memory: no reserved memory, no memory limit, no
   guest zram. Files use the host's cache, so there is one cache. Devices are reached by host
-  calls behind the HAL: host sockets for the network, host files for sharing, only the USB
-  device the user picked. The sandbox has three layers: the guest kernel between apps and
+  calls behind the HAL, so an app uses a device as any host program does: host sockets for
+  the network, host files for sharing, and a USB device opened on the host when the app
+  opens it and released when it closes it. There is no step that hands a device over, no
+  per-device consent and no virtual hardware; whether two programs can share a device is
+  the host OS's own rule. The sandbox has three layers: the guest kernel between apps and
   the system, the compartment between apps and the host, and a low-privilege token (such as
   AppContainer) between the kernel process and the host. Never add a VM, a compatibility
   layer or a snapshot to it.
