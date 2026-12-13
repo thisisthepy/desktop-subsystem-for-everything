@@ -1,8 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="860" height="124" viewBox="0 0 860 124" role="img" aria-labelledby="t">
 <title id="t">The versions DSW supports, by date</title>
 <style>
-:root{--fg:#0b2440;--muted:#5b6f80;--grid:#d5e0ea;--band:#2f86f0;--band-x:#a9cdf8;--line:#1a4f80;--bg:#ffffff}
-@media (prefers-color-scheme: dark){:root{--fg:#e6eef8;--muted:#8fa1b2;--grid:#24344d;--band:#69b4ff;--band-x:#1d3f66;--line:#7fa9d6;--bg:#0d1117}}
+:root{--fg:#0b2440;--muted:#5b6f80;--grid:#d5e0ea;--band:#2f86f0;--band-x:#a9cdf8;--line:#1a4f80;--ink:#061a33;--bg:#ffffff}
+@media (prefers-color-scheme: dark){:root{--fg:#e6eef8;--muted:#8fa1b2;--grid:#2a3140;--band:#69b4ff;--band-x:#1d3f66;--line:#7fa9d6;--bg:#0d1117}}
 text{font-family:'Segoe UI',system-ui,-apple-system,sans-serif;fill:var(--fg)}
 .m{fill:var(--muted);font-size:12px}.v{font-size:14px;font-weight:600}
 </style>
@@ -18,7 +18,7 @@ text{font-family:'Segoe UI',system-ui,-apple-system,sans-serif;fill:var(--fg)}
 <rect x="279.0" y="56.0" width="557.0" height="18" rx="9.0" fill="var(--band)"/>
 <rect x="776.0" y="56.0" width="60.0" height="18" rx="9.0" fill="var(--band-x)"/>
 <circle cx="279.0" cy="65.0" r="5" fill="var(--bg)" stroke="var(--line)" stroke-width="2"/>
-<text x="291.0" y="69.0" font-size="11" fill="#061a33" style="fill:#061a33">supported, released Sep 2026</text>
+<text x="291.0" y="69.0" font-size="11" fill="var(--ink)" style="fill:var(--ink)">supported, released Sep 2026</text>
 <circle cx="102" cy="108" r="5" fill="none" stroke="var(--line)" stroke-width="2"/>
 <text x="112" y="112" class="m">release</text>
 <rect x="176" y="102" width="28" height="12" rx="6" fill="var(--band)"/>

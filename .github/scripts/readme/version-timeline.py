@@ -26,12 +26,27 @@ ROW = 38
 BAR = 18
 
 
+# Each subsystem's colours come from its logo (.github/assets/<name>-logo.svg).
+COLORS = {
+    "DSL": {"fg": "#3a1a06", "grid": "#f0dcc8", "band": "#f07a1f", "band_x": "#ffd9a8",
+            "line": "#b8571a", "ink": "#4a1c05", "band_d": "#ffa24d", "band_xd": "#6b2a08",
+            "line_d": "#ffd9a8"},
+    "DSW": {"fg": "#0b2440", "grid": "#d5e0ea", "band": "#2f86f0", "band_x": "#a9cdf8",
+            "line": "#1a4f80", "ink": "#061a33", "band_d": "#69b4ff", "band_xd": "#1d3f66",
+            "line_d": "#7fa9d6"},
+    "DSG": {"fg": "#04363a", "grid": "#cdeeea", "band": "#1fbfae", "band_x": "#b8fff4",
+            "line": "#138a80", "ink": "#04363a", "band_d": "#4ee6d2", "band_xd": "#06514d",
+            "line_d": "#b8fff4"},
+}
+
+
 def load(name):
     with (HERE / f"{name}-versions.toml").open("rb") as f:
         return sorted(tomllib.load(f)["version"], key=lambda r: r["released"])
 
 
 def svg(rows, product):
+    c = COLORS[product]
     start = dt.date(min(r["released"] for r in rows).year, 1, 1)
     end = dt.date(max(r["released"] for r in rows).year + 3, 1, 1)
     span = (end - start).days
@@ -46,10 +61,10 @@ def svg(rows, product):
         f'viewBox="0 0 {WIDTH} {height}" role="img" aria-labelledby="t">',
         f'<title id="t">The versions {product} supports, by date</title>',
         "<style>",
-        ":root{--fg:#0b2440;--muted:#5b6f80;--grid:#d5e0ea;--band:#2f86f0;"
-        "--band-x:#a9cdf8;--line:#1a4f80;--bg:#ffffff}",
+        f":root{{--fg:{c['fg']};--muted:#5b6f80;--grid:{c['grid']};--band:{c['band']};"
+        f"--band-x:{c['band_x']};--line:{c['line']};--ink:{c['ink']};--bg:#ffffff}}",
         "@media (prefers-color-scheme: dark){:root{--fg:#e6eef8;--muted:#8fa1b2;"
-        "--grid:#24344d;--band:#69b4ff;--band-x:#1d3f66;--line:#7fa9d6;"
+        f"--grid:#2a3140;--band:{c['band_d']};--band-x:{c['band_xd']};--line:{c['line_d']};"
         "--bg:#0d1117}}",
         "text{font-family:'Segoe UI',system-ui,-apple-system,sans-serif;fill:var(--fg)}",
         ".m{fill:var(--muted);font-size:12px}.v{font-size:14px;font-weight:600}",
@@ -77,7 +92,7 @@ def svg(rows, product):
         out.append(f'<circle cx="{rx:.1f}" cy="{cy:.1f}" r="5" fill="var(--bg)" '
                    f'stroke="var(--line)" stroke-width="2"/>')
         out.append(f'<text x="{rx + 12:.1f}" y="{cy + 4:.1f}" font-size="11" '
-                   f'fill="#061a33" style="fill:#061a33">supported, released '
+                   f'fill="var(--ink)" style="fill:var(--ink)">supported, released '
                    f'{r["released"]:%b %Y}</text>')
     ly = height - 12
     out += [
