@@ -108,6 +108,28 @@ DSG patches XNU at one pinned release and runs the matching macOS user space.
   <img src=".github/assets/dsg-support.svg" alt="DSG supports macOS 26" width="860">
 </p>
 
+## Contributing
+
+DSX is young and still being stabilized, so every report helps, whether or not you have a
+fix in hand.
+
+<p>
+  <a href="https://github.com/thisisthepy/desktop-subsystem-for-everything/issues/new"><img alt="Open an issue" src="https://img.shields.io/badge/GitHub-open%20an%20issue-24292f?logo=github&amp;logoColor=white"></a>
+  <a href="https://discord.gg/MtpQnR4eQQ"><img alt="Join the Discord" src="https://img.shields.io/badge/Discord-join%20the%20chat-5865F2?logo=discord&amp;logoColor=white"></a>
+</p>
+
+- **Found a bug or have an idea?** [Open an issue](https://github.com/thisisthepy/desktop-subsystem-for-everything/issues/new). Say what you did and
+  what happened, with the subsystem (DSL, DSW or DSG), your host system and its version, and
+  the guest version.
+- **Want to ask first or just talk it through?** Come to the
+  [Discord](https://discord.gg/MtpQnR4eQQ). Questions, what you are trying to run, and early feedback are all
+  welcome there.
+- **Sending a change?** Work happens on the `develop` branch; releases are prepared on
+  `preview`, and `main` shows the published code.
+  Open bug fixes against `preview` and new features against `develop`, with one logical change per commit and a test for
+  every behaviour change. Generated protocol code is never edited by hand. Please do not use
+  em dashes in text: a repository check rejects them.
+
 ## License
 
 [Apache-2.0](https://github.com/thisisthepy/desktop-subsystem-for-everything/blob/main/LICENSE).
