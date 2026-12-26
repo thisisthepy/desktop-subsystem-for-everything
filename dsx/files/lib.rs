@@ -14,6 +14,7 @@
 //! - [`folder_watch`] (Windows, Linux and macOS): hears what comes, goes or is replaced in a
 //!   folder, from the host, with no timer.
 //! - [`image`]: disk images and tarballs of a guest's files, made and read without the host's programs.
+//! - `lent_file` (Windows): a part of a file that a guest's program lends a program of the host.
 //! - [`passing`]: a connection between two processes that carries open files beside bytes.
 //! - [`plain_file`]: writing on at the end of a file without following a link in its place.
 //! - `held_folder` (Windows): a folder held open from the root of its drive down while a service
@@ -37,6 +38,9 @@ pub mod guest_view;
 pub mod held_folder;
 pub mod held_folders;
 pub mod image;
+#[cfg(windows)]
+#[path = "lent_file.mingw.rs"]
+pub mod lent_file;
 #[cfg(any(
     windows,
     target_os = "linux",

@@ -5,6 +5,11 @@
  *   read      read() of all of it into new memory
  *   map       the file mapped, and read in order
  *   threads   the file mapped, and read by several threads, each its own part in order
+ *   copy      the file mapped, and copied 4 MiB at a time into memory that something holds, as a program does
+ *             that gives its GPU a model from memory the GPU's driver has registered
+ *
+ * Here io_uring holds that memory (it registers it as a buffer), which any Linux has. Where a user may not do
+ * that, it is memory that nobody holds, and the line says so.
  *
  * Each is done with a file that was not read since it was written, and then once more. It says how long that
  * took, the most memory the process had meanwhile (VmHWM), and what it had when it was done with the file and
@@ -16,7 +21,7 @@
  *   clang --target=x86_64-linux-gnu -O2 -ffreestanding -fno-stack-protector -nostdlib -static \
  *     -fuse-ld=lld -o model model.c
  *   model <folder>... [-m <MiB>]             makes its files in each folder, 4096 MiB if there is room
- *   model -f <file> read|map|threads         does one way with a file that is there, and leaves it
+ *   model -f <file> read|map|threads|copy    does one way with a file that is there, and leaves it
  *
  * Give both systems the same -m to compare them: each knows only its own memory. The size is made smaller, and
  * that is said, where the disk or the memory has too little: a file and its copy in memory have to fit.
@@ -64,7 +69,7 @@ typedef unsigned int half;
 #define PAST_CACHE 040000	/* O_DIRECT */
 enum { READ = 0, WRITE = 1, CLOSE = 3, MMAP = 9, MUNMAP = 11, PREAD = 17, GETPID = 39, FORK = 56, WAIT = 61,
        FSYNC = 74, UNLINK = 263, STATFS = 137, FUTEX = 202, GETAFFINITY = 204, ADVISE = 221, CLOCK = 228,
-       EXIT = 60, EXIT_ALL = 231, OPENAT = 257 };
+       EXIT = 60, EXIT_ALL = 231, OPENAT = 257, RING_SETUP = 425, RING_REGISTER = 427 };
 
 static long call(long number, long a, long b, long c, long d, long e, long f)
 {
@@ -107,7 +112,7 @@ __asm__(
 #define PAST_CACHE 0200000
 enum { READ = 63, WRITE = 64, CLOSE = 57, MMAP = 222, MUNMAP = 215, PREAD = 67, GETPID = 172, FORK = 220,
        WAIT = 260, FSYNC = 82, UNLINK = 35, STATFS = 43, FUTEX = 98, GETAFFINITY = 123, ADVISE = 223,
-       CLOCK = 113, EXIT = 93, EXIT_ALL = 94, OPENAT = 56 };
+       CLOCK = 113, EXIT = 93, EXIT_ALL = 94, OPENAT = 56, RING_SETUP = 425, RING_REGISTER = 427 };
 
 static long call(long number, long a, long b, long c, long d, long e, long f)
 {
@@ -460,7 +465,53 @@ static word map_it(long file, word length, word threads, word *took)
 	return sum;
 }
 
-static const char *const ways[] = { "read", "map", "threads" };
+/* Copies `length` bytes, a multiple of 64, as fast as a library does. The compiler would call memcpy() here. */
+static void copy_words(char *to, const char *from, word length)
+{
+#if defined(__x86_64__)
+	__asm__ volatile("rep movsb" : "+D" (to), "+S" (from), "+c" (length) : : "memory");
+#else
+	__asm__ volatile(
+"1:	ldp	q0, q1, [%1], #32\n"
+"	ldp	q2, q3, [%1], #32\n"
+"	stp	q0, q1, [%0], #32\n"
+"	stp	q2, q3, [%0], #32\n"
+"	subs	%2, %2, #64\n"
+"	b.ne	1b\n" : "+r" (to), "+r" (from), "+r" (length) : : "v0", "v1", "v2", "v3", "cc", "memory");
+#endif
+}
+
+/* As the others, with what is held made ready before the clock starts: a driver's registered memory is used again. */
+static word copy_it(long file, word length, word *took, int *held)
+{
+	/* struct io_uring_params, and what is registered: IORING_REGISTER_BUFFERS is 0. */
+	word about[15] = { 0 }, buffer[2], from, at, sum = 0;
+	char *to = map(CHUNK, READ_WRITE, MAP_OWN, -1);
+	const char *there;
+	long ring = call(RING_SETUP, 1, (long)about, 0, 0, 0, 0);
+
+	buffer[0] = (word)to;
+	buffer[1] = CHUNK;
+	*held = ring >= 0 && !call(RING_REGISTER, ring, 0, (long)buffer, 1, 0, 0);
+	/* Its pages are there in either case. */
+	for (at = 0; at < CHUNK; at += PAGE)
+		*(volatile char *)(to + at) = 1;
+	from = now();
+	there = map(length, READ_ONLY, MAP_PRIVATE, file);
+	for (at = 0; at < length; at += CHUNK) {
+		copy_words(to, there + at, CHUNK);
+		sum += sum_of(to, CHUNK);
+	}
+	*took = now() - from;
+	must(call(MUNMAP, (long)there, (long)length, 0, 0, 0, 0), "munmap");
+	if (ring >= 0)
+		call(CLOSE, ring, 0, 0, 0, 0, 0);
+	must(call(MUNMAP, (long)to, CHUNK, 0, 0, 0, 0), "munmap");
+	return sum;
+}
+
+#define WAYS 4UL
+static const char *const ways[WAYS] = { "read", "map", "threads", "copy" };
 
 /* One way in a process of its own, whose memory is its alone. Its line, and whether the sum is right. */
 static void goes(const char *path, word length, word way, const char *when, const word *sum)
@@ -471,6 +522,7 @@ static void goes(const char *path, word length, word way, const char *when, cons
 	if (!child) {
 		word count = processors(), took = 0, look = 0, found, before, first = when[0] == 'f';
 		long file;
+		int held = 1;
 
 		made = 0;
 		if (count > MOST_THREADS)
@@ -482,7 +534,12 @@ static void goes(const char *path, word length, word way, const char *when, cons
 		}
 		file = must(call(OPENAT, AT_CWD, (long)path, 0, 0, 0, 0), path);
 		before = figure("/proc/self/status", "VmRSS:");
-		found = way ? map_it(file, length, way == 1 ? 1 : count, &took) : read_it(file, length, &took);
+		if (way == 0)
+			found = read_it(file, length, &took);
+		else if (way == 3)
+			found = copy_it(file, length, &took, &held);
+		else
+			found = map_it(file, length, way == 1 ? 1 : count, &took);
 		call(CLOSE, file, 0, 0, 0, 0, 0);
 		put("model: ");
 		put(ways[way]);
@@ -511,6 +568,8 @@ static void goes(const char *path, word length, word way, const char *when, cons
 			put(", a page alone took ns");
 			put_number(look, 8);
 		}
+		if (!held)
+			put(", into memory that nobody holds");
 		say();
 		if (sum && found != *sum) {
 			put("model: failed: the file came with other bytes");
@@ -599,7 +658,7 @@ static void in_folder(const char *folder, word wanted)
 		path[at++] = (char)('0' + number % 10);
 	while (number /= 10);
 	path[at] = 0;
-	for (way = 0; way < 3; way++) {
+	for (way = 0; way < WAYS; way++) {
 		word sum = make(path, length);
 
 		goes(path, length, way, "first", &sum);
@@ -611,7 +670,7 @@ static void in_folder(const char *folder, word wanted)
 
 static void usage(void)
 {
-	put("usage: model <folder>... [-m <MiB>] | model -f <file> read|map|threads");
+	put("usage: model <folder>... [-m <MiB>] | model -f <file> read|map|threads|copy");
 	say();
 	leave(2);
 }
@@ -626,9 +685,9 @@ void begin(word *start)
 	if (count == 4 && same(arguments[1], "-f")) {
 		word length;
 
-		for (at = 0; at < 3 && !same(arguments[3], ways[at]); at++)
+		for (at = 0; at < WAYS && !same(arguments[3], ways[at]); at++)
 			;
-		if (at == 3)
+		if (at == WAYS)
 			usage();
 		length = length_of(arguments[2]);
 		if (!length)

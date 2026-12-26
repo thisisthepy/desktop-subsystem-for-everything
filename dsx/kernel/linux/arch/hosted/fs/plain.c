@@ -3,6 +3,8 @@
  * hosted_data mounted with `plain`: what a file holds is in the host's file as it is, and in memory
  * once, in the host's cache. A read copies from there and a write copies there. A program that maps a
  * file has the host's own pages of it (pages.c). Nothing of a file is in the kernel's cache.
+ * A large read goes straight into memory that the program lent a driver (straight.c), and past the
+ * host's cache when it asks for that and the host's disk has all that was written.
  *
  * The host's file ends where the file ends, so any program of the host reads it right. The host alone
  * counts its room: ext4 has names, owners and attributes, and no block for what a file holds.
@@ -39,10 +41,12 @@
 
 #include <asm/host.h>
 
+#include "data.h"
 #include "data_inode.h"
 #include "left.h"
 #include "order.h"
 #include "plain.h"
+#include "straight.h"
 
 /* The most that one call reads or writes at a time. */
 #define PLAIN_MOST	SZ_64K
@@ -194,22 +198,119 @@ static int plain_extend(struct inode *inode, unsigned long host, loff_t pos, lof
 
 /* -------- read and write -------- */
 
+/*
+ * The host's file of `inode` past the host's cache, or 0 when a read is to go through that: some of what was
+ * written may be in the cache alone, or in the memory of programs. Whoever's write came back before this is
+ * asked has said so (plain_changed(), shown_file.written). The caller has the invalidate lock.
+ */
+static unsigned long plain_past(struct inode *inode)
+{
+	struct data_inode *di = DI(inode);
+	unsigned long past = 0;
+	struct hosted_about about;
+
+	mutex_lock(&di->host_lock);
+	if (di->host && !di->unsynced && !READ_ONCE(di->shown.written)) {
+		if (!di->direct) {
+			long open = data_open_host(FS(inode->i_sb), inode->i_ino, &about, false,
+						   HOSTED_READ | HOSTED_DIRECT);
+
+			if (open > 0)
+				di->direct = open;
+		}
+		past = di->direct;
+	}
+	mutex_unlock(&di->host_lock);
+	return past;
+}
+
+int hosted_data_lent(struct file *file, unsigned long *open, bool *past)
+{
+	struct inode *inode = file_inode(file);
+	struct data_inode *di = DI(inode);
+	long host;
+
+	if (!plain_file(file))
+		return -EOPNOTSUPP;
+	host = plain_host(inode, false);
+	if (host <= 0)
+		return host ?: -ENODATA;
+	*open = host;
+	mutex_lock(&di->host_lock);
+	*past = !di->unsynced && !READ_ONCE(di->shown.written);
+	mutex_unlock(&di->host_lock);
+	return 0;
+}
+
+/* A large read into memory that the kernel has (straight_fn). */
+static long plain_read_straight(void *of, loff_t pos, const struct hosted_part *parts, unsigned int count,
+				size_t length, bool whole)
+{
+	struct kiocb *iocb = of;
+	struct inode *inode = file_inode(iocb->ki_filp);
+	struct data_fs *fs = FS(inode->i_sb);
+	unsigned long past = 0;
+	long host, answer = 0;
+
+	filemap_invalidate_lock_shared(inode->i_mapping);
+	host = plain_host(inode, false);
+	/* The end of the file, and what of it the host's file has not, are for the read that fills it with zeros. */
+	if (host > 0 && pos + length <= i_size_read(inode)) {
+		if (whole && iocb->ki_flags & IOCB_DIRECT)
+			past = plain_past(inode);
+		if (past)
+			answer = hosted_host->file_read_parts(past, pos, parts, count);
+		if (answer <= 0) {
+			past = 0;
+			answer = hosted_host->file_read_parts(host, pos, parts, count);
+		}
+	}
+	filemap_invalidate_unlock_shared(inode->i_mapping);
+	if (answer <= 0)
+		return 0;
+	atomic_long_inc(&fs->straight);
+	if (past)
+		atomic_long_inc(&fs->past);
+	return answer;
+}
+
 static ssize_t plain_read_iter(struct kiocb *iocb, struct iov_iter *to)
 {
 	struct file *file = iocb->ki_filp;
 	struct inode *inode = file_inode(file);
-	size_t room = min_t(size_t, iov_iter_count(to), PLAIN_MOST);
-	ssize_t done = 0;
+	/* Past the host's cache a read waits for the disk each time, so it asks for more at once. */
+	bool direct = iocb->ki_flags & IOCB_DIRECT && iov_iter_count(to) >= STRAIGHT_LEAST &&
+		      PAGE_ALIGNED(iocb->ki_pos);
+	char *bytes = NULL;
+	ssize_t done = 0, came;
 	long answer = 0;
-	char *bytes;
+	size_t room;
 
-	if (!room)
+	if (!iov_iter_count(to))
 		return 0;
-	bytes = kvmalloc(room, GFP_KERNEL);
+	while ((came = straight_read(to, iocb->ki_pos, i_size_read(inode) - iocb->ki_pos, plain_read_straight,
+				     iocb))) {
+		iocb->ki_pos += came;
+		done += came;
+		if (fatal_signal_pending(current))
+			goto out;
+	}
+	if (!iov_iter_count(to))
+		goto out;
+	if (direct) {
+		room = min_t(size_t, PAGE_ALIGN(iov_iter_count(to)), STRAIGHT_MOST);
+		bytes = kvmalloc(room, GFP_KERNEL | __GFP_NOWARN);
+		direct = bytes && PAGE_ALIGNED(bytes);
+	}
+	if (!bytes) {
+		room = min_t(size_t, iov_iter_count(to), PLAIN_MOST);
+		bytes = kvmalloc(room, GFP_KERNEL);
+	}
 	if (!bytes)
-		return -ENOMEM;
+		return done ?: -ENOMEM;
 	while (iov_iter_count(to)) {
 		size_t length = min(iov_iter_count(to), room), copied;
+		unsigned long past;
 		loff_t size;
 		long host;
 
@@ -225,7 +326,15 @@ static ssize_t plain_read_iter(struct kiocb *iocb, struct iov_iter *to)
 		}
 		length = min_t(loff_t, length, size - iocb->ki_pos);
 		host = plain_host(inode, false);
-		answer = host > 0 ? hosted_host->file_read(host, iocb->ki_pos, bytes, length) : host;
+		past = host > 0 && direct && PAGE_ALIGNED(iocb->ki_pos) ? plain_past(inode) : 0;
+		if (past) {
+			answer = hosted_host->file_read(past, iocb->ki_pos, bytes, PAGE_ALIGN(length));
+			if (answer > 0)
+				atomic_long_inc(&FS(inode->i_sb)->past);
+			answer = min_t(long, answer, length);
+		}
+		if (!past || answer < 0)
+			answer = host > 0 ? hosted_host->file_read(host, iocb->ki_pos, bytes, length) : host;
 		filemap_invalidate_unlock_shared(inode->i_mapping);
 		if (answer < 0)
 			break;
@@ -240,6 +349,7 @@ static ssize_t plain_read_iter(struct kiocb *iocb, struct iov_iter *to)
 			break;
 		}
 	}
+out:
 	kvfree(bytes);
 	file_accessed(file->private_data);
 	data_copy_attr(inode);

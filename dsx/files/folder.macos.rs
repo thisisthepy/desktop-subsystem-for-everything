@@ -23,6 +23,9 @@ mod holes;
 mod names;
 pub(super) use holes::{hole, Holes};
 pub(super) use names::{names, Found};
+#[path = "folder_parts.posix.rs"]
+mod parts;
+pub(super) use parts::read_parts;
 
 /// What a file is opened for.
 #[derive(Clone, Copy)]
@@ -35,6 +38,8 @@ pub(super) enum For {
     Direct,
     /// Its times and whether it may be written.
     Changing,
+    /// Read past the host's cache.
+    ReadingDirect,
 }
 
 /// Whether names are found by other spellings ([`About::folds`]).
@@ -60,7 +65,7 @@ pub(super) fn open(path: &Path, purpose: For) -> Result<File> {
             _ => libc::O_NONBLOCK,
         })
         .open(path)?;
-    if matches!(purpose, For::Direct) {
+    if matches!(purpose, For::Direct | For::ReadingDirect) {
         // SAFETY: an open file; the call only changes how it is cached.
         said(unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) })?;
     }

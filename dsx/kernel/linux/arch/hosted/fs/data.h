@@ -19,7 +19,19 @@ bool hosted_data_file(struct file *file);
  * lets nobody write the file (deny_write_access()), which it does before it asks.
  */
 long hosted_data_open_shown(struct file *file, loff_t length, const char **why);
+
+/*
+ * The host's open file with what `file` of hosted_data holds, for as long as the caller holds `file`, or an error
+ * where the host's has something else. `past`: the host's disk has all that was written to it, so it may be
+ * read past the host's cache.
+ */
+int hosted_data_lent(struct file *file, unsigned long *open, bool *past);
 #else
+static inline int hosted_data_lent(struct file *file, unsigned long *open, bool *past)
+{
+	return -EOPNOTSUPP;
+}
+
 static inline bool hosted_data_file(struct file *file)
 {
 	return false;

@@ -54,6 +54,7 @@
 
 #include "forward.h"
 #include "link.h"
+#include "link_file.h"
 #include "names.h"
 #include "packet.h"
 
@@ -855,6 +856,8 @@ static int link_socket_ioctl(struct socket *sock, unsigned int command, unsigned
 				 (const struct hosted_link_gift __user *)argument);
 	case HOSTED_LINK_LEND:
 		return link_lend(link, (const struct hosted_link_loan __user *)argument);
+	case HOSTED_LINK_LEND_FILE:
+		return hosted_link_lend_file(link->link, (struct hosted_link_file __user *)argument);
 	default:
 		return -ENOIOCTLCMD;
 	}
