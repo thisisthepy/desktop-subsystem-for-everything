@@ -13,6 +13,8 @@
  *   hosted_spent: touched: new pages 50000, copied 9000, there but not used before 400 ...
  *   hosted_spent: queued in the compartments: new pages 40000, ...; and not, as the queue was closed 9, ...
  *   hosted_inside: call 257: 60000 times to its end in 90000 us, 8000 times left after 40000 us
+ *   hosted_spent: ciphers: files read 9000 pages in 9000 us, files written 4000 pages in 4100 us, ...
+ *   hosted_spent: the processor's vectors: 20000 times, interrupts off for 2100 ns at most, 12 calls left their compartment for them
  *   hosted_spent: memcpy: 5000000 times up to 64 bytes, 200000 less than a page, 90000 pages, 600 MiB
  */
 
@@ -42,6 +44,7 @@
 #include <asm/spent.h>
 #include <asm/stack.h>
 #include <asm/syscall.h>
+#include <asm/vectors.h>
 
 /* So that a check that compiles every file has nothing to compile in this one. */
 #ifdef CONFIG_HOSTED_TEST_SPENT
@@ -80,6 +83,14 @@ enum { ROW_MEMORY, ROW_REST, ROW_NONE, ROWS };
 static DEFINE_PER_CPU(struct row *, rows);
 static DEFINE_PER_CPU(struct told, told[HOSTED_SPENT_WHYS]);
 static DEFINE_PER_CPU(u64, touched[HOSTED_SPENT_TOUCHES]);
+static DEFINE_PER_CPU(struct did, ciphered[HOSTED_SPENT_CIPHERS]);
+
+static const char *const cipher_names[HOSTED_SPENT_CIPHERS] = {
+	[HOSTED_SPENT_FILE_READ]	= "files read",
+	[HOSTED_SPENT_FILE_WRITTEN]	= "files written",
+	[HOSTED_SPENT_DISK_READ]	= "disks read",
+	[HOSTED_SPENT_DISK_WRITTEN]	= "disks written",
+};
 
 static const char *const touch_names[HOSTED_SPENT_TOUCHES] = {
 	[HOSTED_SPENT_TOUCH_NEW]	= "new pages",
@@ -723,6 +734,42 @@ static void say_row(unsigned int number, char *line)
 			counted_us(all.left.took));
 }
 
+void hosted_spent_ciphered(enum hosted_spent_cipher what, u64 since)
+{
+	struct did *did = get_cpu_ptr(ciphered) + what;
+
+	did->times++;
+	did->took += hosted_spent_now() - since;
+	put_cpu_ptr(ciphered);
+}
+
+static void say_ciphers(void)
+{
+	struct did all[HOSTED_SPENT_CIPHERS] = {};
+	unsigned int cpu, what;
+
+	for_each_possible_cpu(cpu) {
+		for (what = 0; what < HOSTED_SPENT_CIPHERS; what++) {
+			all[what].times += READ_ONCE(per_cpu(ciphered, cpu)[what].times);
+			all[what].took += READ_ONCE(per_cpu(ciphered, cpu)[what].took);
+		}
+	}
+	pr_info("hosted_spent: ciphers:");
+	for (what = 0; what < HOSTED_SPENT_CIPHERS; what++)
+		pr_cont("%s %s %llu pages in %llu us", what ? "," : "", cipher_names[what], all[what].times,
+			div_u64(all[what].took, NSEC_PER_USEC));
+	pr_cont("\n");
+#ifdef CONFIG_HOSTED_VECTORS
+	{
+		struct hosted_vectors_use use;
+
+		hosted_vectors_used(&use);
+		pr_info("hosted_spent: the processor's vectors: %llu times, interrupts off for %llu ns at most, %llu calls left their compartment for them\n",
+			use.times, use.longest, use.left);
+	}
+#endif
+}
+
 void hosted_spent_say(void)
 {
 	char *line = kmalloc(LINE, GFP_KERNEL);
@@ -743,6 +790,7 @@ void hosted_spent_say(void)
 		pr_info("hosted_spent: told of %s: %llu times, %llu calls, %llu pages, %llu known\n",
 			why_names[why], all.times, all.runs, all.pages, all.known);
 	}
+	say_ciphers();
 	say_bytes();
 }
 
