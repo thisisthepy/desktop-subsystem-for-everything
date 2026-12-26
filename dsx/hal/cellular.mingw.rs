@@ -323,7 +323,6 @@ struct Requests {
 enum Asked {
     Send {
         id: u32,
-        reference: u8,
     },
     Read {
         what: MBN_SMS_FLAG,
@@ -442,10 +441,7 @@ impl HostCellular for Modem {
     }
 
     fn send(&self, id: u32, pdu: &Pdu) {
-        let asked = Asked::Send {
-            id,
-            reference: reference_of(pdu),
-        };
+        let asked = Asked::Send { id };
         let text = BSTR::from(hex::encode(pdu.bytes()).to_uppercase());
         // As +CMGS counts it: without the service centre's address.
         let size = pdu.message().len() as u8;
@@ -453,11 +449,6 @@ impl HostCellular for Modem {
         self.0
             .ask(asked, |sms| unsafe { sms.SmsSendPdu(&text, size) });
     }
-}
-
-/// The message's own number for itself (TP-MR). Windows does not say which one the modem used.
-fn reference_of(pdu: &Pdu) -> u8 {
-    pdu.message().get(1).copied().unwrap_or(0)
 }
 
 impl Open {
@@ -591,9 +582,10 @@ impl Open {
 
     fn ended(&self, asked: Asked, status: HRESULT) {
         match asked {
-            Asked::Send { id, reference } => {
+            Asked::Send { id } => {
                 let result = if status.is_ok() {
-                    Ok(reference)
+                    // Windows does not say which reference the modem gave it.
+                    Ok(None)
                 } else {
                     Err(failure_of(status))
                 };
@@ -1146,19 +1138,10 @@ mod tests {
         };
         assert!(requests.take(9, Answer::Sent(E_HANDLE)).is_none());
         assert!(requests.take(5, Answer::Sent(HRESULT(0))).is_none());
-        let asked = Asked::Send {
-            id: 3,
-            reference: 7,
-        };
+        let asked = Asked::Send { id: 3 };
         assert!(matches!(
             requests.returned(Some((5, asked))),
-            Some((
-                Asked::Send {
-                    id: 3,
-                    reference: 7
-                },
-                HRESULT(0)
-            ))
+            Some((Asked::Send { id: 3 }, HRESULT(0)))
         ));
         // What other programs asked for is not kept.
         assert!(requests.early.is_empty());

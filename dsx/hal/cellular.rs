@@ -20,6 +20,7 @@
 //!   remembered here, as hashes.
 //! - A message of the guest's is given to the modem once. Whatever comes of it goes back to the guest, and
 //!   nothing here sends it again.
+//! - A delivery report reaches the guest only when it is certain which message it is about.
 //! - While the host's user keeps programs from the messages, none crosses in either direction.
 //! - Numbers, texts and what names a SIM are [`Private`] or in a [`Pdu`], and neither prints what
 //!   it holds.
@@ -30,6 +31,7 @@ pub mod fake;
 #[path = "cellular.mingw.rs"]
 mod host;
 mod messages;
+mod reports;
 
 #[cfg(windows)]
 pub use host::Modems;
@@ -40,6 +42,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use dsx_base::hex;
+use reports::{Asking, Reports};
 use sha2::{Digest as _, Sha256};
 
 /// The longest PDU: a service centre's address (12 octets) and the longest message of TS 23.040.
@@ -100,6 +103,21 @@ impl Pdu {
     /// The message alone, without the service centre's address.
     pub fn message(&self) -> &[u8] {
         &self.0[1 + usize::from(self.0[0])..]
+    }
+
+    /// Whether it is a delivery report (SMS-STATUS-REPORT).
+    fn is_report(&self) -> bool {
+        self.message()[0] & 0b11 == 0b10
+    }
+
+    /// The same message under another reference (TP-MR), which one to send and a report have.
+    fn with_reference(&self, reference: u8) -> Pdu {
+        let at = 2 + usize::from(self.0[0]);
+        let mut bytes = self.0.clone();
+        if let Some(it) = bytes.get_mut(at) {
+            *it = reference;
+        }
+        Pdu(bytes)
     }
 
     /// Whether it is one to send (SMS-SUBMIT), by the kind in its first octet.
@@ -208,11 +226,11 @@ pub enum ModemEvent {
     Store(Vec<Received>),
     /// The store could not be read.
     StoreUnreadable(String),
-    /// What came of the message given to [`HostCellular::send`] under `id`: the network's
-    /// reference for it.
+    /// What came of the message given to [`HostCellular::send`] under `id`: the reference the
+    /// modem gave it (TP-MR), or `None` where the host does not say it.
     Sent {
         id: u32,
-        result: Result<u8, SendFailure>,
+        result: Result<Option<u8>, SendFailure>,
     },
 }
 
@@ -390,6 +408,37 @@ struct Waiting {
     sim: Hash,
     message: Hash,
     received: Received,
+    /// It is a delivery report that has the guest's reference already.
+    resolved: bool,
+}
+
+/// A message the modem has to send.
+struct Sending {
+    /// The guest's number for it.
+    guest: u32,
+    asking: Option<Asking>,
+    /// When the modem was given it.
+    since: i64,
+}
+
+impl fmt::Debug for Sending {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "({})", self.guest)
+    }
+}
+
+/// The host's clock, in seconds since 1970, which a delivery report's time is compared with.
+#[derive(Debug)]
+struct Clock(fn() -> i64);
+
+impl Default for Clock {
+    fn default() -> Clock {
+        Clock(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_secs() as i64)
+        })
+    }
 }
 
 /// The rules at the head of this module. It is told what happened and answers with what to do.
@@ -419,8 +468,10 @@ pub struct Rules {
     /// The guest has no room for messages until it says otherwise.
     full: bool,
     next_id: u32,
-    /// The messages the modem has to send: its number for each, and the guest's.
-    sending: BTreeMap<u32, u32>,
+    /// The messages the modem has to send, by its number for each.
+    sending: BTreeMap<u32, Sending>,
+    reports: Reports,
+    clock: Clock,
 }
 
 impl Rules {
@@ -545,10 +596,19 @@ impl Rules {
             }
             ModemEvent::StoreUnreadable(_) => Vec::new(),
             ModemEvent::Sent { id, result } => {
-                let Some(id) = self.sending.remove(&id) else {
+                let Some(sent) = self.sending.remove(&id) else {
                     return Vec::new();
                 };
-                vec![Step::Tell(ToGuest::Sent { id, result })]
+                let now = (self.clock.0)();
+                let result =
+                    result.map(|modems| self.reports.sent(sent.asking, modems, sent.since, now));
+                let mut steps = vec![Step::Tell(ToGuest::Sent {
+                    id: sent.guest,
+                    result,
+                })];
+                // A report may have come before this word.
+                steps.extend(self.hand_over());
+                steps
             }
         }
     }
@@ -598,6 +658,7 @@ impl Rules {
         self.full = false;
         // The modem goes on, and nobody waits for what comes of it.
         self.sending.clear();
+        self.reports.forget();
     }
 
     /// The guest answered for the message `id`: it has it, or it has no room for it and is not
@@ -611,18 +672,24 @@ impl Rules {
             self.full = true;
             return Vec::new();
         }
-        let mut steps = Vec::new();
-        if let Some(had) = self.waiting.pop_front() {
-            if let Some(index) = had.received.index {
-                if let Some(stored) = self.store.get_mut(&index) {
-                    stored.1 = stored.1 || stored.0 == had.message;
-                }
-                self.kept.of(had.sim).push(had.message);
-                steps.push(Step::Keep(self.kept.clone()));
-            }
-        }
+        let mut steps = self.first_is_done();
         steps.extend(self.hand_over());
         steps
+    }
+
+    /// The first message that waits is not handed over again, and that is remembered.
+    fn first_is_done(&mut self) -> Vec<Step> {
+        let Some(had) = self.waiting.pop_front() else {
+            return Vec::new();
+        };
+        let Some(index) = had.received.index else {
+            return Vec::new();
+        };
+        if let Some(stored) = self.store.get_mut(&index) {
+            stored.1 = stored.1 || stored.0 == had.message;
+        }
+        self.kept.of(had.sim).push(had.message);
+        vec![Step::Keep(self.kept.clone())]
     }
 
     /// The guest has room for messages again.
@@ -638,7 +705,7 @@ impl Rules {
             return Vec::new();
         }
         // A number still in use is the same request heard twice. The first one's end answers it.
-        if self.sending.values().any(|it| *it == id) {
+        if self.sending.values().any(|it| it.guest == id) {
             return Vec::new();
         }
         let refused = if !pdu.is_to_send() {
@@ -661,7 +728,12 @@ impl Rules {
         // A number of its own: the guest counts anew when its radio HAL is there again, while the
         // modem may still have one of before.
         self.next_id = self.next_id.wrapping_add(1);
-        self.sending.insert(self.next_id, id);
+        let sending = Sending {
+            guest: id,
+            asking: Asking::of(&pdu),
+            since: (self.clock.0)(),
+        };
+        self.sending.insert(self.next_id, sending);
         vec![Step::Send {
             id: self.next_id,
             pdu,
@@ -715,9 +787,9 @@ impl Rules {
     fn sending_ended(&mut self) -> Vec<Step> {
         std::mem::take(&mut self.sending)
             .into_values()
-            .map(|id| {
+            .map(|it| {
                 Step::Tell(ToGuest::Sent {
-                    id,
+                    id: it.guest,
                     result: Err(SendFailure::NoService),
                 })
             })
@@ -747,6 +819,7 @@ impl Rules {
                 sim,
                 message,
                 received,
+                resolved: false,
             });
         } else if let Some(index) = received.index {
             // It stays in the store, and comes with it the next time.
@@ -759,15 +832,31 @@ impl Rules {
         if !self.messages_open() || !self.listens() || self.full || self.with_guest.is_some() {
             return Vec::new();
         }
-        let Some(next) = self.waiting.front() else {
-            return Vec::new();
-        };
-        self.next_id = self.next_id.wrapping_add(1);
-        self.with_guest = Some(self.next_id);
-        vec![Step::Tell(ToGuest::Received {
-            id: self.next_id,
-            pdu: next.received.pdu.clone(),
-        })]
+        let mut steps = Vec::new();
+        while let Some(next) = self.waiting.front_mut() {
+            if next.received.pdu.is_report() && !next.resolved {
+                // It may be about a message whose end the modem has not told yet, which it does.
+                let report = &next.received.pdu;
+                let mut asking = self.sending.values().filter_map(|it| it.asking.as_ref());
+                if asking.any(|it| it.may_have(report)) {
+                    return steps;
+                }
+                let Some(pdu) = self.reports.resolve(&next.received.pdu) else {
+                    steps.extend(self.first_is_done());
+                    continue;
+                };
+                next.received.pdu = pdu;
+                next.resolved = true;
+            }
+            self.next_id = self.next_id.wrapping_add(1);
+            self.with_guest = Some(self.next_id);
+            steps.push(Step::Tell(ToGuest::Received {
+                id: self.next_id,
+                pdu: next.received.pdu.clone(),
+            }));
+            break;
+        }
+        steps
     }
 
     /// What follows from how everything is now.

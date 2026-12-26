@@ -605,3 +605,177 @@ fn fr62_what_the_radio_hal_says_and_hears_crosses_as_messages() {
         .cellular
         .heard(&Body::ScreenState(control::ScreenState::default())));
 }
+
+/// A message to send that asks for a report, to the number that ends in `last`. `part` is the text
+/// it is a part of.
+fn asks_for_report(last: u8, part: Option<u8>) -> Pdu {
+    let first = 0x21 | if part.is_some() { 0x40 } else { 0 };
+    let mut bytes = vec![
+        0x00, first, 0x00, 0x08, 0x91, 0x51, 0x55, 0x10, last, 0x00, 0x04,
+    ];
+    match part {
+        Some(text) => bytes.extend([7, 5, 0, 3, text, 2, 1, b'x']),
+        None => bytes.extend([1, b'x']),
+    }
+    Pdu::new(bytes).unwrap()
+}
+
+/// When the messages of these tests are sent: 22 December 2026, 12:00 in the network's zone, which
+/// is nine hours east.
+const NOON: i64 = 1_797_908_400;
+
+/// A report on a message to the number that ends in `last`, which the network took so many seconds
+/// after [`NOON`].
+fn report(reference: u8, last: u8, after: u8, status: u8) -> Pdu {
+    let second = ((after % 10) << 4) | (after / 10);
+    let mut bytes = vec![0x00, 0x06, reference, 0x08, 0x91, 0x51, 0x55, 0x10, last];
+    for _ in 0..2 {
+        bytes.extend([0x62, 0x21, 0x22, 0x21, 0x00, second, 0x63]);
+    }
+    bytes.push(status);
+    Pdu::new(bytes).unwrap()
+}
+
+/// A guest that runs, at [`NOON`] by the host's clock.
+fn at_noon() -> Rules {
+    let mut rules = Rules::new(true, Kept::default());
+    rules.clock = Clock(|| NOON);
+    rules.set_adapter(true);
+    rules.set_allowed(true);
+    rules.modem_said(ModemEvent::State(at_home()));
+    rules.guest_started(true);
+    rules.guest_listens();
+    rules
+}
+
+/// Sends `pdu`. The modem gives it the reference `modems`, which the host says or not. Returns the
+/// one the guest is told.
+fn sends(rules: &mut Rules, guest: u32, pdu: Pdu, modems: Option<u8>) -> u8 {
+    let steps = rules.send(guest, pdu);
+    let Some(Step::Send { id, .. }) = steps.first() else {
+        panic!("not sent: {steps:?}");
+    };
+    let result = Ok(modems);
+    match rules
+        .modem_said(ModemEvent::Sent { id: *id, result })
+        .first()
+    {
+        Some(Step::Tell(ToGuest::Sent { result, .. })) => result.unwrap(),
+        other => panic!("no end: {other:?}"),
+    }
+}
+
+/// What the guest is handed of `pdu`, which it takes.
+fn arrives(rules: &mut Rules, pdu: Pdu) -> Option<Pdu> {
+    let steps = rules.modem_said(ModemEvent::Arrived(Received { index: None, pdu }));
+    let handed = steps.into_iter().find_map(|it| match it {
+        Step::Tell(ToGuest::Received { id, pdu }) => Some((id, pdu)),
+        _ => None,
+    });
+    let (id, pdu) = handed?;
+    rules.acknowledge(id, true);
+    Some(pdu)
+}
+
+#[test]
+fn fr62_a_report_of_a_modem_that_does_not_say_its_references_reaches_its_own_message() {
+    let mut rules = at_noon();
+    let one = sends(&mut rules, 1, asks_for_report(0x32, None), None);
+    let other = sends(&mut rules, 2, asks_for_report(0x54, None), None);
+    assert_ne!(one, other);
+    // The modem counts on its own, and gave the second message what the guest knows the first by.
+    let handed = arrives(&mut rules, report(one, 0x54, 5, 0));
+    assert_eq!(handed, Some(report(other, 0x54, 5, 0)));
+    let handed = arrives(&mut rules, report(200, 0x32, 5, 0));
+    assert_eq!(handed, Some(report(one, 0x32, 5, 0)));
+    // Each has had its report.
+    assert_eq!(arrives(&mut rules, report(200, 0x32, 5, 0)), None);
+}
+
+#[test]
+fn fr62_a_report_that_may_be_another_messages_goes_nowhere() {
+    let mut rules = at_noon();
+    let one = sends(&mut rules, 1, asks_for_report(0x32, None), None);
+    // To a phone nothing was sent to, and at another time.
+    assert_eq!(arrives(&mut rules, report(one, 0x54, 5, 0)), None);
+    rules.clock = Clock(|| NOON + 3_600);
+    let later = sends(&mut rules, 2, asks_for_report(0x32, None), None);
+    let handed = arrives(&mut rules, report(later, 0x32, 5, 0));
+    assert_eq!(handed, Some(report(one, 0x32, 5, 0)));
+
+    // Two to one phone at one time cannot be told apart, not even by the guest's own reference.
+    let mut rules = at_noon();
+    let one = sends(&mut rules, 1, asks_for_report(0x32, None), None);
+    sends(&mut rules, 2, asks_for_report(0x32, None), None);
+    assert_eq!(arrives(&mut rules, report(one, 0x32, 5, 0)), None);
+    // What comes after it is handed over.
+    assert!(arrives(&mut rules, message("next")).is_some());
+
+    // One of the run before is none of this one's.
+    let mut rules = at_noon();
+    let one = sends(&mut rules, 1, asks_for_report(0x32, None), None);
+    rules.guest_ended();
+    rules.guest_started(true);
+    rules.guest_listens();
+    assert_eq!(arrives(&mut rules, report(one, 0x32, 5, 0)), None);
+}
+
+#[test]
+fn fr62_each_part_of_a_long_text_gets_one_report() {
+    let mut rules = at_noon();
+    let one = sends(&mut rules, 1, asks_for_report(0x32, Some(9)), None);
+    let two = sends(&mut rules, 2, asks_for_report(0x32, Some(9)), None);
+    // The first is only on its way, and is delivered after the second.
+    let handed = arrives(&mut rules, report(70, 0x32, 5, 0x20));
+    assert_eq!(handed, Some(report(one, 0x32, 5, 0x20)));
+    let handed = arrives(&mut rules, report(71, 0x32, 6, 0));
+    assert_eq!(handed, Some(report(two, 0x32, 6, 0)));
+    let handed = arrives(&mut rules, report(70, 0x32, 5, 0));
+    assert_eq!(handed, Some(report(one, 0x32, 5, 0)));
+}
+
+#[test]
+fn fr62_a_reference_the_host_says_is_what_a_report_goes_by() {
+    let mut rules = at_noon();
+    assert_eq!(
+        sends(&mut rules, 1, asks_for_report(0x32, None), Some(70)),
+        70
+    );
+    assert_eq!(
+        sends(&mut rules, 2, asks_for_report(0x32, None), Some(71)),
+        71
+    );
+    assert_eq!(arrives(&mut rules, report(72, 0x32, 5, 0)), None);
+    let second = report(71, 0x32, 5, 0);
+    assert_eq!(arrives(&mut rules, second.clone()), Some(second));
+    // The network writes the number of the phone with its country.
+    let mut national = asks_for_report(0x32, None).bytes().to_vec();
+    national.splice(3..9, [0x09, 0x81, 0x50, 0x15, 0x05, 0x21, 0xF3]);
+    let mut rules = at_noon();
+    sends(&mut rules, 1, Pdu::new(national).unwrap(), Some(70));
+    let mut abroad = report(70, 0x32, 5, 0).bytes().to_vec();
+    abroad.splice(3..9, [0x0A, 0x91, 0x28, 0x55, 0x51, 0x10, 0x32]);
+    let abroad = Pdu::new(abroad).unwrap();
+    assert_eq!(arrives(&mut rules, abroad.clone()), Some(abroad));
+}
+
+#[test]
+fn fr62_a_report_that_comes_before_its_message_ended_waits_for_that() {
+    let mut rules = at_noon();
+    let steps = rules.send(1, asks_for_report(0x32, None));
+    let Some(Step::Send { id, .. }) = steps.first() else {
+        panic!("not sent: {steps:?}");
+    };
+    assert_eq!(arrives(&mut rules, report(70, 0x32, 5, 0)), None);
+    let steps = rules.modem_said(ModemEvent::Sent {
+        id: *id,
+        result: Ok(None),
+    });
+    let [Step::Tell(ToGuest::Sent {
+        result: Ok(told), ..
+    }), Step::Tell(ToGuest::Received { pdu, .. })] = &steps[..]
+    else {
+        panic!("not in this order: {steps:?}");
+    };
+    assert_eq!(*pdu, report(*told, 0x32, 5, 0));
+}
