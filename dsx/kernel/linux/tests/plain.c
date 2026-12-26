@@ -54,10 +54,12 @@ typedef unsigned int half;
 
 #if defined(__x86_64__)
 
-enum { WRITE = 1, CLOSE = 3, FSTAT = 5, LSEEK = 8, MMAP = 9, MUNMAP = 11, IOCTL = 16, PREAD = 17, PWRITE = 18,
+#define PAST_CACHE 040000	/* O_DIRECT */
+
+enum { READ = 0, WRITE = 1, CLOSE = 3, FSTAT = 5, LSEEK = 8, MMAP = 9, MUNMAP = 11, IOCTL = 16, PREAD = 17, PWRITE = 18,
        MINCORE = 27, NANOSLEEP = 35, FSYNC = 74, FTRUNCATE = 77, STATFS = 137, GETDENTS = 217, MOUNT = 165, UMOUNT = 166, REBOOT = 169,
        SETXATTR = 188, GETXATTR = 191, EXIT_ALL = 231, OPENAT = 257, MKDIRAT = 258, MKNODAT = 259,
-       UNLINKAT = 263, SPLICE = 275, TEE = 276, PIPE2 = 293, UTIMENSAT = 280, FALLOCATE = 285, NAME_TO_HANDLE = 303, OPEN_BY_HANDLE = 304, RENAMEAT = 316, SYNCFS = 306 };
+       UNLINKAT = 263, RING_SETUP = 425, RING_REGISTER = 427, SPLICE = 275, TEE = 276, PIPE2 = 293, UTIMENSAT = 280, FALLOCATE = 285, NAME_TO_HANDLE = 303, OPEN_BY_HANDLE = 304, RENAMEAT = 316, SYNCFS = 306 };
 
 /* struct stat */
 struct about {
@@ -90,10 +92,12 @@ __asm__(
 
 #elif defined(__aarch64__)
 
+#define PAST_CACHE 0200000	/* O_DIRECT */
+
 enum { IOCTL = 29, SETXATTR = 5, GETXATTR = 8, MKNODAT = 33, MKDIRAT = 34, UNLINKAT = 35, UMOUNT = 39, MOUNT = 40, STATFS = 43,
-       NANOSLEEP = 101, FTRUNCATE = 46, FALLOCATE = 47, OPENAT = 56, CLOSE = 57, PIPE2 = 59, SPLICE = 76, TEE = 77, GETDENTS = 61, LSEEK = 62, WRITE = 64, PREAD = 67,
+       NANOSLEEP = 101, FTRUNCATE = 46, FALLOCATE = 47, OPENAT = 56, CLOSE = 57, PIPE2 = 59, SPLICE = 76, TEE = 77, GETDENTS = 61, LSEEK = 62, READ = 63, WRITE = 64, PREAD = 67,
        PWRITE = 68, FSTAT = 80, FSYNC = 82, UTIMENSAT = 88, EXIT_ALL = 94, REBOOT = 142, MUNMAP = 215,
-       MINCORE = 232, MMAP = 222, NAME_TO_HANDLE = 264, OPEN_BY_HANDLE = 265, RENAMEAT = 276, SYNCFS = 267 };
+       MINCORE = 232, MMAP = 222, NAME_TO_HANDLE = 264, OPEN_BY_HANDLE = 265, RENAMEAT = 276, SYNCFS = 267, RING_SETUP = 425, RING_REGISTER = 427 };
 
 struct about {
 	word device, number;
@@ -380,6 +384,262 @@ static void check_one_copy(void)
 		CHECK(!shown[at]);
 	MUST(call(MUNMAP, (long)shown, 4 * PAGE, 0, 0, 0, 0));
 	close_file(file);
+}
+
+/* What hosted_data says of itself behind `name`, in what /proc has of the mounts. */
+static long told(const char *name)
+{
+	static char text[4 * PAGE];
+	long file = MUST(open_file("/proc/self/mountstats", 0)), length = 0, got, at, value = 0;
+	word letters = 0;
+
+	while ((got = MUST(call(PREAD, file, (long)text + length, (long)sizeof(text) - length, length, 0, 0))))
+		length += got;
+	close_file(file);
+	while (name[letters])
+		letters++;
+	for (at = 0; at + (long)letters < length; at++) {
+		word same = 0;
+
+		while (same < letters && text[at + (long)same] == name[same])
+			same++;
+		if (same == letters)
+			break;
+	}
+	CHECK(at + (long)letters < length);
+	for (at += (long)letters; at < length && text[at] >= '0' && text[at] <= '9'; at++)
+		value = value * 10 + text[at] - '0';
+	return value;
+}
+
+#define LARGE MIB
+
+/* Whether `at` holds the file check_large() made: its pieces have a letter each. */
+static int is_large(const char *at, long length)
+{
+	long place;
+
+	for (place = 0; place < length; place++)
+		if (at[place] != 'A' + place / PIECE)
+			return 0;
+	return 1;
+}
+
+/*
+ * Large reads: into memory that something holds in the kernel's they go straight, and past the host's cache
+ * when that is asked for and the host's disk has all of the file. Whichever way it is, a read gives what the
+ * file holds.
+ */
+static void check_large(void)
+{
+	struct { char *at; long length; } held;
+	long file, past_cache, at, ring, straight, past;
+	word about_ring[15] = { 0 };
+	char *into, *shown;
+
+	call(MKDIRAT, AT_CWD, (long)"/proc", 0755, 0, 0, 0);
+	MUST(call(MOUNT, (long)"proc", (long)"/proc", (long)"proc", 0, 0, 0));
+	file = MUST(open_file("/data/large", READ_WRITE | MADE));
+	for (at = 0; at < LARGE; at += PIECE)
+		put(file, at, (char)('A' + at / PIECE), PIECE);
+	put(file, LARGE, 'x', 100);
+	MUST(call(FSYNC, file, 0, 0, 0, 0, 0));
+	past_cache = MUST(open_file("/data/large", PAST_CACHE));
+	into = (char *)MUST(call(MMAP, 0, 2 * LARGE, 3, PRIVATE | 0x20, -1, 0));
+	straight = told(" straight ");
+	past = told(" past ");
+	/* Memory of the program's own. */
+	GIVES(call(PREAD, past_cache, (long)into, 2 * LARGE, 0, 0, 0), LARGE + 100);
+	CHECK(is_large(into, LARGE) && into[LARGE] == 'x' && into[LARGE + 99] == 'x' && !into[LARGE + 100]);
+	CHECK(told(" past ") > past);
+	GIVES(told(" straight "), straight);
+	/* The ring holds it from here on. */
+	ring = MUST(call(RING_SETUP, 1, (long)about_ring, 0, 0, 0, 0));
+	held.at = into;
+	held.length = 2 * LARGE;
+	MUST(call(RING_REGISTER, ring, 0, (long)&held, 1, 0, 0));
+	memset(into, 0, 2 * LARGE);
+	past = told(" past ");
+	GIVES(call(PREAD, file, (long)into, 2 * LARGE, 0, 0, 0), LARGE + 100);
+	CHECK(is_large(into, LARGE) && into[LARGE] == 'x' && into[LARGE + 99] == 'x' && !into[LARGE + 100]);
+	CHECK(told(" straight ") > straight);
+	GIVES(told(" past "), past);
+	/* From the middle of a page into the middle of one. */
+	memset(into, 0, 2 * LARGE);
+	GIVES(call(PREAD, file, (long)into + 10, LARGE - 3, 3, 0, 0), LARGE - 3);
+	CHECK(!into[9] && into[10] == 'A' && into[10 + PIECE - 4] == 'A' && into[10 + PIECE - 3] == 'B' &&
+	      into[LARGE + 6] == 'A' + LARGE / PIECE - 1 && !into[LARGE + 7]);
+	memset(into, 0, 2 * LARGE);
+	straight = told(" straight ");
+	GIVES(call(PREAD, past_cache, (long)into, 2 * LARGE, 0, 0, 0), LARGE + 100);
+	CHECK(is_large(into, LARGE) && into[LARGE] == 'x' && into[LARGE + 99] == 'x' && !into[LARGE + 100]);
+	CHECK(told(" straight ") > straight && told(" past ") > past);
+	/* What was only just written, in either way. */
+	put(file, PIECE + 5, 'z', 1);
+	GIVES(call(PREAD, past_cache, (long)into, LARGE, 0, 0, 0), LARGE);
+	CHECK(into[PIECE + 4] == 'B' && into[PIECE + 5] == 'z' && into[PIECE + 6] == 'B');
+	shown = map(file, LARGE, SHARED);
+	shown[2 * PIECE + 5] = 'y';
+	GIVES(call(PREAD, past_cache, (long)into, LARGE, 0, 0, 0), LARGE);
+	CHECK(into[PIECE + 5] == 'z' && into[2 * PIECE + 5] == 'y' && into[2 * PIECE + 6] == 'C');
+	MUST(call(FSYNC, file, 0, 0, 0, 0, 0));
+	past = told(" past ");
+	memset(into, 0, LARGE);
+	GIVES(call(PREAD, past_cache, (long)into, LARGE, 0, 0, 0), LARGE);
+	CHECK(into[PIECE + 5] == 'z' && into[2 * PIECE + 5] == 'y' && into[LARGE - 1] == 'P');
+	CHECK(told(" past ") > past);
+	MUST(call(MUNMAP, (long)shown, LARGE, 0, 0, 0, 0));
+	/* A file that is cut after it was read so. */
+	MUST(call(FTRUNCATE, file, PIECE, 0, 0, 0, 0));
+	GIVES(call(PREAD, past_cache, (long)into, LARGE, 0, 0, 0), PIECE);
+	close_file(ring);
+	close_file(past_cache);
+	close_file(file);
+	MUST(call(MUNMAP, (long)into, 2 * LARGE, 0, 0, 0, 0));
+	MUST(call(UNLINKAT, AT_CWD, (long)"/data/large", 0, 0, 0, 0));
+	MUST(call(UMOUNT, (long)"/proc", 0, 0, 0, 0, 0));
+}
+
+/* struct hosted_link_file, and HOSTED_LINK_CONNECT and HOSTED_LINK_LEND_FILE. */
+struct loan {
+	word address, length, key[2], least, lent;
+};
+#define CONNECT 0x48d0L
+#define LEND_FILE 0xc03048d3L
+
+/* The number of the device `name` among the kernel's (/proc/misc), or -1. */
+static long device_number(const char *name)
+{
+	static char text[PAGE];
+	long file = MUST(open_file("/proc/misc", 0)), length = MUST(call(READ, file, (long)text, sizeof(text), 0, 0, 0));
+	long at = 0;
+
+	close_file(file);
+	while (at < length) {
+		long number = 0, same = 0;
+
+		while (at < length && text[at] == ' ')
+			at++;
+		while (at < length && text[at] >= '0' && text[at] <= '9')
+			number = number * 10 + text[at++] - '0';
+		at++;
+		while (at + same < length && name[same] && text[at + same] == name[same])
+			same++;
+		if (!name[same] && at + same < length && text[at + same] == '\n')
+			return number;
+		while (at < length && text[at++] != '\n')
+			;
+	}
+	return -1;
+}
+
+static void hear(long link, void *to, long length)
+{
+	long got = 0;
+
+	while (got < length) {
+		long more = MUST(call(READ, link, (long)to + got, length - got, 0, 0, 0));
+
+		CHECK(more);
+		got += more;
+	}
+}
+
+/*
+ * Lends what is at `at`: `alike` bytes from there are alike, and the host's program reads just what is there if
+ * they are `lent`.
+ */
+static void lends(long link, const char *at, long length, long least, long alike, int lent)
+{
+	struct loan loan = { (word)at, (word)length, { 11, 22 }, (word)least, 7 };
+	word heard[3], sum = 0;
+	long place;
+
+	GIVES(call(IOCTL, link, LEND_FILE, (long)&loan, 0, 0, 0), 0);
+	GIVES(loan.length, alike);
+	GIVES(loan.lent, lent);
+	if (!lent)
+		return;
+	hear(link, heard, sizeof(heard));
+	GIVES(heard[0], alike);
+	CHECK(heard[2] == (word)at);
+	for (place = 0; place < alike; place++)
+		sum += (word)(unsigned char)at[place] * (word)(place % 251 + 1);
+	CHECK(heard[1] == sum);
+}
+
+/*
+ * What a program has of a file in its memory is lent to the host as the file, up to where the program wrote or
+ * the file ends (net/link_file.c). Only a host with a program that borrows files is asked (Windows).
+ */
+static void check_lent(void)
+{
+	static const word key[2] = { 11, 22 };
+	struct loan loan = { 0 };
+	long number, device, link, file, at;
+	char *own, *shown, answer;
+
+	MUST(call(MOUNT, (long)"proc", (long)"/proc", (long)"proc", 0, 0, 0));
+	number = device_number("host-borrow");
+	MUST(call(UMOUNT, (long)"/proc", 0, 0, 0, 0, 0));
+	if (number < 0) {
+		say("plain: no program of the host borrows files here\n");
+		return;
+	}
+	MUST(call(MKNODAT, AT_CWD, (long)"/dev/host-borrow", 0020600, 10 << 8 | (number & 0xff) | (number & ~0xffL) << 12,
+		  0, 0));
+	device = MUST(open_file("/dev/host-borrow", READ_WRITE));
+	link = MUST(call(IOCTL, device, CONNECT, 0, 0, 0, 0));
+	GIVES(call(WRITE, link, (long)key, sizeof(key), 0, 0, 0), sizeof(key));
+	hear(link, &answer, 1);
+	file = MUST(open_file("/data/lent", READ_WRITE | MADE));
+	for (at = 0; at < LARGE; at += PIECE)
+		put(file, at, (char)('A' + at / PIECE), PIECE);
+	put(file, LARGE, 'x', 100);
+	/* Not on the disk yet, and then on it. */
+	own = map(file, 2 * LARGE, PRIVATE);
+	lends(link, own + 10, LARGE, 1, LARGE, 1);
+	MUST(call(FSYNC, file, 0, 0, 0, 0, 0));
+	lends(link, own + 10, LARGE, 1, LARGE, 1);
+	/* Up to the end of the file, and what is after it. */
+	lends(link, own + PAGE - 1, LARGE + PAGE, 1, LARGE + 100 - PAGE + 1, 1);
+	lends(link, own + LARGE + 100, 10, 1, 10, 0);
+	/* A page that the program wrote is its own, and so are two of them. */
+	own[5 * PAGE + 1] = 'z';
+	lends(link, own, LARGE, 1, 5 * PAGE, 1);
+	lends(link, own, LARGE, 6 * PAGE, 5 * PAGE, 0);
+	lends(link, own + 5 * PAGE, LARGE, 1, PAGE, 0);
+	own[6 * PAGE] = 'z';
+	lends(link, own + 5 * PAGE + 7, LARGE, 1, 2 * PAGE - 7, 0);
+	lends(link, own + 7 * PAGE, LARGE - 7 * PAGE, 1, LARGE - 7 * PAGE, 1);
+	/* What a program writes to the file in its memory is lent with it. */
+	shown = map(file, LARGE, SHARED);
+	shown[9 * PAGE + 9] = 'y';
+	CHECK(own[9 * PAGE + 9] == 'y');
+	lends(link, shown, LARGE, 1, LARGE, 1);
+	MUST(call(MUNMAP, (long)shown, LARGE, 0, 0, 0, 0));
+	/* The memory is the file's still when nobody has it open and it has no name. */
+	close_file(file);
+	MUST(call(UNLINKAT, AT_CWD, (long)"/data/lent", 0, 0, 0, 0));
+	lends(link, own + 8 * PAGE, LARGE / 2, 1, LARGE / 2, 1);
+	MUST(call(MUNMAP, (long)own, 2 * LARGE, 0, 0, 0, 0));
+	loan.address = (word)own;
+	loan.length = PAGE;
+	GIVES(call(IOCTL, link, LEND_FILE, (long)&loan, 0, 0, 0), -14);
+	/* Memory of no file, and a file that may not be read there. */
+	own = (char *)MUST(call(MMAP, 0, PIECE, 3, PRIVATE | 0x20, -1, 0));
+	lends(link, own, PIECE, 1, PIECE, 0);
+	MUST(call(MUNMAP, (long)own, PIECE, 0, 0, 0, 0));
+	file = MUST(open_file("/data/lent", READ_WRITE | MADE));
+	put(file, 0, 'a', PAGE);
+	own = (char *)MUST(call(MMAP, 0, PAGE, 0, PRIVATE, file, 0));
+	lends(link, own, PAGE, 1, PAGE, 0);
+	MUST(call(MUNMAP, (long)own, PAGE, 0, 0, 0, 0));
+	close_file(file);
+	MUST(call(UNLINKAT, AT_CWD, (long)"/data/lent", 0, 0, 0, 0));
+	close_file(link);
+	close_file(device);
+	say("plain: a program of the host read the files that were lent to it\n");
 }
 
 static void check_times(void)
@@ -894,6 +1154,8 @@ void begin(void)
 	MUST(call(MKNODAT, AT_CWD, (long)"/dev/plain-data", DISK, DATA_DISK, 0, 0));
 	mount_it();
 	check_one_copy();
+	check_large();
+	check_lent();
 	check_in_order();
 	check_times();
 	check_holes();

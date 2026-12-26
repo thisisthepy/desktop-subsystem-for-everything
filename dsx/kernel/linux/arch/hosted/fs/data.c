@@ -347,8 +347,8 @@ static int data_path(struct data_fs *fs, unsigned long ino, char *room, size_t s
 }
 
 /* Opens the host file of `ino`, which `make` makes when there is none: 0 for none. */
-static long data_open_host(struct data_fs *fs, unsigned long ino, struct hosted_about *about,
-			   bool make, unsigned int how)
+long data_open_host(struct data_fs *fs, unsigned long ino, struct hosted_about *about, bool make,
+		    unsigned int how)
 {
 	char path[PATH_ROOM];
 	unsigned long open;
@@ -381,6 +381,9 @@ static void data_close_host(struct data_inode *di)
 	if (di->through)
 		hosted_host->file_close(di->through);
 	di->through = 0;
+	if (di->direct)
+		hosted_host->file_close(di->direct);
+	di->direct = 0;
 	if (di->host)
 		hosted_host->file_close(di->host);
 	di->host = 0;
@@ -4593,6 +4596,7 @@ static struct inode *data_alloc_inode(struct super_block *sb)
 	di->lower = NULL;
 	di->host = 0;
 	di->through = 0;
+	di->direct = 0;
 	di->host_end = 0;
 	di->known = false;
 	di->tail_clean = false;
@@ -5016,8 +5020,9 @@ static int data_show_stats(struct seq_file *m, struct dentry *root)
 {
 	struct data_fs *fs = FS(root->d_sb);
 
-	seq_printf(m, "reads %ld ordered %ld waiting %ld", atomic_long_read(&fs->reads),
-		   atomic_long_read(&fs->ordered), atomic_long_read(&fs->parts));
+	seq_printf(m, "reads %ld ordered %ld waiting %ld straight %ld past %ld", atomic_long_read(&fs->reads),
+		   atomic_long_read(&fs->ordered), atomic_long_read(&fs->parts),
+		   atomic_long_read(&fs->straight), atomic_long_read(&fs->past));
 	return 0;
 }
 

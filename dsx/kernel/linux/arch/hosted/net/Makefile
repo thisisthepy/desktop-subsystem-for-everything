@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only OR Apache-2.0
-obj-$(CONFIG_NET) += link.o
+obj-$(CONFIG_NET) += link.o link_file.o
 # The test is the same file with a test at its end.
 ifdef CONFIG_HOSTED_TEST_GRAPHICS_MEMORY
 obj-y += graphics_memory_test.o

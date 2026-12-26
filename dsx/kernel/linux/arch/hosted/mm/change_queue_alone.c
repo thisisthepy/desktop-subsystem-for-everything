@@ -12,6 +12,7 @@ struct hosted_about;
 struct hosted_address;
 struct hosted_door;
 struct hosted_echo;
+struct hosted_part;
 struct hosted_last_lines;
 struct hosted_left;
 struct hosted_name;

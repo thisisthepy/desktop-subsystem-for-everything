@@ -17,6 +17,9 @@ mod holes;
 mod names;
 pub(super) use holes::{hole, Holes};
 pub(super) use names::{names, Found};
+#[path = "folder_parts.posix.rs"]
+mod parts;
+pub(super) use parts::read_parts;
 
 /// What a file is opened for.
 #[derive(Clone, Copy)]
@@ -29,6 +32,8 @@ pub(super) enum For {
     Direct,
     /// Its times and whether it may be written.
     Changing,
+    /// Read past the host's cache.
+    ReadingDirect,
 }
 
 /// Whether names are found by other spellings ([`About::folds`]).
@@ -48,7 +53,7 @@ pub(super) fn open(path: &Path, purpose: For) -> Result<File> {
             For::Looking | For::Changing => libc::O_PATH,
             // A pipe would otherwise wait for its other end; `about` then refuses it.
             For::Reading | For::Writing | For::Both => libc::O_NONBLOCK,
-            For::Direct => libc::O_NONBLOCK | libc::O_DIRECT,
+            For::Direct | For::ReadingDirect => libc::O_NONBLOCK | libc::O_DIRECT,
         })
         .open(path)
 }

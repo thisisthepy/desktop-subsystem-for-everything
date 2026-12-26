@@ -1342,6 +1342,20 @@ struct hosted_host {
 	 * guest process runs for the processor, or when nothing is in its way.
 	 */
 	unsigned long (*processor_run)(unsigned long processor);
+	/*
+	 * Reads from byte `at` of an open file, as file_read does, into the first of the `count` places at `parts`, then
+	 * the next, with one call of the host where it has one for that. How many bytes came: fewer than there is
+	 * room for where the file ends, or where the host takes no more at once. A file that is open past the host's
+	 * cache only to be read (HOSTED_READ | HOSTED_DIRECT) is read in whole pages into whole pages.
+	 */
+	long (*file_read_parts)(unsigned long open, unsigned long at, const struct hosted_part *parts, unsigned long count);
+	/*
+	 * Lends the program that serves connection `link` the `length` bytes from byte `from` of an open file, which the
+	 * guest's program has at `address`, to read them itself. How that program knows them is as with link_lend, by
+	 * `key`. With `past` the host's disk has all of the file. The file may be closed after this. Fails as link_lend
+	 * does.
+	 */
+	long (*link_lend_file)(unsigned long link, unsigned long open, unsigned long from, unsigned long length, unsigned long address, const unsigned long *key, unsigned long past);
 };
 
 #endif

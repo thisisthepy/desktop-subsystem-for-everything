@@ -49,6 +49,7 @@
 #include <asm/pass.h>
 
 #include "folder.h"
+#include "straight.h"
 
 #define FOLDER_MAGIC	0x44535846	/* "DSXF" */
 
@@ -425,11 +426,21 @@ static int host_release(struct inode *inode, struct file *file)
 	return 0;
 }
 
+/*
+ * Through the host's cache, also for who asks for a read past it: programs of the host write these files as well,
+ * and what one wrote in its memory is on the disk only later.
+ */
+static long folder_read_straight(void *of, loff_t pos, const struct hosted_part *parts, unsigned int count,
+				 size_t length, bool whole)
+{
+	return hosted_host->file_read_parts((unsigned long)of, pos, parts, count);
+}
+
 static ssize_t file_read_iter(struct kiocb *iocb, struct iov_iter *to)
 {
 	unsigned long open = (unsigned long)iocb->ki_filp->private_data;
 	size_t room = min_t(size_t, iov_iter_count(to), READ_MOST);
-	ssize_t done = 0;
+	ssize_t done = 0, came;
 	long answer = 0;
 	char *bytes;
 
@@ -437,9 +448,17 @@ static ssize_t file_read_iter(struct kiocb *iocb, struct iov_iter *to)
 		return 0;
 	if (folder_is_gone(file_inode(iocb->ki_filp)))
 		return -EIO;
+	while ((came = straight_read(to, iocb->ki_pos, LLONG_MAX, folder_read_straight, (void *)open))) {
+		iocb->ki_pos += came;
+		done += came;
+		if (fatal_signal_pending(current))
+			return done;
+	}
+	if (!iov_iter_count(to))
+		return done;
 	bytes = kvmalloc(room, GFP_KERNEL);
 	if (!bytes)
-		return -ENOMEM;
+		return done ?: -ENOMEM;
 	while (iov_iter_count(to)) {
 		size_t asked = min(iov_iter_count(to), room);
 		size_t copied;

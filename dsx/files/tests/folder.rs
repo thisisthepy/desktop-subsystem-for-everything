@@ -3,6 +3,7 @@
 
 use dsx_files::errno;
 use dsx_files::folder::{Folders, DIRECT, END, FILE, FOLDER, OWN, READ, WRITE};
+use std::io::IoSliceMut;
 use std::path::{Path, PathBuf};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -1242,4 +1243,58 @@ fn host_space(folder: &Path) -> (u64, u64) {
     assert_eq!(unsafe { libc::statvfs(path.as_ptr(), &mut space) }, 0);
     let unit = space.f_frsize as u64;
     (space.f_blocks as u64 * unit, space.f_bavail as u64 * unit)
+}
+
+/// Memory of whole pages, each apart from the others.
+#[repr(C, align(4096))]
+struct Pages([u8; 3 * 4096]);
+
+#[test]
+fn x_nfr7_one_read_fills_several_places() {
+    let scratch = Scratch::new("parts");
+    let folders = scratch.folders();
+    let bytes: Vec<u8> = (0..5 * 4096 + 100).map(|at| (at / 7) as u8).collect();
+    let (open, _) = folders.open(0, b"/word.txt", READ | WRITE).unwrap();
+    assert_eq!(folders.write(open, 0, &bytes), Ok(bytes.len()));
+    // Past the cache is what the disk has.
+    folders.sync(open).unwrap();
+    for how in [READ, READ | DIRECT] {
+        let (read, about) = folders.open(0, b"/word.txt", how).unwrap();
+        assert_eq!(about.size, bytes.len() as u64);
+        let (mut first, mut second) = (Pages([1; 3 * 4096]), Pages([1; 3 * 4096]));
+        // The later part of the file goes to the place that comes first.
+        let got = folders.read_parts(
+            read,
+            4096,
+            &mut [
+                IoSliceMut::new(&mut second.0[4096..]),
+                IoSliceMut::new(&mut first.0[..4096]),
+            ],
+        );
+        assert_eq!(got, Ok(3 * 4096), "{how}");
+        assert_eq!(second.0[4096..], bytes[4096..3 * 4096], "{how}");
+        assert_eq!(first.0[..4096], bytes[3 * 4096..4 * 4096], "{how}");
+        assert!(second.0[..4096].iter().all(|byte| *byte == 1), "{how}");
+        // The file ends in the last page.
+        let got = folders.read_parts(read, 4 * 4096, &mut [IoSliceMut::new(&mut first.0)]);
+        assert_eq!(got, Ok(4096 + 100), "{how}");
+        assert_eq!(first.0[..4096 + 100], bytes[4 * 4096..], "{how}");
+        assert_eq!(folders.read(read, 4 * 4096, &mut first.0), Ok(4096 + 100));
+        let got = folders.read_parts(read, 8 * 4096, &mut [IoSliceMut::new(&mut first.0)]);
+        assert_eq!(got, Ok(0), "{how}");
+        assert!(folders.write(read, 0, &bytes[..4096]).is_err(), "{how}");
+        folders.close(read);
+    }
+    let (read, _) = folders.open(0, b"/word.txt", READ | DIRECT).unwrap();
+    let mut pages = Pages([1; 3 * 4096]);
+    assert_eq!(
+        folders.read(read, 100, &mut pages.0[..4096]),
+        Err(errno::EINVAL)
+    );
+    assert_eq!(
+        folders.read(read, 0, &mut pages.0[..100]),
+        Err(errno::EINVAL)
+    );
+    folders.close(read);
+    folders.close(open);
 }
