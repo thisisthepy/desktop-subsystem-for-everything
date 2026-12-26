@@ -43,7 +43,7 @@ static unsigned long took_us, longest_ns;
  * here. One that is not left its stack pointer in thread.sp before on_cpu said so, so that is read
  * first: a stack pointer from before the switch may be above what is in use.
  */
-static int give_unused(struct task_struct *task, void *unused)
+static int give_unused(struct task_struct *task, void *again)
 {
 	unsigned long switches = task->nvcsw + task->nivcsw;
 	unsigned long low = (unsigned long)task_stack_page(task);
@@ -51,7 +51,7 @@ static int give_unused(struct task_struct *task, void *unused)
 	ktime_t start;
 
 	if (READ_ONCE(task->on_rq) || smp_load_acquire(&task->on_cpu) ||
-	    task->thread.stack_given == switches)
+	    (task->thread.stack_given == switches && !again))
 		return 0;
 	sp = task->thread.sp;
 	if (sp < low || sp >= low + THREAD_SIZE)
@@ -92,8 +92,11 @@ static struct task_struct *next_thread_from(int *number)
 	return task;
 }
 
-/* Between two threads nothing is held, so nobody waits for the whole walk. */
-void hosted_stacks_give_back(void)
+/*
+ * Between two threads nothing is held, so nobody waits for the whole walk. With `again` also of threads
+ * that did not run since the host was given what they do not use (small.c).
+ */
+void hosted_stacks_give_back(bool again)
 {
 	ktime_t start = ktime_get();
 	struct task_struct *task;
@@ -102,7 +105,7 @@ void hosted_stacks_give_back(void)
 	while ((task = next_thread_from(&number))) {
 		/* The stack of one that ended may be gone already. */
 		if (try_get_task_stack(task)) {
-			WRITE_ONCE(given, given + task_call_func(task, give_unused, NULL));
+			WRITE_ONCE(given, given + task_call_func(task, give_unused, again ? &again : NULL));
 			put_task_stack(task);
 		}
 		put_task_struct(task);

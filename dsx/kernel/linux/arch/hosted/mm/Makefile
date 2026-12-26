@@ -28,7 +28,9 @@ endif
 obj-$(CONFIG_CROSS_MEMORY_ATTACH) += process_vm.o
 obj-$(CONFIG_PAGE_REPORTING) += away.o let_go.o lists.o report.o shortage.o small.o stacks.o
 obj-$(CONFIG_HOSTED_PROCESS_STATES) += state.o
-# The compile check builds this file in a kernel without the option too.
+obj-$(CONFIG_HOSTED_TEST_PROCESS_STATES) += state_test.o
+# The compile check builds both in a kernel without the option too.
+CFLAGS_state_test.o := -DCONFIG_HOSTED_PROCESS_STATES=1
 CFLAGS_state.o := -DCONFIG_HOSTED_PROCESS_STATES=1
 obj-$(CONFIG_HOSTED_TEST_RESIDENT) += resident.o
 ifeq ($(CONFIG_ANDROID_BINDER_IPC),y)

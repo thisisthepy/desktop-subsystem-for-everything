@@ -449,6 +449,15 @@ config HOSTED_TEST_PROGRAM_NAMES
 	  Checks, once as the kernel starts, to whom a name goes on, and that nobody gives one but
 	  root and whom root let. For a kernel that is made to be tested.
 
+config HOSTED_TEST_PROCESS_STATES
+	bool "Test what the host hears of the processes' states"
+	depends on HOSTED_PROCESS_STATES && SHMEM
+	help
+	  Checks, once as the kernel starts, that the host is told once what a process is to the user
+	  each time its oom_score_adj says something else, that a system process that carries the
+	  sound counts as noticed, by the whole name of its program's file, and that a process that
+	  is waited for does too. For a kernel that is made to be tested.
+
 config HOSTED_TEST_GRAPHICS_MEMORY
 	bool "Test who gets the guest's graphics memory"
 	depends on NET

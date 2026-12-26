@@ -73,9 +73,9 @@ impl Level {
     pub fn of(state: State, speed: Speed) -> Level {
         match (state, speed) {
             (State::Cached, _) => Level::Lowest,
-            (State::Background, _) | (State::Front, Speed::Frugal) => Level::Low,
-            (State::Front, Speed::Usual) => Level::Usual,
-            (State::Front, Speed::Full) => Level::Raised,
+            (State::Background, _) | (_, Speed::Frugal) => Level::Low,
+            (State::Front | State::Unseen, Speed::Usual) => Level::Usual,
+            (State::Front | State::Unseen, Speed::Full) => Level::Raised,
         }
     }
 
@@ -100,6 +100,13 @@ mod tests {
         assert_eq!(Level::of(State::Front, Speed::Usual), Level::Usual);
         assert_eq!(Level::of(State::Background, Speed::Usual), Level::Low);
         assert_eq!(Level::of(State::Cached, Speed::Usual), Level::Lowest);
+        // What works for all of them goes as those in front do.
+        for speed in [Speed::Full, Speed::Usual, Speed::Frugal] {
+            assert_eq!(
+                Level::of(State::Unseen, speed),
+                Level::of(State::Front, speed)
+            );
+        }
     }
 
     #[test]

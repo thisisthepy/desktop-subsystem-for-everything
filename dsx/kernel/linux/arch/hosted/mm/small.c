@@ -20,6 +20,11 @@
  * freed, so what ends together makes one pass. A block that was told is marked as reporting marks
  * its own, and is passed over until it was used.
  *
+ * On a host that keeps the memory of a page for as long as any process holds it, a block that was told of
+ * while a process of the guest's held it is still in memory: the kernel's code runs in those processes,
+ * and touched it there. The host has all of them let go before it says that nobody looks at the guest
+ * any more. So the pass for that tells of the blocks again that others told of since the last such pass.
+ *
  * What sleeping threads do not use of their kernel stacks goes in the same pass (stacks.c), and the
  * pieces that hold nothing any more are closed after it (away.c).
  */
@@ -57,6 +62,10 @@
 /* The pages of processes that ended since the last pass. */
 static atomic_long_t ended = ATOMIC_LONG_INIT(0);
 static bool wanted;
+/* No process holds a page of the kernel's memory: the host saw to that before it asked for the pass. */
+static bool alone;
+/* A pass told of blocks that a process may have held then. Only the passes use it, one at a time. */
+static bool told_held;
 
 /* What /proc/hosted_small says. */
 static atomic_long_t asked_by_ends = ATOMIC_LONG_INIT(0);
@@ -98,6 +107,7 @@ void hosted_small_ended(struct mm_struct *mm)
 /* Nobody looks at the guest any more (let_go.c). With the wake lock of then it makes one pass. */
 void hosted_small_let_go(void)
 {
+	WRITE_ONCE(alone, true);
 	ask(&asked_by_host);
 }
 
@@ -238,24 +248,62 @@ static void tell_list(struct zone *zone, unsigned int order, int type)
 	}
 }
 
+/*
+ * Forgets that the host was told of the free blocks below 2^`order` pages, for the pass that follows. The
+ * lock is let go after each block of pages, so nobody waits long for it.
+ */
+static void forget_told(unsigned int order)
+{
+	unsigned long end = PFN_DOWN(hosted_host->memory_size), block, pfn, pages;
+	struct zone *zone;
+
+	for (block = 0; block < end; block += pageblock_nr_pages) {
+		cond_resched();
+		/* Inside a larger free block, and its records may not be there. */
+		if (!pfn_to_online_page(block))
+			continue;
+		zone = page_zone(pfn_to_page(block));
+		spin_lock_irq(&zone->lock);
+		/* As it is with the lock: it may have joined one meanwhile. */
+		for (pfn = block; pfn_to_online_page(block) && pfn < block + pageblock_nr_pages; pfn += pages) {
+			struct page *page = pfn_to_page(pfn);
+
+			pages = 1;
+			if (!PageBuddy(page))
+				continue;
+			pages = 1UL << buddy_order(page);
+			if (buddy_order(page) < order)
+				__ClearPageReported(page);
+		}
+		spin_unlock_irq(&zone->lock);
+	}
+}
+
 /* A round of reports is over, and `order` is the smallest it told of. */
 void hosted_small_give_back(unsigned int order)
 {
 	struct zone *zone;
 	unsigned int at;
 	unsigned long took;
+	bool nobody_holds, again;
 	ktime_t start, closing;
 	int type;
 
 	if (!READ_ONCE(wanted))
 		return;
+	/* Other hosts have the memory back whoever holds it. */
+	nobody_holds = xchg(&alone, false) || !hosted_host->memory_ready;
+	again = nobody_holds && told_held;
+	told_held = !nobody_holds;
 	/* Who ends from here on asks again. */
 	atomic_long_set(&ended, 0);
 	xchg(&wanted, false);
 	start = ktime_get();
-	hosted_stacks_give_back();
+	hosted_stacks_give_back(again);
 	/* What the processors keep joins the rest first. */
 	drain_all_pages(NULL);
+	if (again)
+		forget_told(order);
 	for_each_populated_zone(zone)
 		for (at = 0; at < order; at++)
 			for (type = 0; type < MIGRATE_TYPES; type++)

@@ -515,7 +515,7 @@ static bool of_all;
 
 static unsigned long rests(struct mm_struct *mm)
 {
-	if (READ_ONCE(mm->context.state) != HOSTED_STATE_FRONT)
+	if (!hosted_in_front(READ_ONCE(mm->context.state)))
 		let_go(mm);
 	return 0;
 }
