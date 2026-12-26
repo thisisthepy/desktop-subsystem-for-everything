@@ -27,7 +27,10 @@ pub fn consent_key(capability: &str) -> String {
 /// Which root a key of [`switch_keys`] is under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Root {
+    /// The user this program runs as.
     User,
+    /// Every signed-in user's, each under their SID: a service follows a user's keys there.
+    Users,
     Machine,
 }
 
@@ -42,8 +45,8 @@ pub fn switch_keys(base: &str) -> [(Root, String); 3] {
     ]
 }
 
-pub use system::ConsentWatch;
 pub use system::{follow_with, Followed};
+pub use system::{ConsentWatch, KeyWatch};
 
 mod system {
     use std::ffi::c_void;
@@ -54,7 +57,7 @@ mod system {
 
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegNotifyChangeKeyValue, RegOpenKeyExW, RegQueryInfoKeyW, HKEY,
-        HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_NOTIFY, KEY_QUERY_VALUE,
+        HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_NOTIFY, KEY_QUERY_VALUE,
         REG_NOTIFY_CHANGE_LAST_SET, REG_NOTIFY_CHANGE_NAME, REG_NOTIFY_THREAD_AGNOSTIC,
     };
     use windows_sys::Win32::System::Threading::{
@@ -248,6 +251,7 @@ mod system {
     fn hkey(root: Root) -> HKEY {
         match root {
             Root::User => HKEY_CURRENT_USER,
+            Root::Users => HKEY_USERS,
             Root::Machine => HKEY_LOCAL_MACHINE,
         }
     }
@@ -273,6 +277,57 @@ mod system {
                 &self.changed,
             );
             was || followed.is_some()
+        }
+    }
+
+    /// One key's own values, followed from when the key is made if it is not there yet, and again
+    /// when it is removed and made anew. The key it is made in has to be there.
+    pub struct KeyWatch {
+        _parent: Followed,
+        _key: Arc<DesktopSwitch>,
+    }
+
+    // SAFETY: the waits may be unregistered from any thread, and the callback is Send + Sync.
+    unsafe impl Send for KeyWatch {}
+    // SAFETY: nothing is reached through a shared reference to it.
+    unsafe impl Sync for KeyWatch {}
+
+    impl KeyWatch {
+        /// Calls `changed` from Windows' thread pool when a value of the key `name` in `parent`,
+        /// under `root`, is written, and when the key is made or removed. `None` when `parent` cannot
+        /// be followed.
+        pub fn start(
+            root: Root,
+            parent: &str,
+            name: &str,
+            changed: Arc<dyn Fn() + Send + Sync>,
+        ) -> Option<KeyWatch> {
+            let key = Arc::new(DesktopSwitch {
+                root,
+                path: format!(r"{parent}\{name}"),
+                changed: Arc::clone(&changed),
+                followed: Mutex::new(None),
+            });
+            let moved = Arc::clone(&key);
+            let appeared: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                if moved.follow() {
+                    changed();
+                }
+            });
+            // The parent first, so the key cannot appear unheard between the two.
+            let parent = follow_with(
+                hkey(root),
+                parent,
+                false,
+                REG_NOTIFY_CHANGE_NAME,
+                0,
+                &appeared,
+            )?;
+            key.follow();
+            Some(KeyWatch {
+                _parent: parent,
+                _key: key,
+            })
         }
     }
 

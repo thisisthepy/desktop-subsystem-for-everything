@@ -166,6 +166,7 @@ impl FakeModem {
         }
         let id = played.unanswered.remove(0);
         drop(played);
+        let result = result.map(Some);
         self.report(ModemEvent::Sent { id, result });
     }
 
@@ -243,6 +244,7 @@ impl HostCellular for Opened {
         }
         let result = played.ends.remove(0);
         drop(played);
+        let result = result.map(Some);
         self.0.report(ModemEvent::Sent { id, result });
     }
 }
