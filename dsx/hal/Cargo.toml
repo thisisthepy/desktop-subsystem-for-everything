@@ -111,6 +111,8 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Printing",
     "Win32_Media_Audio",
     "Win32_Media_MediaFoundation",
+    # The cellular modem: its SIM, its network and its text messages.
+    "Win32_NetworkManagement_MobileBroadband",
     "Win32_System_Com",
     # An audio device's client is activated with a property variant, a JPEG encoder takes its
     # options in a property bag, and a decoder its settings as variants.

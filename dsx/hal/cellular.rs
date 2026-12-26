@@ -26,8 +26,13 @@
 
 #[cfg(any(test, feature = "fake-modem"))]
 pub mod fake;
+#[cfg(windows)]
+#[path = "cellular.mingw.rs"]
+mod host;
 mod messages;
 
+#[cfg(windows)]
+pub use host::Modems;
 pub use messages::is_host_message;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
