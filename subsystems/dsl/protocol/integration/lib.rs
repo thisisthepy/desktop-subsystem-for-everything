@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use dsx_transport::Connection;
+use dsx_transport::{Connection, TransportError};
 use prost::Message;
 
 #[allow(clippy::all)]
@@ -108,21 +108,52 @@ pub fn decode(frame: &[u8]) -> Result<Option<Body>, String> {
         .map_err(|error| format!("a message cannot be read: {error}"))
 }
 
-fn first(connection: &mut dyn Connection) -> Result<Option<Body>, String> {
-    let frame = connection
-        .recv(Some(HELLO))
-        .map_err(|error| error.to_string())?;
-    decode(&frame)
+fn first(connection: &mut dyn Connection) -> Result<Option<Body>, NotGreeted> {
+    let frame = connection.recv(Some(HELLO))?;
+    decode(&frame).map_err(NotGreeted::Refused)
+}
+
+/// Why a connection carries nothing after the first exchange.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotGreeted {
+    /// The other end closed it before it answered: it took nothing.
+    Closed,
+    Refused(String),
+}
+
+impl From<TransportError> for NotGreeted {
+    fn from(why: TransportError) -> NotGreeted {
+        match why {
+            TransportError::Closed => NotGreeted::Closed,
+            why => NotGreeted::Refused(why.to_string()),
+        }
+    }
+}
+
+impl std::fmt::Display for NotGreeted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NotGreeted::Closed => TransportError::Closed.fmt(f),
+            NotGreeted::Refused(why) => f.write_str(why),
+        }
+    }
+}
+
+impl From<NotGreeted> for String {
+    fn from(why: NotGreeted) -> String {
+        why.to_string()
+    }
 }
 
 /// The first exchange, for the end that connected.
-pub fn greet(connection: &mut dyn Connection, build: &str) -> Result<(), String> {
-    send(connection, Body::Hello(hello(build)))?;
-    match first(connection)? {
-        Some(Body::HelloAnswer(answer)) if answer.refused.is_empty() => Ok(()),
-        Some(Body::HelloAnswer(answer)) => Err(answer.refused),
-        _ => Err("the other side did not answer the first message".to_owned()),
-    }
+pub fn greet(connection: &mut dyn Connection, build: &str) -> Result<(), NotGreeted> {
+    connection.send(&encode(Body::Hello(hello(build))))?;
+    let refused = match first(connection)? {
+        Some(Body::HelloAnswer(answer)) if answer.refused.is_empty() => return Ok(()),
+        Some(Body::HelloAnswer(answer)) => answer.refused,
+        _ => "the other side did not answer the first message".to_owned(),
+    };
+    Err(NotGreeted::Refused(refused))
 }
 
 /// The first exchange, for the end that was connected to.

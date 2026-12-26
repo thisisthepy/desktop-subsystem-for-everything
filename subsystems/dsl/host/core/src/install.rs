@@ -240,19 +240,13 @@ fn let_go(
     let at = |path: &Path, why: io::Error| format!("{}: {why}", path.display());
     let starting = layout::starting(state);
     let _nobody_starts_dsl = Lock::wait(&starting).map_err(|why| at(&starting, why))?;
-    loop {
-        match opener::release(state, id) {
-            Ok(Some(released)) => return mark().map(|()| Some(released)),
-            Ok(None) => {
-                // The kernel of a service that ended may still have the files.
-                let _nothing_runs = Running::wait(state).map_err(|why| at(state, why))?;
-                return mark().map(|()| None);
-            }
-            // The guest went with its last distribution, and is waited for.
-            Err(why) if why == opener::STOPPED => {}
-            Err(why) => return Err(why),
-        }
-    }
+    let released = opener::release(state, id)?;
+    let _nothing_runs = match &released {
+        Some(_) => None,
+        // The kernel of a service that ended may still have the files.
+        None => Some(Running::wait(state).map_err(|why| at(state, why))?),
+    };
+    mark().map(|()| released)
 }
 
 /// The list, or the place of a distribution, is another now, which a DSL that runs goes by when this

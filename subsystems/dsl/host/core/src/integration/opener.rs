@@ -6,16 +6,17 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use dsl_integration_protocol::{
-    decode, greet, send, AskMemory, Body, Distribution, DistributionMemory, ExportDistribution,
-    OpenApp, OpenShell, ReadInstalled, ReleaseDistribution, ShareFolder, StartDistribution,
-    StopDistribution, UseDefaultUser, WatchDistributions,
+    decode, encode, greet, AskMemory, Body, Distribution, DistributionMemory, ExportDistribution,
+    NotGreeted, OpenApp, OpenShell, ReadInstalled, ReleaseDistribution, ShareFolder,
+    StartDistribution, StopDistribution, UseDefaultUser, WatchDistributions,
 };
 use dsx_base::percent::decode_text;
 use dsx_process::link_listener::connect;
-use dsx_transport::Connection;
+use dsx_transport::{Connection, TransportError};
 
 use super::{BUILD, ENTRIES};
-use crate::{channels, first_user, places, starting};
+use crate::starting::{self, Service};
+use crate::{channels, first_user, places};
 
 /// What an entry asks for.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -91,7 +92,6 @@ pub fn open(asked: &Asked) -> Result<(), String> {
     // As with WSL, an app waits while its user is being set up.
     first_user::wait(&state, &asked.distribution)?;
     let programs = asked.programs.as_deref();
-    let mut connection = service(&state, programs, &asked.distribution)?;
     let body = Body::OpenApp(OpenApp {
         request: 1,
         distribution: asked.distribution.clone(),
@@ -101,23 +101,22 @@ pub fn open(asked: &Asked) -> Result<(), String> {
         // The service says who the user is.
         user: String::new(),
     });
-    ask(&mut *connection, body)
+    started(&state, programs, &asked.distribution, body).map(drop)
 }
 
 /// Has a distribution run, and waits until it is up.
 pub fn start(state: &Path, distribution: &str) -> Result<(), String> {
-    let mut connection = service(state, None, distribution)?;
     let body = Body::StartDistribution(StartDistribution {
         request: 1,
         distribution: distribution.to_owned(),
     });
-    ask(&mut *connection, body)
+    started(state, None, distribution, body).map(drop)
 }
 
-/// Ends a distribution, and waits until it is off. `false` when no service runs.
-pub fn stop(state: &Path, distribution: &str, force: bool) -> Result<bool, String> {
+/// Ends a distribution, and waits until it is off.
+pub fn stop(state: &Path, distribution: &str, force: bool) -> Result<(), String> {
     let Some(mut connection) = running(state)? else {
-        return Ok(false);
+        return Ok(());
     };
     let body = Body::StopDistribution(StopDistribution {
         request: 1,
@@ -127,14 +126,15 @@ pub fn stop(state: &Path, distribution: &str, force: bool) -> Result<bool, Strin
     match ask(&mut *connection, body) {
         // With the last one the service goes too.
         Err(why) if why != STOPPED => Err(why),
-        _ => Ok(true),
+        _ => Ok(()),
     }
 }
 
 /// Ends the distribution `id` and has nothing of DSL have its files open, for as long as the connection
-/// is kept or until [`done`] over it. `None` when no service runs, and [`STOPPED`] when it goes with that
-/// distribution.
+/// is kept or until [`done`] over it. `None` when no service runs, or when it goes with that distribution,
+/// whose files its kernel may still have then.
 pub fn release(state: &Path, id: &str) -> Result<Option<Box<dyn Connection>>, String> {
+    let runs = Service::connect(state)?;
     let Some(mut connection) = running(state)? else {
         return Ok(None);
     };
@@ -142,7 +142,10 @@ pub fn release(state: &Path, id: &str) -> Result<Option<Box<dyn Connection>>, St
         request: 1,
         distribution: id.to_owned(),
     });
-    ask(&mut *connection, body).map(|()| Some(connection))
+    match ask(&mut *connection, body) {
+        Err(why) if why == STOPPED => gone(runs).map(|()| None),
+        done => done.map(|()| Some(connection)),
+    }
 }
 
 /// The list of the installed distributions, or the place of the one that `released` stands for, is
@@ -166,21 +169,23 @@ pub fn read_installed(state: &Path) -> Result<bool, String> {
 /// that does not run is started for that alone.
 pub fn export(state: &Path, id: &str) -> Result<Box<dyn Connection>, String> {
     loop {
-        let mut connection = match running(state)? {
-            Some(connection) => connection,
-            None => match starting::export(state, id)? {
-                Some(connection) => return Ok(connection),
-                // Somebody else started it.
-                None => running(state)?.ok_or_else(|| starting::last_end(state))?,
-            },
+        // Before its connection, so that it is known whose end that one's is.
+        let runs = Service::connect(state)?;
+        let Some(mut connection) = running(state)? else {
+            gone(runs)?;
+            if let Some(connection) = starting::export(state, id)? {
+                return Ok(connection);
+            }
+            // Somebody else started it.
+            continue;
         };
         let body = Body::ExportDistribution(ExportDistribution {
             request: 1,
             distribution: id.to_owned(),
         });
         match ask(&mut *connection, body) {
-            // It ended before it could, and is gone by now.
-            Err(why) if why == STOPPED => {}
+            // It ended before it could.
+            Err(why) if why == STOPPED => gone(runs)?,
             asked => return asked.map(|()| connection),
         }
     }
@@ -189,9 +194,8 @@ pub fn export(state: &Path, id: &str) -> Result<Box<dyn Connection>, String> {
 /// Opens a shell in its distribution, which starts when it is off. The connection carries the
 /// shell alone from then on.
 pub fn shell(state: &Path, asked: OpenShell) -> Result<Box<dyn Connection>, String> {
-    let mut connection = service(state, None, &asked.distribution)?;
-    ask(&mut *connection, Body::OpenShell(asked))?;
-    Ok(connection)
+    let distribution = asked.distribution.clone();
+    started(state, None, &distribution, Body::OpenShell(asked))
 }
 
 /// How much memory the programs of each distribution that runs use. None when no service runs.
@@ -199,8 +203,10 @@ pub fn memory(state: &Path) -> Result<Vec<DistributionMemory>, String> {
     let Some(mut connection) = running(state)? else {
         return Ok(Vec::new());
     };
-    send(&mut *connection, Body::AskMemory(AskMemory { request: 1 }))?;
     // One that ends meanwhile has none.
+    if !say(&mut *connection, Body::AskMemory(AskMemory { request: 1 }))? {
+        return Ok(Vec::new());
+    }
     while let Ok(frame) = connection.recv(None) {
         match decode(&frame)? {
             Some(Body::MemoryUse(used)) => return Ok(used.distributions),
@@ -211,13 +217,16 @@ pub fn memory(state: &Path) -> Result<Vec<DistributionMemory>, String> {
     Ok(Vec::new())
 }
 
-/// A connection to the service that runs; `None` when none does.
+/// A connection to the service that runs; `None` when none does. One that ends may close the connection
+/// before it took it, which is no other case for whoever asks.
 fn running(state: &Path) -> Result<Option<Box<dyn Connection>>, String> {
     let Ok(mut connection) = connect(&channels::place(state, ENTRIES)) else {
         return Ok(None);
     };
-    greet(&mut *connection, BUILD)?;
-    Ok(Some(connection))
+    match greet(&mut *connection, BUILD) {
+        Err(NotGreeted::Closed) => Ok(None),
+        greeted => Ok(greeted.map(|()| Some(connection))?),
+    }
 }
 
 /// Has the service that runs turn `what` of the host's on or off for `distribution`, and waits
@@ -232,7 +241,11 @@ pub fn share(state: &Path, distribution: &str, what: &str, on: bool) -> Result<b
         what: what.to_owned(),
         on,
     });
-    ask(&mut *connection, body).map(|()| true)
+    match ask(&mut *connection, body) {
+        // It ended before it took this.
+        Err(why) if why == STOPPED => Ok(false),
+        done => done.map(|()| true),
+    }
 }
 
 /// Has a distribution that runs give what it sees of the host's to its new default user, and
@@ -246,7 +259,11 @@ pub fn use_default_user(state: &Path, distribution: &str) -> Result<(), String> 
         distribution: distribution.to_owned(),
         user: String::new(),
     });
-    ask(&mut *connection, body)
+    match ask(&mut *connection, body) {
+        // One that is off has it as it starts.
+        Err(why) if why == STOPPED => Ok(()),
+        done => done,
+    }
 }
 
 /// How each distribution is while the service runs: now, and again at each change.
@@ -270,19 +287,27 @@ pub fn watch_distributions(state: &Path) -> Result<Option<Distributions>, String
     let Some(mut connection) = running(state)? else {
         return Ok(None);
     };
-    send(
-        &mut *connection,
-        Body::WatchDistributions(WatchDistributions {}),
-    )?;
-    Ok(Some(Distributions(connection)))
+    let watch = Body::WatchDistributions(WatchDistributions {});
+    Ok(say(&mut *connection, watch)?.then(|| Distributions(connection)))
 }
 
-/// What is said of a service that ended before it answered.
+/// What is said of a service that ended before it answered. It answers whatever it takes, so it did
+/// nothing of what was asked, unless that was to end a distribution.
 pub(crate) const STOPPED: &str = "DSL stopped before it was done";
+
+/// Tells the service something. False when it ended.
+fn say(connection: &mut dyn Connection, body: Body) -> Result<bool, String> {
+    match connection.send(&encode(body)) {
+        Err(TransportError::Closed) => Ok(false),
+        sent => sent.map(|()| true).map_err(|why| why.to_string()),
+    }
+}
 
 /// Asks the service for something, and waits until it is done.
 fn ask(connection: &mut dyn Connection, body: Body) -> Result<(), String> {
-    send(connection, body)?;
+    if !say(connection, body)? {
+        return Err(STOPPED.to_owned());
+    }
     loop {
         let frame = connection.recv(None).map_err(|_| STOPPED.to_owned())?;
         if let Some(Body::Opened(opened)) = decode(&frame)? {
@@ -294,15 +319,38 @@ fn ask(connection: &mut dyn Connection, body: Body) -> Result<(), String> {
     }
 }
 
-/// A connection to the service, which is started with `distribution` when it does not run.
-fn service(
+/// The service that `runs` left something unanswered: sleeps until it is gone, which is why. An error
+/// when it goes on.
+fn gone(runs: Option<Service>) -> Result<(), String> {
+    match runs.map_or(Ok(true), Service::is_gone)? {
+        true => Ok(()),
+        false => Err(STOPPED.to_owned()),
+    }
+}
+
+/// Asks the service for something in `distribution`, and gives the connection once it is done. The
+/// service is started with that distribution when it does not run, and one that ends leaves what it is
+/// asked to the next.
+fn started(
     state: &Path,
     programs: Option<&Path>,
     distribution: &str,
+    body: Body,
 ) -> Result<Box<dyn Connection>, String> {
-    let _runs = starting::ensure(state, programs, distribution)?;
-    // Why it ended says more than that it did.
-    running(state)?.ok_or_else(|| starting::last_end(state))
+    loop {
+        let (runs, is_new) = starting::ensure(state, programs, distribution)?;
+        if let Some(mut connection) = running(state)? {
+            match ask(&mut *connection, body.clone()) {
+                Err(why) if why == STOPPED => {}
+                done => return done.map(|()| connection),
+            }
+        }
+        gone(Some(runs))?;
+        if is_new {
+            // The next would end as this one did, whose reason says more than that it ended.
+            return Err(starting::last_end(state));
+        }
+    }
 }
 
 /// Tells the user why an app did not open.
@@ -341,6 +389,37 @@ pub fn tell(why: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::channels::Caller;
+    use dsx_process::link_listener::Carries;
+    use dsx_transport::Listener;
+
+    /// The service ends after the program connected and before it greets it. The program once failed
+    /// with the transport's words then, also for a move, which only needs the service to be gone.
+    #[test]
+    fn l_fr15_a_service_that_ends_as_a_program_connects_does_not_run() {
+        let state = std::env::temp_dir().join(format!("dsl-ends-{}", std::process::id()));
+        channels::make_folders(&state).unwrap();
+        let place = channels::place(&state, ENTRIES);
+        let asks: [fn(&Path) -> bool; 6] = [
+            |state| release(state, "ubuntu").unwrap().is_none(),
+            |state| !read_installed(state).unwrap(),
+            |state| stop(state, "ubuntu", false).is_ok(),
+            |state| !share(state, "ubuntu", "drives", true).unwrap(),
+            |state| memory(state).unwrap().is_empty(),
+            |state| watch_distributions(state).unwrap().is_none(),
+        ];
+        for ask in asks {
+            let mut ends = channels::bind(&place, Carries::Frames, Caller::User).unwrap();
+            let asking = {
+                let state = state.clone();
+                std::thread::spawn(move || ask(&state))
+            };
+            let taken = ends.accept(None).unwrap();
+            drop((taken, ends));
+            assert!(asking.join().unwrap());
+        }
+        std::fs::remove_dir_all(&state).unwrap();
+    }
 
     fn parse(arguments: &[&str]) -> Result<Asked, String> {
         Asked::parse(arguments.iter().map(OsString::from))

@@ -127,10 +127,8 @@ pub fn start(state: &Path, name: Option<&str>) -> Result<(), String> {
 /// last one DSL ends too.
 pub fn stop(state: &Path, name: Option<&str>, force: bool) -> Result<(), String> {
     let id = named(state, name)?;
-    if opener::stop(state, &id, force)? {
-        wait_if_over(state)?;
-    }
-    Ok(())
+    opener::stop(state, &id, force)?;
+    wait_if_over(state)
 }
 
 /// Ends every distribution without asking one, for `dsl stop --all --force`.
