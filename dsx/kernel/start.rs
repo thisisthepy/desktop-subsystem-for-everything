@@ -3230,6 +3230,15 @@ fn page_drop(at: u64, pages: u64) {
 }
 
 kernel_abi! {
+fn page_behind(pages: *const u64, count: u64) {
+    if let Some(spaces) = spaces() {
+        // SAFETY: the kernel passes that many words of its own, which stay as they are for the call.
+        spaces.left_behind(unsafe { std::slice::from_raw_parts(pages, count as usize) });
+    }
+}
+}
+
+kernel_abi! {
 fn page_rest(at: u64, length: u64) {
     if let Some(mapped) = mapped() {
         // Pages the host keeps for this process are as good to the kernel as those it does not.

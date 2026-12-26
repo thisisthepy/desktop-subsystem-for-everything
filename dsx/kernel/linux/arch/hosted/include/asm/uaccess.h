@@ -29,6 +29,12 @@ unsigned long __must_check __clear_user(void __user *to, unsigned long count);
  * code uses it once more after the signal's handler.
  */
 int hosted_user_fault(unsigned long address, unsigned int access, bool own);
+/*
+ * The first page of the `count` bytes from `address`, whole pages of which the kernel is to write some for the
+ * current task's program, that is not there and would be a new one of the program's own. 0 when there is
+ * none, or when the first that is not there is anything else. May wait.
+ */
+unsigned long hosted_user_new_page(unsigned long address, unsigned long count);
 
 /* Whether the page at `address`, which the process has in its tables, can be read. */
 bool hosted_page_readable(unsigned long address);

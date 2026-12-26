@@ -335,6 +335,7 @@ static struct hosted_door *ends(struct pt_regs *at)
 	else
 		thread->in_syscall = false;
 	*at = thread->regs;
+	hosted_spent_returns();
 	return &thread->door;
 }
 
@@ -361,6 +362,7 @@ asmlinkage __visible struct hosted_door *hosted_inside_work(struct pt_regs *at)
 	hosted_shown_visit();
 	*regs = *at;
 	number = syscall_get_nr(current, regs);
+	hosted_spent_enters(number);
 	syscall_get_arguments(current, regs, arguments);
 	begins(number == __NR_mprotect || number == __NR_pkey_mprotect);
 	local_irq_enable();
@@ -395,6 +397,7 @@ asmlinkage __visible struct hosted_door *hosted_inside_touch(struct pt_regs *at,
 	struct pt_regs *regs = &current->thread.regs;
 
 	hosted_shown_visit();
+	hosted_spent_enters(code == HOSTED_INSIDE_INTERRUPT ? HOSTED_SPENT_REST : HOSTED_SPENT_MEMORY);
 	*regs = *at;
 	begins(false);
 	if (code == HOSTED_INSIDE_INTERRUPT) {
@@ -465,11 +468,12 @@ bool hosted_went_outside(unsigned long irqs_on)
 		       current->comm, task_pid_nr(current), ip, sp);
 		return false;
 	}
+	hosted_spent_leaves();
 	/* Of a call of the host's and of hosted_go_outside(), whoever called that. */
 	hosted_spent_left(at_touch(current) ? HOSTED_SPENT_MEMORY :
 					      syscall_get_nr(current, &thread->regs),
-			  host_call(ip) || ip - (unsigned long)hosted_go_outside < 64 ?
-				  hosted_door_caller(words) : ip);
+			  hosted_spent_place(host_call(ip) || ip - (unsigned long)hosted_go_outside < 64 ?
+						     hosted_door_caller(words) : ip, sp));
 	/* The rest of the program's registers were in thread->regs as the call began. */
 	hosted_door_rest(thread, words);
 	thread->whole = true;

@@ -277,6 +277,12 @@ impl Inside {
                 self.wanted = Some((from, None));
                 Ok(Next::Piece(from))
             }
+            // The kernel's code writes for the program to a page that it just gave it, and that the
+            // process has yet to put there. With nothing left to apply it leaves, as with any other.
+            Exit::KernelFault { .. } if registers::is_touch(&exit) && process.is_behind() => {
+                process.applies(channel)?;
+                Ok(Next::RunsOn)
+            }
             Exit::KernelFault { .. } => {
                 let fault = registers::kernel_fault(&exit);
                 self.leave(process, channel, thread, Leaves::Fault, fault)

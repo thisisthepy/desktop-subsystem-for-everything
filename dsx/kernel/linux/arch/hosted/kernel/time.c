@@ -48,6 +48,7 @@
 #include <asm/inside.h>
 #include <asm/pass.h>
 #include <asm/processor.h>
+#include <asm/spent.h>
 #include <asm/vdso/gettimeofday.h>
 
 /* What the host's clock said as the kernel began. */
@@ -132,6 +133,29 @@ static u64 hosted_counter_inside(void)
 	return hosted_vdso_counter(vdso_k_time_data);
 #endif
 }
+
+#ifdef CONFIG_HOSTED_TEST_SPENT
+/*
+ * Not a clock's reading: it does not leave the compartment when that does not know how its counter goes
+ * with the host's.
+ */
+u64 hosted_spent_counter(void)
+{
+	u64 cycles;
+
+	if (hosted_is_inside()) {
+		cycles = hosted_counter_inside();
+		return cycles == HOSTED_NO_CYCLES ? 0 : cycles;
+	}
+	if (!hosted_host->counter_frequency)
+		return 0;
+#ifdef CONFIG_HOSTED_ARM64
+	return hosted_host->counter();
+#else
+	return hosted_counter_outside();
+#endif
+}
+#endif
 
 /* The counter as a guest's program reads it (asm/vdso/gettimeofday.h). */
 static u64 hosted_counter_read(struct clocksource *clock)

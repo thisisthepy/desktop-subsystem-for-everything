@@ -306,7 +306,7 @@ impl Drop for Partition {
 
 /// The registers that make up a thread, and those that a new processor needs to run one. The
 /// debug registers go with the thread too: a debugger's breakpoints are the thread's own.
-const REGISTERS: [WHV_REGISTER_NAME; 37] = [
+const REGISTERS: [WHV_REGISTER_NAME; 39] = [
     WHvX64RegisterCr0,
     WHvX64RegisterCr3,
     WHvX64RegisterCr4,
@@ -342,6 +342,10 @@ const REGISTERS: [WHV_REGISTER_NAME; 37] = [
     WHvX64RegisterDr2,
     WHvX64RegisterDr3,
     WHvX64RegisterDr7,
+    // An exception that the thread's code made and that its processor has yet to go to the handler of: it
+    // is that thread's, and not the next one's on the processor.
+    WHvRegisterPendingInterruption,
+    WHvRegisterPendingEvent,
     // Only a thread that can be in the guest kernel's code has them: `Partition::kept`.
     WHvX64RegisterKernelGsBase,
     WHvX64RegisterTr,
@@ -742,8 +746,18 @@ unsafe impl partition::Hypervisor for Partition {
             .collect())
     }
 
+    /// A processor whose code goes on somewhere else ([`Reg::Rip`]) has nothing left of an exception that the
+    /// code before made and that it has yet to go to the handler of. It would go there from the new code,
+    /// with the old one's address and error code. The code before makes it again if it goes on.
+    ///
+    /// There are two places for one: what the processor itself was about to do, and what the platform is
+    /// to have it do, as when the platform found the page of the next instruction missing. An exit says
+    /// nothing of the second, and to ask would be one more call, so both are cleared with the rest.
     fn set(&self, index: u32, registers: &[(Reg, Value)]) -> Result<(), Error> {
-        assert!(registers.len() <= MOST_AT_ONCE);
+        const WAITING: [WHV_REGISTER_NAME; 2] =
+            [WHvRegisterPendingInterruption, WHvRegisterPendingEvent];
+        assert!(registers.len() + WAITING.len() <= MOST_AT_ONCE);
+        let mut count = registers.len();
         let mut names = [0 as WHV_REGISTER_NAME; MOST_AT_ONCE];
         let mut values = Values::new();
         for (at, (register, value)) in registers.iter().enumerate() {
@@ -782,14 +796,19 @@ unsafe impl partition::Hypervisor for Partition {
                 }
             }
         }
-        // SAFETY: both arrays hold at least `registers.len()` entries.
+        if registers.iter().any(|(register, _)| *register == Reg::Rip) {
+            // Their values are zeros already.
+            names[count..][..WAITING.len()].copy_from_slice(&WAITING);
+            count += WAITING.len();
+        }
+        // SAFETY: both arrays hold at least `count` entries.
         self.steps.time("registers", || {
             check("WHvSetVirtualProcessorRegisters", unsafe {
                 WHvSetVirtualProcessorRegisters(
                     self.handle,
                     index,
                     names.as_ptr(),
-                    registers.len() as u32,
+                    count as u32,
                     values.0.as_ptr(),
                 )
             })
@@ -896,7 +915,7 @@ const BASE_ATTRIBUTES: u16 = 0xC0F3;
 const STATE_SEGMENT: u16 = 0x008B;
 
 /// The most registers one call reads or writes.
-const MOST_AT_ONCE: usize = 32;
+const MOST_AT_ONCE: usize = 40;
 
 /// The values of one call. The hypervisor's library reads and writes them as 16-byte aligned
 /// data, which the type's own alignment (8) does not promise: without this an optimised build
@@ -1993,6 +2012,94 @@ mod tests {
                 assert_eq!(word(data, STATE as usize) as u32, crate::door::USER);
             },
         );
+    }
+
+    /// Has the platform hold a page fault for the thread: its code was to run an instruction at `address`,
+    /// where no page is.
+    fn wait_for_code(thread: &crate::Thread, address: u64) {
+        // There, an exception, with an error code, 14.
+        const WAITS: u32 = 1 | 1 << 8 | 14 << 16;
+        // Ring 3's code, running an instruction.
+        const RAN: u32 = 0x14;
+        let mut event = WHV_REGISTER_VALUE::default();
+        event.ExceptionEvent = WHV_X64_PENDING_EXCEPTION_EVENT {
+            Anonymous: WHV_X64_PENDING_EXCEPTION_EVENT_0 {
+                _bitfield: WAITS,
+                ErrorCode: RAN,
+                ExceptionParameter: address,
+            },
+        };
+        let held = thread.host().sit().unwrap();
+        (held.partition().hypervisor)
+            .set_value(held.index, WHvRegisterPendingEvent, event)
+            .unwrap();
+    }
+
+    const NO_CODE_AT: u64 = 0x20_3812;
+    const NO_CODE: Exit = Exit::Memory {
+        address: NO_CODE_AT,
+        write: false,
+        execute: true,
+    };
+
+    /// The program goes back to a page of its code that is not there, and an interrupt stops the thread
+    /// just then: the fault waits with the platform and not in the processor. It is not made in the kernel's
+    /// code, on whose way in nobody can take the work over, and the program makes it when it goes on.
+    #[test]
+    fn x_fr33_a_page_of_code_that_is_missing_as_the_thread_stops_is_not_the_kernels_codes() {
+        with_door(
+            &notes_the_touch(),
+            TOUCHES,
+            |compartment, thread, _, data| {
+                let mut frame = touching(thread);
+                frame[16] = NO_CODE_AT;
+                thread.set_frame(&frame).unwrap();
+                compartment.stop(thread.place()).unwrap();
+                assert_eq!(thread.run().unwrap(), Exit::Stopped);
+                wait_for_code(thread, NO_CODE_AT);
+                assert!(thread.takes_interrupts().unwrap());
+                assert_eq!(thread.run().unwrap(), NO_CODE);
+                // The interrupt was taken, and with what the program had.
+                assert_eq!(word(data, LEFT as usize), 1 << 63);
+                assert_eq!(word(data, STACK as usize - 5 * 8), NO_CODE_AT);
+                assert_eq!(word(data, STATE as usize) as u32, crate::door::USER);
+            },
+        );
+    }
+
+    /// The same with the program's own fault, and a stop at any time of it.
+    #[test]
+    fn x_fr33_a_thread_is_stopped_at_any_time_as_it_goes_to_code_that_is_missing() {
+        for round in 0..100u32 {
+            with_door(&notes_the_touch(), TOUCHES, |compartment, thread, _, _| {
+                let mut frame = thread.frame().unwrap();
+                frame[16] = NO_CODE_AT;
+                thread.set_frame(&frame).unwrap();
+                let place = thread.place();
+                let begins = std::sync::Barrier::new(2);
+                std::thread::scope(|threads| {
+                    threads.spawn(|| {
+                        begins.wait();
+                        let began = std::time::Instant::now();
+                        while began.elapsed() < std::time::Duration::from_micros(2) * round {
+                            std::hint::spin_loop();
+                        }
+                        compartment.stop(place).unwrap();
+                    });
+                    begins.wait();
+                    loop {
+                        match thread.run().unwrap() {
+                            Exit::Stopped => assert!(thread.takes_interrupts().unwrap()),
+                            Exit::KernelStopped => {}
+                            exit => {
+                                assert_eq!(exit, NO_CODE, "round {round}");
+                                break;
+                            }
+                        }
+                    }
+                });
+            });
+        }
     }
 
     /// As above, with a new thread whose first touch is the first that its processor goes to the handler

@@ -91,6 +91,12 @@ pub(crate) fn kernel_fault(exit: &Exit) -> (u64, u64) {
     }
 }
 
+/// Whether the kernel's code touched memory that it could not: it does that again when it goes on.
+pub(crate) fn is_touch(exit: &Exit) -> bool {
+    // A data abort of the level that the kernel's code runs at.
+    matches!(exit, Exit::KernelFault { syndrome, .. } if syndrome >> 26 & 0x3f == 0x25)
+}
+
 /// The instruction the thread stands at.
 pub(crate) fn stands_at(thread: &Thread) -> Result<u64, dsx_syscall::Error> {
     Ok(thread.get(&[aarch64::Reg::Pc])?[0])

@@ -4590,6 +4590,38 @@ impl<H: Host> Spaces for Guests<H> {
         }
     }
 
+    fn left_behind(&self, pages: &[u64]) {
+        let Some(owners) = self.owners.get() else {
+            return;
+        };
+        let pages = pages.iter().copied().filter(|&at| {
+            at % PAGE == 0 && self.memory.get().is_some_and(|memory| at < memory.len())
+        });
+        let mut pages: Vec<u64> = pages.collect();
+        pages.sort_unstable();
+        pages.dedup();
+        // Whoever has a page come back into the kernel's memory, or takes it for something else, claims
+        // it, so what is seen of it here is so until it was let go of.
+        let _claim = self.moves.claim_all(pages.iter().copied(), PAGE);
+        let mut run: Option<(u64, u64)> = None;
+        for at in pages {
+            if !matches!(owners.of(at), Owner::Space { .. }) || owners.is_double(at) {
+                continue;
+            }
+            match &mut run {
+                Some((first, pages)) if *first + *pages * PAGE == at => *pages += 1,
+                _ => {
+                    if let Some((first, pages)) = run.replace((at, 1)) {
+                        self.leave(first, pages);
+                    }
+                }
+            }
+        }
+        if let Some((first, pages)) = run {
+            self.leave(first, pages);
+        }
+    }
+
     fn device_holds(&self, space: u64, at: u64, pages: u64) {
         let (Some(owners), Some(memory)) = (self.owners.get(), self.memory.get()) else {
             return;
@@ -7457,6 +7489,41 @@ mod tests {
         assert!(!holds(), "a page of zeros holds other bytes");
         write();
         assert!(!has(), "what was written after the zeros is held");
+    }
+
+    /// Pages that the kernel's code in a process gave it leave nothing in the kernel's memory once it
+    /// says so. One that is the kernel's again by then, has other bytes or is at two addresses keeps
+    /// what it holds.
+    #[test]
+    fn x_fr33_what_a_new_page_held_before_goes_unless_the_page_is_somebodys_again() {
+        let pool = Arc::new(Pool::create(4 * VIEW).unwrap());
+        pool.commit(0, 3 * VIEW).unwrap();
+        pool.write(VIEW, &vec![0xEE; VIEW as usize]).unwrap();
+        let guests = Guests::with_host(PieceHost);
+        guests.begin(&pool);
+        let owners = guests.owners.get().unwrap();
+        assert!(owners.ready(VIEW));
+        let page = |number: u64| VIEW + number * PAGE;
+        let own = |guest| Owner::Space { space: 1, guest };
+        for number in [0, 1, 4, 5] {
+            owners.set(page(number), own(0x10_0000 + number * PAGE));
+        }
+        owners.double(page(5));
+        owners.set(page(6), Owner::New);
+        owners.set(page(7), Owner::Lost);
+        let said = [4, 0, 1, 1, 2, 5, 6, 7].map(page);
+        guests.left_behind(&said);
+        guests.left_behind(&[u64::MAX - PAGE + 1, page(0) + 1]);
+        guests.left_behind(&[]);
+        let holds: Vec<u8> = (0..8)
+            .map(|number| {
+                let mut byte = [0];
+                pool.read(page(number), &mut byte).unwrap();
+                byte[0]
+            })
+            .collect();
+        assert_eq!(holds, [0, 0, 0xEE, 0xEE, 0, 0xEE, 0xEE, 0xEE]);
+        assert!(guests.moves.none(), "nothing is claimed any more");
     }
 
     /// The kernel's code in a process reaches the piece until it is taken out of it, and would find

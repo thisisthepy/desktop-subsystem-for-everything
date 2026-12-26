@@ -16,8 +16,8 @@ struct mm_struct;
 
 #if defined(CONFIG_HOSTED_DOOR) && defined(CONFIG_HOSTED_LOCK_WAIT)
 /*
- * In the compartment of `mm`: has its process get the first of the `pages` new pages from `at` of the
- * kernel's memory at `guest`, and returns how many. The host is to be told of the others. None anywhere
+ * In the compartment of `mm`: has its process get the first of the `pages` pages from `at` of the
+ * kernel's memory at `guest`, new ones or its own there already, and returns how many. The host is to be told of the others. None anywhere
  * else. With mm->context.lock held.
  */
 unsigned long hosted_queue_own(struct mm_struct *mm, unsigned long guest, unsigned long pages,
