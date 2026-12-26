@@ -93,7 +93,13 @@ fn fr3_a_connection_closed_after_its_end_was_read_ends_it_for_the_peer() {
 
 /// `count` sockets to send, and the ends that say whether the sent ones are still open anywhere.
 fn sockets(count: usize) -> (Vec<UnixStream>, Vec<UnixStream>) {
-    (0..count).map(|_| UnixStream::pair().unwrap()).unzip()
+    let pair = |_| {
+        let (sent, end) = UnixStream::pair().unwrap();
+        // For `all_close`. macOS refuses it once the other end is closed.
+        end.set_read_timeout(Some(WAIT)).unwrap();
+        (sent, end)
+    };
+    (0..count).map(pair).unzip()
 }
 
 /// How many of the sockets whose other ends are `ends` some descriptor still holds open.
@@ -112,7 +118,6 @@ fn open(ends: &[UnixStream]) -> usize {
 fn all_close(ends: &[UnixStream]) -> bool {
     ends.iter().all(|end| {
         end.set_nonblocking(false).unwrap();
-        end.set_read_timeout(Some(WAIT)).unwrap();
         let mut end: &UnixStream = end;
         matches!(end.read(&mut [0]), Ok(0))
     })
