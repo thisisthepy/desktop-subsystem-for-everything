@@ -18,6 +18,7 @@ use dsl_base_protocol::types::{
     SettingsRead, StartDistribution, StopDistribution,
 };
 use dsl_base_protocol::Body;
+use dsx_api::answers::Owed;
 use dsx_transport::Connection;
 
 use crate::exports::Exports;
@@ -25,7 +26,7 @@ use crate::held::Held;
 use crate::integration::is_sandbox;
 use crate::looking::{Looking, Looks};
 use crate::programs::Programs;
-use crate::session::{KeptOff, Session};
+use crate::session::{KeptOff, NoStart, Session};
 use crate::shells::Shells;
 use crate::{install, own_settings};
 
@@ -133,7 +134,7 @@ impl Power {
     }
 
     /// Has the distribution `id` run, and does not wait until it does.
-    pub fn start(&self, id: &str) -> Result<(), String> {
+    pub fn start(&self, id: &str) -> Result<(), NoStart> {
         if !self.session.has(id) {
             // Whoever installed it may have ended before it could say so.
             self.read_installed()?;
@@ -183,9 +184,9 @@ impl Power {
     }
 
     /// Has the distribution `id` run, and waits until it is up.
-    pub fn start_and_wait(&self, id: &str) -> Result<(), String> {
+    pub fn start_and_wait(&self, id: &str) -> Result<(), NoStart> {
         self.start(id)?;
-        self.session.wait_until_up(id)
+        Ok(self.session.wait_until_up(id)?)
     }
 
     /// Ends the distribution `id`, and waits until it is off. The others go on.
@@ -201,7 +202,13 @@ impl Power {
     /// starts for nobody before [`Session::let_start`], unless this failed. False when the guest goes
     /// instead, as it does with its last distribution.
     pub fn release(&self, id: &str) -> Result<bool, String> {
-        self.session.keep_off(id, KeptOff::Released)?;
+        if let Err(why) = self.session.keep_off(id, KeptOff::Released) {
+            // Whoever had it released when the guest went leaves it kept off.
+            return match self.session.is_over() {
+                true => Ok(false),
+                false => Err(why),
+            };
+        }
         self.stop(id, false);
         let done = self.close_disks(id).and_then(|closed| {
             if let Some(held) = self.held.get().filter(|_| closed) {
@@ -246,6 +253,7 @@ impl Power {
         &self,
         id: &str,
         mut to: Box<dyn Connection>,
+        owed: Owed,
         ready: impl FnOnce(&mut dyn Connection, Result<(), String>),
     ) {
         if !self.session.has(id) {
@@ -265,7 +273,7 @@ impl Power {
             return self.session.wait_until_stopped();
         }
         ready(&mut *to, Ok(()));
-        self.exports.wait(id, to);
+        self.exports.wait(id, to, owed);
         self.begin(id, true);
     }
 
@@ -283,7 +291,7 @@ impl Power {
     /// Opens the shell that is asked for, in a distribution that starts for it when it is off. No
     /// user is the distribution's default user. Whoever asked keeps what counts it as open until it
     /// ends.
-    pub fn shell(&self, mut asked: OpenShell) -> Result<(Box<dyn Connection>, Looks), String> {
+    pub fn shell(&self, mut asked: OpenShell) -> Result<(Box<dyn Connection>, Looks), NoStart> {
         // From before it opens: one that ends meanwhile was not the last.
         let looks = self.looking.shell();
         self.start_and_wait(&asked.distribution)?;
@@ -405,6 +413,7 @@ mod tests {
     use crate::own_settings::Setting;
     use dsl_base_protocol::decode;
     use dsl_base_protocol::types::Settings;
+    use dsx_api::answers::Answers;
     use dsx_transport::memory::{connection_pair, MemoryConnection};
     use std::sync::atomic::Ordering;
 
@@ -559,7 +568,8 @@ mod tests {
         let exporting = {
             let power = Arc::clone(&power);
             std::thread::spawn(move || {
-                power.export("a", Box::new(service), |to, how| {
+                let owed = Arc::new(Answers::default()).take().unwrap();
+                power.export("a", Box::new(service), owed, |to, how| {
                     to.send(how.err().unwrap_or_default().as_bytes()).unwrap();
                 })
             })

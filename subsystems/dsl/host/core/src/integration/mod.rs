@@ -138,6 +138,7 @@ impl Part for Integration {
             Arc::clone(&shares),
             Arc::clone(&running.session),
             Arc::clone(&running.power),
+            Arc::clone(&running.answers),
         ));
         #[cfg(windows)]
         let files = Arc::new(files::Files::new(Arc::clone(&opening))?);
@@ -168,7 +169,9 @@ impl Part for Integration {
 
         let place = channels::place(state, ENTRIES);
         let entries = Arc::clone(&opening);
-        self.closers.push(listen(
+        // Until the service ends, and not only until the guest stopped: a program that finds nobody here
+        // finds the service over.
+        running.answers.close_at_end(listen(
             &place,
             Carries::Frames,
             Caller::User,

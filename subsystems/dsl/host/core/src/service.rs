@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dsl_base_protocol::types::OpenShell;
+use dsx_api::answers::Answers as Taken;
 use dsx_api::service::error;
 use dsx_api::serving::{answer_requests, serve_clients};
 use dsx_protocol::host_api::types::{
@@ -32,7 +33,9 @@ pub fn build() -> String {
     format!("dsl-hostd {}", env!("CARGO_PKG_VERSION"))
 }
 
-/// Answers every program that connects to `listener` until `over` is set. `stop` shuts the guest down.
+/// Answers every program that connects to `listener` until `over` is set. `stop` shuts the guest down, and
+/// `taken` has the requests that are to be answered before `over` is set.
+#[allow(clippy::too_many_arguments)]
 pub fn serve(
     mut listener: impl Listener,
     over: &Stop,
@@ -41,6 +44,7 @@ pub fn serve(
     state: &Path,
     ports: &Arc<Ports>,
     stop: &Arc<dyn Fn() + Send + Sync>,
+    taken: &Arc<Taken>,
 ) {
     let accept = |listener: &mut _| Ok((Listener::accept(listener, None)?, ()));
     let answers = Answers {
@@ -49,6 +53,7 @@ pub fn serve(
         state: state.to_owned(),
         ports: Arc::clone(ports),
         stop: Arc::clone(stop),
+        taken: Arc::clone(taken),
     };
     let hello = local_hello(Role::Service, &build());
     let serve = move |connection, ()| {
@@ -67,6 +72,7 @@ struct Answers {
     state: PathBuf,
     ports: Arc<Ports>,
     stop: Arc<dyn Fn() + Send + Sync>,
+    taken: Arc<Taken>,
 }
 
 impl Answers {
@@ -76,6 +82,8 @@ impl Answers {
         mut connection: Box<dyn Connection>,
         Request { id, body }: Request,
     ) -> Option<(Box<dyn Connection>, Option<Response>)> {
+        // One that is not taken is left to the next service, which the program finds once this one closed.
+        let owed = self.taken.take()?;
         let status = || response::Body::Status(self.session.status().to_wire());
         let done = response::Body::Done(Done {});
         // Before what follows on the same connection.
@@ -97,6 +105,7 @@ impl Answers {
             Some(request::Body::WatchStatus(_)) => match connection.try_clone_sender() {
                 Some(watch) => {
                     done_first(&mut *connection)?;
+                    drop(owed);
                     self.session.watch(watch).ok()?;
                     return Some((connection, None));
                 }
@@ -106,6 +115,7 @@ impl Answers {
                 match open_in_default(asked, &self.power, &self.state) {
                     Ok((shell, _looks)) => {
                         done_first(&mut *connection)?;
+                        drop(owed);
                         // A program that leaves is no failure of the service's.
                         let _ = shells::pass(connection, shell);
                         return None;
@@ -120,6 +130,7 @@ impl Answers {
             Some(request::Body::WatchGuestPorts(_)) => match connection.try_clone_sender() {
                 Some(watch) => {
                     done_first(&mut *connection)?;
+                    drop(owed);
                     let number = self.ports.watch(watch).ok()?;
                     // The connection is for them alone from here on, until the program leaves.
                     while connection.recv(None).is_ok() {}
@@ -134,7 +145,10 @@ impl Answers {
             }
         };
         let body = Some(body);
-        Some((connection, Some(Response { id, body })))
+        // It is on its way before it counts as answered.
+        send(&mut *connection, Body::Response(Response { id, body })).ok()?;
+        drop(owed);
+        Some((connection, None))
     }
 }
 
@@ -145,7 +159,7 @@ fn open_in_default(
     power: &Power,
     state: &Path,
 ) -> Result<(Box<dyn Connection>, Looks), String> {
-    power.shell(OpenShell {
+    let shell = power.shell(OpenShell {
         distribution: choosing::named(state, None)?,
         // One line already, as the user's shell takes it.
         command: asked.command.join(" "),
@@ -155,5 +169,6 @@ fn open_in_default(
         folder: asked.folder,
         folder_or_home: asked.folder_or_home,
         ..OpenShell::default()
-    })
+    })?;
+    Ok(shell)
 }

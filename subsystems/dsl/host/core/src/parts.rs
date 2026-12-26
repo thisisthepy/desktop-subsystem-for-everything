@@ -17,6 +17,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use dsx_api::answers::Answers;
 use dsx_files::folder::Offered;
 
 use crate::looking::Looking;
@@ -41,6 +42,8 @@ pub struct Running<'a> {
     pub ports: Arc<Ports>,
     /// Who looks at the guest: a part that shows windows of it counts them there.
     pub looking: Arc<Looking>,
+    /// The requests of the host's programs, which are answered before the service ends.
+    pub answers: Arc<Answers>,
 }
 
 /// What a part gives the kernel process to start with, beside its links.
