@@ -28,6 +28,19 @@ struct Loan {
     flags: u64,
 }
 
+/// `HOSTED_LINK_LEND_FILE`, `_IOWR('H', 0xd3, struct hosted_link_file)`.
+const LEND_FILE: u32 = 0xc030_48d3;
+
+/// `struct hosted_link_file`.
+#[repr(C)]
+struct FileLoan {
+    address: u64,
+    length: u64,
+    key: [u64; 2],
+    least: u64,
+    lent: u64,
+}
+
 pub struct Device;
 
 struct Socket(UnixStream);
@@ -162,6 +175,27 @@ impl Connection for Socket {
             return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+
+    fn lend_file(
+        &self,
+        address: u64,
+        length: u64,
+        least: u64,
+        key: [u64; 2],
+    ) -> io::Result<(u64, bool)> {
+        let mut loan = FileLoan {
+            address,
+            length,
+            key,
+            least,
+            lent: 0,
+        };
+        // SAFETY: the kernel reads and writes the loan, and refuses memory this process does not have.
+        if unsafe { libc::ioctl(self.0.as_raw_fd(), LEND_FILE as libc::Ioctl, &mut loan) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((loan.length, loan.lent != 0))
     }
 
     fn asked(&self) -> io::Result<Ask> {

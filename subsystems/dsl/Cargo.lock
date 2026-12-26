@@ -613,6 +613,7 @@ dependencies = [
  "dsl-guest-cuda",
  "dsl-guest-nvml",
  "dsx-base",
+ "dsx-files",
  "dsx-memory",
  "dsx-process",
  "windows-sys 0.61.2",

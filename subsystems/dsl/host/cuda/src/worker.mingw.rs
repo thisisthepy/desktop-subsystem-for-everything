@@ -10,12 +10,13 @@
 //! error it was started with.
 
 use crate::serve::{serve, Library as Calls, Order};
-use crate::service::{CUDA_LIBRARY, HEAD, LINE, NVML_LIBRARY};
+use crate::service::{CUDA_LIBRARY, FILE, HEAD, LINE, NVML_LIBRARY};
 use crate::ROOM;
-use crate::{cuda, nvml, word_at, Memory, Program};
+use crate::{cuda, nvml, word_at, Contents, Memory, Program};
 use dsl_cuda_calls::generate::{ERRORS, OUTPUT};
 use dsl_cuda_calls::ring::{Bell, Region, REGION};
 use dsl_cuda_calls::{variables, Ask, Hello, Library, LineKind, LONGEST_ENVIRONMENT, TAKEN};
+use dsx_files::lent_file::{BorrowedFile, LentFile};
 use dsx_memory::{Borrowed, Lent};
 use dsx_process::pipe::{first_of, wide, Pipe, Under};
 use std::collections::BTreeMap;
@@ -131,6 +132,53 @@ impl Drop for Loan {
     }
 }
 
+/// A part of a file the program lent, as this process reads it.
+struct FileLoan {
+    /// Closed before the service is told, which the next one does.
+    file: BorrowedFile,
+    _done: FileDone,
+}
+
+/// Tells the service that the file of a loan is closed here.
+struct FileDone {
+    number: u64,
+    this: Arc<This>,
+}
+
+impl Drop for FileDone {
+    fn drop(&mut self) {
+        let _ = locked(&self.this.done).write_all(&self.number.to_le_bytes());
+    }
+}
+
+/// The same before it is opened, for as many reads at a time as who uses it says.
+struct FileCame {
+    lent: LentFile,
+    lender: Option<Arc<OwnedHandle>>,
+    done: FileDone,
+}
+
+impl Contents for FileLoan {
+    fn before(&self, at: u64) -> usize {
+        self.file.before(at)
+    }
+
+    unsafe fn begin(
+        &mut self,
+        piece: usize,
+        at: u64,
+        into: *mut u8,
+        room: usize,
+    ) -> io::Result<()> {
+        // SAFETY: the caller's contract.
+        unsafe { self.file.begin(piece, at, into, room) }
+    }
+
+    fn end(&mut self, piece: usize, at: u64) -> io::Result<usize> {
+        self.file.end(piece, at).map(|(_, count)| count)
+    }
+}
+
 /// The memory the program lent, by where it begins and how long it is.
 type Loans = BTreeMap<(u64, u64), Vec<Option<Loan>>>;
 
@@ -145,6 +193,9 @@ struct This {
     /// What came and nobody asked for yet, by address and length. `None` could not be had.
     loans: Mutex<Loans>,
     came: Condvar,
+    /// The files, in the same way.
+    files: Mutex<BTreeMap<(u64, u64), Vec<FileCame>>>,
+    file_came: Condvar,
     /// The program's line, and the answers that come over it, one question at a time.
     line: OnceLock<Pipe>,
     answers: Mutex<Receiver<u64>>,
@@ -175,6 +226,37 @@ impl Program for This {
                 .came
                 .wait(loans)
                 .unwrap_or_else(|held| held.into_inner());
+        }
+    }
+
+    fn lent_file(&self, address: u64, len: u64, pieces: usize) -> Option<Box<dyn Contents>> {
+        let mut files = locked(&self.files);
+        let came = loop {
+            if let Some(these) = files.get_mut(&(address, len)) {
+                let came = these.pop();
+                if these.is_empty() {
+                    files.remove(&(address, len));
+                }
+                break came?;
+            }
+            // As with memory.
+            files = self
+                .file_came
+                .wait(files)
+                .unwrap_or_else(|held| held.into_inner());
+        };
+        drop(files);
+        let FileCame { lent, lender, done } = came;
+        let file = match &lender {
+            Some(lender) => BorrowedFile::new(&lent, lender.as_handle(), pieces),
+            None => Err(io::ErrorKind::NotConnected.into()),
+        };
+        match file {
+            Ok(file) => Some(Box::new(FileLoan { file, _done: done })),
+            Err(error) => {
+                self.say(&format!("a file a program lent cannot be read: {error}"));
+                None
+            }
         }
     }
 
@@ -255,6 +337,8 @@ fn run() -> io::Result<()> {
         errors: Printed::new(2)?,
         loans: Mutex::default(),
         came: Condvar::new(),
+        files: Mutex::default(),
+        file_came: Condvar::new(),
         line: OnceLock::new(),
         answers: Mutex::new(answers),
         order: Order::default(),
@@ -286,7 +370,7 @@ fn run() -> io::Result<()> {
             };
             match said.line {
                 LineKind::Process => {
-                    lender = Some(opened(second as u32)?);
+                    lender = Some(Arc::new(opened(second as u32)?));
                     let Some(says) = says.take() else { continue };
                     this.begin(pipe, said.library, more, says)?;
                 }
@@ -297,6 +381,23 @@ fn run() -> io::Result<()> {
                         .spawn(move || this.serve(&pipe, more))?;
                 }
             }
+        } else if kind == FILE {
+            let mut bytes = vec![0; second as usize];
+            input.read_exact(&mut bytes)?;
+            let lent = LentFile::read(&mut &bytes[..])?;
+            let place = (lent.address, lent.len);
+            let came = FileCame {
+                lent,
+                lender: lender.clone(),
+                done: FileDone {
+                    number: first,
+                    this: Arc::clone(&this),
+                },
+            };
+            // The oldest is given first.
+            let mut files = locked(&this.files);
+            files.entry(place).or_default().insert(0, came);
+            this.file_came.notify_all();
         } else {
             let mut bytes = vec![0; second as usize];
             input.read_exact(&mut bytes)?;

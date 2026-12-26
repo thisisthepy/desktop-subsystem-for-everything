@@ -35,6 +35,7 @@ pub mod service;
 #[path = "worker.mingw.rs"]
 pub mod worker;
 
+use std::io;
 use std::sync::Arc;
 
 /// An argument of some bytes that goes by value.
@@ -78,8 +79,32 @@ pub trait Memory: Send + Sync {
     }
 }
 
+/// A part of a file that a program of the guest lent, read several pieces at a time.
+///
+/// A piece is read from where a page of the file begins, which may be before what was asked for, into memory
+/// that begins at a multiple of [`WHOLE`].
+pub trait Contents {
+    /// How many bytes come before byte `at` of the part in the piece that has it.
+    fn before(&self, at: u64) -> usize;
+    /// Begins to read piece number `piece`, `room` bytes, from byte `at`.
+    ///
+    /// # Safety
+    ///
+    /// `into` has the room, which nothing else uses until the piece has ended or this is gone.
+    unsafe fn begin(&mut self, piece: usize, at: u64, into: *mut u8, room: usize)
+        -> io::Result<()>;
+    /// Waits for it, and says how many bytes of the part are there from byte `at` on.
+    fn end(&mut self, piece: usize, at: u64) -> io::Result<usize>;
+}
+
+/// What the memory for [`Contents`] is multiples of.
+pub const WHOLE: usize = 4096;
+
 /// What the host's side needs of the program it works for.
 pub trait Program: Send + Sync {
+    /// Waits for the part of a file the program lent from `address` on, to be read `pieces` at a time. `None`
+    /// when it will not come.
+    fn lent_file(&self, address: u64, len: u64, pieces: usize) -> Option<Box<dyn Contents>>;
     /// Waits for the memory the program lent from `address` on. `None` when it will not come.
     fn lent(&self, address: u64, len: u64) -> Option<Arc<dyn Memory>>;
     /// Has the program run its function `id`, and gives what it returned, or 0 when the program is

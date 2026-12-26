@@ -22,6 +22,8 @@ dsl-cuda-calls = { path = "../../guest/cuda/calls" }
 
 [target.'cfg(windows)'.dependencies]
 dsx-base = { path = "../../../../dsx/base" }
+# The files a program of the guest lends.
+dsx-files = { path = "../../../../dsx/files" }
 dsx-memory = { path = "../../../../dsx/memory" }
 # The pipes between the service, a program of the guest and its worker.
 dsx-process = { path = "../../../../dsx/process" }

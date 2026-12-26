@@ -5,11 +5,14 @@
 //! device can reach, of which each thread keeps two blocks. The device copies one while the
 //! program's side of the other is done, and only a block that is still in use is waited for.
 //!
+//! What the program has of a file in its memory, and never wrote to, does not come into its memory for
+//! a large copy: the host reads the file itself and has the device copy that.
+//!
 //! While a stream is captured a copy runs later, and more than once. Then the program's pages
 //! themselves are lent, and stay so.
 
 use crate::memory::{self, Kind, Whose};
-use crate::{context, done, either, error, give, list, wire};
+use crate::{context, done, either, error, give, list, wire, LINES};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -359,6 +362,25 @@ unsafe fn to_device(to: u64, from: u64, len: usize, on: On, waits: bool, now: bo
                 )
             };
         }
+        let done = match file_to_device(to, from, len, on) {
+            Ok(done) => done,
+            Err(error) => return error,
+        };
+        send(to + done as u64, from + done as u64, len - done, on)
+    }
+}
+
+/// From the program to the device through this thread's blocks.
+///
+/// # Safety
+///
+/// `from` has the bytes.
+unsafe fn send(to: u64, from: u64, len: usize, on: On) -> i32 {
+    if len == 0 {
+        return 0;
+    }
+    // SAFETY: the host looks at where it copies, and the caller has the bytes.
+    unsafe {
         through(true, line(from), of(len), on, &|there, piece| {
             either!(
                 on.own,
@@ -368,6 +390,57 @@ unsafe fn to_device(to: u64, from: u64, len: usize, on: On, waits: bool, now: bo
             )
         })
     }
+}
+
+/// What is asked of the host's disk at once at the least. To lend a file and to have memory for the device to
+/// read costs about as much as the way of less through the program's memory does.
+const FILE_LEAST: usize = 4 << 20;
+
+/// Has the host send what the program has of files in its memory. How much of the copy is done then.
+///
+/// # Safety
+///
+/// `from` has the bytes.
+unsafe fn file_to_device(to: u64, from: u64, len: usize, on: On) -> Result<usize, i32> {
+    /// How many parts that are not lent are looked behind: a program that wrote here and there in
+    /// what it mapped has many.
+    const OTHERS: usize = 8;
+    let (mut done, mut others) = (0, 0);
+    while len - done >= FILE_LEAST && others < OTHERS {
+        let (to, from) = (to + done as u64, from + done as u64);
+        let left = (len - done) as u64;
+        let Some((alike, lent)) = LINES.lend_file(from, left, FILE_LEAST as u64) else {
+            break;
+        };
+        let mut sent = 0u64;
+        if lent {
+            // SAFETY: a word to write.
+            let result = unsafe {
+                wire::send_file(
+                    from,
+                    alike,
+                    to,
+                    on.stream,
+                    u32::from(on.own),
+                    (&raw mut sent).cast(),
+                )
+            };
+            if result != 0 {
+                return Err(result);
+            }
+            sent = sent.min(alike);
+        } else {
+            others += 1;
+        }
+        // SAFETY: the caller's contract. What a file does not have any more ends the program here, as
+        // it does wherever it reads it.
+        let result = unsafe { send(to + sent, from + sent, (alike - sent) as usize, on) };
+        if result != 0 {
+            return Err(result);
+        }
+        done += alike as usize;
+    }
+    Ok(done)
 }
 
 /// From the device to the program.

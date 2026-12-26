@@ -7,9 +7,10 @@
 
 use crate::handles::Handles;
 use crate::serve::Library;
-use crate::{half_at, put_word, word_at, Bytes, Memory, Program};
+use crate::{half_at, put_word, word_at, Bytes, Memory, Program, WHOLE};
 use dsl_cuda_calls::wire::{Malformed, Pointed, Reader, Writer};
-use std::collections::{BTreeMap, BTreeSet};
+use std::alloc::{alloc, dealloc, Layout};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::CStr;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -97,6 +98,84 @@ impl Proof {
 struct Loan {
     memory: Arc<dyn Memory>,
     registered: bool,
+}
+
+/// A part of a lent file that is being read.
+struct Piece {
+    /// The number of the room it goes to.
+    place: usize,
+    at: u64,
+    len: u64,
+}
+
+/// Memory that a file is read into and the device copies from, for as long as one copy takes.
+struct Room {
+    process: Arc<Process>,
+    at: *mut u8,
+    layout: Layout,
+    /// How far the device is with the last copy from it.
+    event: u64,
+}
+
+impl Room {
+    fn new(process: &Arc<Process>, len: usize) -> Option<Self> {
+        /// `CU_EVENT_DISABLE_TIMING`.
+        const NO_TIMING: u32 = 2;
+        let register = process.api.cuMemHostRegister_v2?;
+        let unregister = process.api.cuMemHostUnregister?;
+        let create = process.api.cuEventCreate?;
+        process.api.cuEventDestroy_v2?;
+        let layout = Layout::from_size_align(len, WHOLE)
+            .ok()
+            .filter(|_| len > 0)?;
+        // SAFETY: some bytes, and memory of this function's that the driver is told of as it is.
+        unsafe {
+            let at = alloc(layout);
+            if at.is_null() {
+                return None;
+            }
+            let mut event = 0u64;
+            if register(at as u64, len, 0) != 0 {
+                dealloc(at, layout);
+                return None;
+            }
+            if create((&raw mut event).cast(), NO_TIMING) != 0 {
+                unregister(at as u64);
+                dealloc(at, layout);
+                return None;
+            }
+            Some(Self {
+                process: Arc::clone(process),
+                at,
+                layout,
+                event,
+            })
+        }
+    }
+}
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        let api = &self.process.api;
+        // SAFETY: this value's own memory and event.
+        unsafe {
+            // An error says that the device does nothing any more.
+            if let Some(reach) = api.cuEventSynchronize {
+                reach(self.event);
+            }
+            let mut free = true;
+            if let Some(unregister) = api.cuMemHostUnregister {
+                free = unregister(self.at as u64) == 0;
+            }
+            if let Some(destroy) = api.cuEventDestroy_v2 {
+                destroy(self.event);
+            }
+            // Memory that the driver does not let go of stays, for the device may still read it.
+            if free {
+                dealloc(self.at, self.layout);
+            }
+        }
+    }
 }
 
 /// What a linker writes to and reads from while it is there.
@@ -878,6 +957,98 @@ mod own {
             }
             None => INVALID,
         }
+    }
+
+    pub unsafe fn send_file(
+        state: &mut State,
+        address: u64,
+        size: u64,
+        to: u64,
+        stream: u64,
+        own: u32,
+        sent: &mut Pointed,
+    ) -> i32 {
+        /// How much is read at once, and how often at a time.
+        const ROOM: u64 = 8 << 20;
+        const PIECES: u64 = 8;
+        set(sent, 0);
+        let copy = get!(state, own, cuMemcpyHtoDAsync_v2, cuMemcpyHtoDAsync_v2_ptsz);
+        let record = get!(state, own, cuEventRecord, cuEventRecord_ptsz);
+        let reach = get!(state.cuEventSynchronize);
+        // Whatever is before the first byte in its page is read as well.
+        let whole = size
+            .saturating_add(WHOLE as u64)
+            .next_multiple_of(WHOLE as u64);
+        let room = whole.min(ROOM);
+        let pieces = whole.div_ceil(room).min(PIECES) as usize;
+        // They go after the file, which may still be read into them until it is gone.
+        let mut rooms = Vec::with_capacity(pieces);
+        let Some(mut file) = state.process.program.lent_file(address, size, pieces) else {
+            return 0;
+        };
+        for _ in 0..pieces {
+            match Room::new(&state.process, room as usize) {
+                Some(room) => rooms.push(room),
+                // With fewer it is slower, and with none the guest sends it all.
+                None => break,
+            }
+        }
+        // The pieces that are being read, in the order of the file.
+        let mut under: VecDeque<Piece> = VecDeque::with_capacity(pieces);
+        let mut next = 0;
+        let mut free: VecDeque<usize> = (0..rooms.len()).collect();
+        let (mut done, mut result) = (0, 0);
+        loop {
+            while next < size {
+                let Some(place) = free.pop_front() else { break };
+                result = reach(rooms[place].event);
+                if result != 0 {
+                    break;
+                }
+                let len = (room - file.before(next) as u64).min(size - next);
+                // The device is done with the room, and nothing else has it.
+                if file
+                    .begin(place, next, rooms[place].at, room as usize)
+                    .is_err()
+                {
+                    // What was begun before is still sent.
+                    free.clear();
+                    next = size;
+                    break;
+                }
+                under.push_back(Piece {
+                    place,
+                    at: next,
+                    len,
+                });
+                next += len;
+            }
+            let Some(piece) = under.pop_front().filter(|_| result == 0) else {
+                break;
+            };
+            let Ok(got) = file.end(piece.place, piece.at) else {
+                break;
+            };
+            let got = piece.len.min(got as u64);
+            if got > 0 {
+                let from = rooms[piece.place].at as u64 + file.before(piece.at) as u64;
+                result = copy(to + piece.at, from, got as usize, stream);
+                if result == 0 {
+                    result = record(rooms[piece.place].event, stream);
+                }
+                if result != 0 {
+                    break;
+                }
+            }
+            done = piece.at + got;
+            if got < piece.len {
+                break;
+            }
+            free.push_back(piece.place);
+        }
+        drop(file);
+        set(sent, done);
+        result
     }
 
     pub unsafe fn mark(state: &mut State, number: u32, stream: u64, own: u32) -> i32 {

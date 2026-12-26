@@ -57,6 +57,16 @@ pub trait Host: Send + Sync {
 pub trait Connection: Bell + Send + Sync {
     /// Lends the host whole pages of this process.
     fn lend(&self, address: u64, len: u64, key: [u64; 2], read_only: bool) -> io::Result<()>;
+    /// Lends the host the part of a file that this process has in its memory at `address`, for it to read
+    /// itself, unless that is less than `least` bytes. How many bytes from there on are alike, and whether they are
+    /// lent.
+    fn lend_file(
+        &self,
+        address: u64,
+        len: u64,
+        least: u64,
+        key: [u64; 2],
+    ) -> io::Result<(u64, bool)>;
     /// Waits for the host's next question.
     fn asked(&self) -> io::Result<Ask>;
     /// Answers it.
@@ -340,6 +350,16 @@ impl Lines {
             .connection
             .lend(address, len, process.key, read_only);
         lent.map_err(|_| self.errors.lost)
+    }
+
+    /// Lends the host what this process has of a file ([`Connection::lend_file`]). `None` when no file can be
+    /// lent.
+    pub fn lend_file(&self, address: u64, len: u64, least: u64) -> Option<(u64, bool)> {
+        let process = self.process().ok()?;
+        let lent = process
+            .connection
+            .lend_file(address, len, least, process.key);
+        lent.ok().filter(|&(alike, _)| alike > 0 && alike <= len)
     }
 
     /// From now on `answer` runs what the host asks for, on a thread of its own.

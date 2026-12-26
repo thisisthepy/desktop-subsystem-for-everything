@@ -568,6 +568,10 @@ host text sync (which: u32, of: u64, text: out u8[room], room: usize, size: out 
 host borrow sync (address: u64, size: u64, flags: u32, there: out u64, device: out u64)
 # The host lets go of it.
 host give_back sync forget (address: u64)
+# Reads what the guest lent of a file and has the device copy it. `sent` is how many bytes of it there were: fewer
+# when the file became shorter or could not be read, and the rest is the guest's to send. All of it was read when
+# this returns.
+host send_file sync (address: u64, size: u64, to: device, hStream: CUstream, own: u32, sent: out u64)
 # Remembers how far a stream is, under a number of this thread's own, and waits for that.
 host mark async (number: u32, hStream: CUstream, own: u32)
 host reach sync (number: u32)

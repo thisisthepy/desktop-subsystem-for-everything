@@ -15,6 +15,7 @@
 use crate::ROOM;
 use dsl_cuda_calls::generate::Table;
 use dsl_cuda_calls::{Hello, Library, LineKind, CUDA, NVML};
+use dsx_files::lent_file::LentFile;
 use dsx_memory::Lent;
 use dsx_process::pipe::{event, first_of, raw, set, Allowed, Pipe, Under};
 use std::collections::HashMap;
@@ -42,10 +43,12 @@ pub const NVML_LIBRARY: &str = "nvml.dll";
 ///   The [`Hello`] follows.
 /// - [`LOAN`]: memory the guest's program lent, by a number, and how many bytes follow, which
 ///   are the [`Lent`].
+/// - [`FILE`]: a part of a file that it lent, in the same way: a [`LentFile`] follows.
 ///
 /// A worker says one word: the number of a loan it is done with.
 pub(crate) const LINE: u64 = 0;
 pub(crate) const LOAN: u64 = 1;
+pub(crate) const FILE: u64 = 2;
 pub(crate) const HEAD: usize = 24;
 
 /// The folder the host has its own libraries in.
@@ -296,6 +299,17 @@ fn copy(handle: HANDLE, process: HANDLE) -> io::Result<OwnedHandle> {
     Ok(unsafe { OwnedHandle::from_raw_handle(made.cast()) })
 }
 
+/// What the guest's program lent over `pipe`, and the bytes that say which.
+fn loan(mut pipe: &Pipe) -> io::Result<(u64, Vec<u8>)> {
+    let mut first = [0; 8];
+    pipe.read_exact(&mut first)?;
+    let mut all = (&first[..]).chain(pipe);
+    if u64::from_le_bytes(first) == LentFile::MARK {
+        return Ok((FILE, LentFile::read(&mut all)?.to_bytes()));
+    }
+    Ok((LOAN, Lent::read(&mut all)?.to_bytes()))
+}
+
 impl Worker {
     fn send(&self, head: [u64; 3], rest: &[u8]) -> io::Result<()> {
         let mut message = Vec::with_capacity(HEAD + rest.len());
@@ -354,14 +368,13 @@ impl Worker {
             if !came || pipe.client()? != self.lender {
                 continue;
             }
-            let Ok(loan) = Lent::read(&mut &pipe) else {
+            let Ok((kind, bytes)) = loan(&pipe) else {
                 continue;
             };
             number += 1;
             lent.insert(number, pipe);
-            let bytes = loan.to_bytes();
             if self
-                .send([LOAN, number, bytes.len() as u64], &bytes)
+                .send([kind, number, bytes.len() as u64], &bytes)
                 .is_err()
             {
                 return Ok(());

@@ -3,8 +3,9 @@
 mod fake;
 
 use cuda::calls::*;
-use fake::{driver, fake, locked, Here};
+use fake::{driver, fake, locked, Here, Mapped};
 use std::ffi::{c_char, CStr};
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -234,4 +235,82 @@ fn lfr8_an_unknown_call_returns_cudas_error_and_is_said_once_by_name() {
         let lines = said.iter().filter(|line| line.contains(name)).count();
         assert_eq!(lines, 1, "{said:?}");
     }
+}
+
+const MIB: usize = 1 << 20;
+
+/// Copies `len` bytes from byte `from` of what the program has of a file, whose memory holds something else than
+/// the file does where the program wrote and nothing of it anywhere else, and gives what the device has then.
+fn sent(file: Mapped, memory: &[u8], from: usize, len: usize) -> (Vec<u8>, Mapped) {
+    *locked(&fake().file) = Some(file);
+    // SAFETY: handles and memory of this test.
+    unsafe {
+        let device = word(|to| cuMemAlloc_v2(to, len));
+        let at = memory.as_ptr() as u64 + from as u64;
+        assert_eq!(cuMemcpyHtoDAsync_v2(device, at, len, 0), 0);
+        assert_eq!(cuCtxSynchronize(), 0);
+        let mut has = vec![0u8; len];
+        assert_eq!(cuMemcpyDtoH_v2(has.as_mut_ptr() as u64, device, len), 0);
+        assert_eq!(cuMemFree_v2(device), 0);
+        (has, locked(&fake().file).take().unwrap())
+    }
+}
+
+#[test]
+fn lfr8_a_file_in_a_programs_memory_goes_to_the_device_from_the_disk() {
+    let _turn = begin();
+    let bytes: Vec<u8> = (0..90 * MIB + 77).map(|at| (at / 9 % 251) as u8).collect();
+    let bytes = Arc::new(bytes);
+    // The program never touched it, and would find that it is not the file's here.
+    let mut memory = vec![0xffu8; bytes.len() - 4096];
+    let mapped = Mapped {
+        address: memory.as_ptr() as u64,
+        from: 4096,
+        len: memory.len(),
+        bytes: Arc::clone(&bytes),
+        ..Mapped::default()
+    };
+    // From the middle of a page, and to the end of the file.
+    let len = memory.len() - 100;
+    let (has, after) = sent(mapped.clone(), &memory, 100, len);
+    assert!(has[..] == bytes[4196..]);
+    assert_eq!(
+        after.lent,
+        vec![Range {
+            start: 100,
+            end: memory.len()
+        }]
+    );
+    assert_eq!(after.most, 8);
+    // Nothing is left that the device could read.
+    assert_eq!(driver::registrations(), 0);
+
+    // What the program wrote is its own.
+    let changed = 20 * MIB..20 * MIB + 8192;
+    memory[changed.clone()].fill(7);
+    let own = Mapped {
+        changed: changed.clone(),
+        ..mapped.clone()
+    };
+    let (has, after) = sent(own, &memory, 0, memory.len());
+    assert!(has[..changed.start] == bytes[4096..4096 + changed.start]);
+    assert!(has[changed.clone()].iter().all(|byte| *byte == 7));
+    assert!(has[changed.end..] == bytes[4096 + changed.end..]);
+    assert_eq!(after.lent, [0..changed.start, changed.end..memory.len()]);
+
+    // The file is shorter by now: what it does not have is read where the program has it.
+    let short = Mapped {
+        bytes: Arc::new(bytes[..30 * MIB].to_vec()),
+        ..mapped.clone()
+    };
+    let (has, _) = sent(short, &memory, 0, 40 * MIB);
+    let cut = 30 * MIB - 4096;
+    assert!(has[changed.end..cut] == bytes[4096 + changed.end..30 * MIB]);
+    assert!(has[cut..].iter().all(|byte| *byte == 0xff));
+    assert_eq!(driver::registrations(), 0);
+
+    // A little goes as it always did.
+    let (has, after) = sent(mapped, &memory, 0, MIB);
+    assert!(has.iter().all(|byte| *byte == 0xff));
+    assert!(after.lent.is_empty());
 }

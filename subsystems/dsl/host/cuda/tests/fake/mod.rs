@@ -11,7 +11,7 @@ use dsl_cuda_calls::ring::{Bell, Doorbell, Region, REGION};
 use dsl_cuda_calls::{Ask, Hello, LineKind};
 use dsl_cuda_link::{Connection, Host, BLOCK};
 use dsl_host_cuda::serve::{serve, Order};
-use dsl_host_cuda::{cuda, nvml, Memory, Program};
+use dsl_host_cuda::{cuda, nvml, Contents, Memory, Program, WHOLE};
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
@@ -29,6 +29,9 @@ pub fn locked<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct Fake {
     lent: Mutex<HashSet<(u64, u64)>>,
     came: Condvar,
+    /// The file that the program has in its memory, as the kernel knows it, and the parts it lent.
+    pub file: Mutex<Option<Mapped>>,
+    files: Mutex<Vec<(u64, u64)>>,
     asks: Mutex<Sender<Ask>>,
     asked: Mutex<Receiver<Ask>>,
     answers: Mutex<Sender<u64>>,
@@ -44,6 +47,76 @@ pub struct Fake {
 }
 
 struct Lent(u64, u64);
+
+/// A file in the program's memory.
+#[derive(Clone, Default)]
+pub struct Mapped {
+    /// Where the program has it, and from which byte of the file on.
+    pub address: u64,
+    pub from: usize,
+    pub len: usize,
+    /// What the host's disk has.
+    pub bytes: Arc<Vec<u8>>,
+    /// The part of the memory that the program wrote, which is not the file's.
+    pub changed: std::ops::Range<usize>,
+    /// Which parts were lent, from and up to which byte of the memory.
+    pub lent: Vec<std::ops::Range<usize>>,
+    /// The most reads there were at once, and those under way.
+    pub most: usize,
+    pub under: usize,
+}
+
+/// A part of the file that is read. What is read comes when it is waited for.
+struct Part {
+    from: usize,
+    len: usize,
+    under: BTreeMap<usize, (usize, usize, usize)>,
+}
+
+impl Contents for Part {
+    fn before(&self, at: u64) -> usize {
+        (self.from + at as usize) % WHOLE
+    }
+
+    unsafe fn begin(
+        &mut self,
+        piece: usize,
+        at: u64,
+        into: *mut u8,
+        room: usize,
+    ) -> io::Result<()> {
+        assert_eq!((into as usize % WHOLE, room % WHOLE), (0, 0));
+        let place = self.from + at as usize - self.before(at);
+        assert!(self
+            .under
+            .insert(piece, (place, into as usize, room))
+            .is_none());
+        let mut file = locked(&fake().file);
+        let file = file.as_mut().unwrap();
+        file.under += 1;
+        file.most = file.most.max(file.under);
+        Ok(())
+    }
+
+    fn end(&mut self, piece: usize, at: u64) -> io::Result<usize> {
+        let (place, into, room) = self.under.remove(&piece).unwrap();
+        let mut file = locked(&fake().file);
+        let file = file.as_mut().unwrap();
+        file.under -= 1;
+        let bytes = file.bytes.get(place..).unwrap_or(&[]);
+        let count = room.min(bytes.len());
+        // SAFETY: room that nobody else uses until this has ended.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), into as *mut u8, count) };
+        let left = self.len - at as usize;
+        Ok(count.saturating_sub(self.before(at)).min(left))
+    }
+}
+
+impl Drop for Part {
+    fn drop(&mut self) {
+        locked(&fake().file).as_mut().unwrap().under -= self.under.len();
+    }
+}
 
 impl Memory for Lent {
     fn at(&self) -> u64 {
@@ -62,6 +135,20 @@ impl Program for Fake {
             lent = self.came.wait(lent).unwrap();
         }
         Some(Arc::new(Lent(address, len)))
+    }
+
+    fn lent_file(&self, address: u64, len: u64, _: usize) -> Option<Box<dyn Contents>> {
+        // Lent before the call that asks for it.
+        let mut files = locked(&self.files);
+        let at = files.iter().position(|part| *part == (address, len))?;
+        files.remove(at);
+        let file = locked(&self.file);
+        let file = file.as_ref()?;
+        Some(Box::new(Part {
+            from: file.from + (address - file.address) as usize,
+            len: len as usize,
+            under: BTreeMap::new(),
+        }))
     }
 
     fn ask(&self, id: u64, given: [u64; 2]) -> u64 {
@@ -96,6 +183,8 @@ pub fn fake() -> &'static Arc<Fake> {
         Arc::new(Fake {
             lent: Mutex::default(),
             came: Condvar::new(),
+            file: Mutex::default(),
+            files: Mutex::default(),
             asks: Mutex::new(asks),
             asked: Mutex::new(asked),
             answers: Mutex::new(answers),
@@ -129,6 +218,39 @@ impl Connection for Wire {
         locked(&fake.lent).insert((address, len));
         fake.came.notify_all();
         Ok(())
+    }
+
+    /// As the guest's kernel does.
+    fn lend_file(
+        &self,
+        address: u64,
+        len: u64,
+        least: u64,
+        _: [u64; 2],
+    ) -> io::Result<(u64, bool)> {
+        let mut file = locked(&fake().file);
+        let Some(file) = file.as_mut() else {
+            return Ok((len, false));
+        };
+        let within = |at: u64| (at >= file.address).then(|| (at - file.address) as usize);
+        let Some(at) = within(address).filter(|at| *at < file.len) else {
+            return Ok((len, false));
+        };
+        let end = (at + len as usize).min(file.len);
+        if file.changed.contains(&at) {
+            return Ok(((end.min(file.changed.end) - at) as u64, false));
+        }
+        let end = match file.changed.start {
+            start if at < start && !file.changed.is_empty() => end.min(start),
+            _ => end,
+        };
+        let alike = (end - at) as u64;
+        if alike < least {
+            return Ok((alike, false));
+        }
+        file.lent.push(at..end);
+        locked(&fake().files).push((address, alike));
+        Ok((alike, true))
     }
 
     fn asked(&self) -> io::Result<Ask> {
@@ -280,6 +402,12 @@ pub mod driver {
     /// Whether memory of the program is registered with the device.
     pub fn registered(at: u64) -> bool {
         reaches(at, 1)
+    }
+
+    /// How many large parts of memory the device was given to read.
+    pub fn registrations() -> usize {
+        let large = |len: &&u64| **len >= 1 << 20;
+        device().registered.values().filter(large).count()
     }
 
     /// Has the device do `work` after everything before.
