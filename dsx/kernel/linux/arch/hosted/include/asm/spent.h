@@ -35,9 +35,16 @@ enum hosted_spent_what {
 #ifdef CONFIG_HOSTED_TEST_SPENT
 /* The code of a call, HOSTED_SPENT_MEMORY or another request left its compartment at `at` in the middle. */
 void hosted_spent_left(long number, unsigned long at);
+/* The place that one is told by, of code at `at` with its stack at `sp`: who asked for a lock, for a lock's. */
+unsigned long hosted_spent_place(unsigned long at, unsigned long sp);
 #else
 static inline void hosted_spent_left(long number, unsigned long at)
 {
+}
+
+static inline unsigned long hosted_spent_place(unsigned long at, unsigned long sp)
+{
+	return at;
 }
 #endif
 
@@ -80,7 +87,52 @@ enum hosted_spent_touch {
 #define HOSTED_SPENT_MEMORY	(-1L)
 #define HOSTED_SPENT_REST	(-2L)
 
+/* What became of a page that the kernel's code in a compartment was to put into its process's queue. */
+enum hosted_spent_queue {
+	/* It went there: a new one, one whose place in the kernel's memory held something, or its own. */
+	HOSTED_SPENT_QUEUED_NEW,
+	HOSTED_SPENT_QUEUED_BEHIND,
+	HOSTED_SPENT_QUEUED_AGAIN,
+	/* The kernel's code may put nothing there now, or there is no room. */
+	HOSTED_SPENT_QUEUE_CLOSED,
+	HOSTED_SPENT_QUEUE_FULL,
+	/* The host has yet to have back what as many pages before held (mm/own.c). */
+	HOSTED_SPENT_QUEUE_BEHIND_FULL,
+	/* The page is in the kernel's memory, the process's own and moved or on its way, or another's. */
+	HOSTED_SPENT_QUEUE_KERNELS,
+	HOSTED_SPENT_QUEUE_MOVED,
+	HOSTED_SPENT_QUEUE_OTHERS,
+	/* It is new all the same: the slots that the host offered were used up, or it changed meanwhile. */
+	HOSTED_SPENT_QUEUE_REST,
+	HOSTED_SPENT_QUEUES,
+};
+
+struct hosted_queue;
+
 #ifdef CONFIG_HOSTED_TEST_SPENT
+/*
+ * Of the `pages` pages from `at`, at `guest` in the host's space `space`, the first `done` went into
+ * `queue`. Each of those is counted, and why the next one did not go.
+ */
+void hosted_spent_queued(const struct hosted_queue *queue, unsigned long space, unsigned long guest,
+			 unsigned long pages, unsigned long at, unsigned long done);
+/* In mm/own.c: why the page at `at` does not go to the process of `space` at `guest`. */
+enum hosted_spent_queue hosted_spent_owner(unsigned long at, unsigned long space, unsigned long guest);
+/* In mm/own.c, and before a page goes: whether the kernel's memory may hold something at its place. */
+void hosted_spent_page_goes(bool behind);
+
+/*
+ * How long the kernel's code runs in the compartments, and the programs' own between that: the current
+ * thread came into it for `number` (a system call's or one of the above), goes back to its program, left
+ * it in the middle, or was stopped in its program by its host process.
+ */
+void hosted_spent_enters(long number);
+void hosted_spent_returns(void);
+void hosted_spent_leaves(void);
+void hosted_spent_stopped(void);
+/* In kernel/time.c: the processor's counter, the same one in and out of a compartment. 0 when not known. */
+u64 hosted_spent_counter(void);
+
 /* The current task had the host do `what` for a file since `began`, on hosted_spent_now()'s clock (kernel/waits.c). */
 void hosted_waits_host(const char *what, u64 began);
 /* The current task begins a request at `now`, for the look at those that take long (kernel/waits.c). */
@@ -126,6 +178,32 @@ u64 hosted_spent_told_times(enum hosted_spent_why why);
 /* Says all of it in the kernel's log, since the start. */
 void hosted_spent_say(void);
 #else
+static inline void hosted_spent_queued(const struct hosted_queue *queue, unsigned long space,
+				       unsigned long guest, unsigned long pages, unsigned long at,
+				       unsigned long done)
+{
+}
+
+static inline void hosted_spent_page_goes(bool behind)
+{
+}
+
+static inline void hosted_spent_enters(long number)
+{
+}
+
+static inline void hosted_spent_returns(void)
+{
+}
+
+static inline void hosted_spent_leaves(void)
+{
+}
+
+static inline void hosted_spent_stopped(void)
+{
+}
+
 struct hosted_spent_began {
 };
 

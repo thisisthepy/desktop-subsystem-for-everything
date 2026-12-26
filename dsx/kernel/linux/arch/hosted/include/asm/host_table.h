@@ -285,6 +285,12 @@ struct hosted_host {
 	void (*page_bring)(unsigned long at, unsigned long thread);
 	void (*page_drop)(unsigned long at, unsigned long pages);
 	/*
+	 * page_behind says that the `count` pages at `pages` were given to processes by the kernel's code in a
+	 * compartment, which left in the kernel's memory whatever was there: the host has back what that holds of those
+	 * whose bytes are in a process's memory still, and leaves any other as it is.
+	 */
+	void (*page_behind)(const unsigned long *pages, unsigned long count);
+	/*
 	 * The first files of the guest, which the kernel unpacks beside those it carries inside
 	 * itself: an archive in its memory at physical address `first_files`, where a page begins,
 	 * of so many bytes. 0 bytes when there are none.

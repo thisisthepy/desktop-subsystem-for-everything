@@ -311,8 +311,10 @@ static bool reached(struct held *page, unsigned long offset, void *kernel, unsig
 	void *bytes = what == CLEAR_USER ? page_address(ZERO_PAGE(0)) : kernel;
 	u64 since = hosted_spent_now();
 
-	if (what == FROM_USER && count == PAGE_SIZE && hosted_page_filled(kernel, page->at))
+	if (what == FROM_USER && count == PAGE_SIZE && hosted_page_filled(kernel, page->at)) {
+		hosted_spent_did(HOSTED_SPENT_COPIED, since);
 		return true;
+	}
 	if (hosted_host->page_reach(at, bytes, count, what != FROM_USER)) {
 		hosted_spent_reached(count, what != FROM_USER, since);
 		return true;
@@ -577,6 +579,36 @@ static int fault_run(unsigned long address, unsigned long count)
 }
 
 /*
+ * In the program's compartment: does the bytes from `address` on, and says how many. What is left is done as
+ * from outside.
+ *
+ * A touch of a page that is not there would have the thread leave with the whole call. New pages of the
+ * program's own are brought here before that, as many as the bytes are for and no more. They are in the queue
+ * of what its process is to change, which it does as the first of them is touched, and the thread goes on in
+ * the middle of its copy.
+ */
+static unsigned long inside_bytes(unsigned long address, void *kernel, unsigned long count, int what)
+{
+	bool brings = what != FROM_USER && !faulthandler_disabled();
+	unsigned long done = 0;
+
+	while (done < count && hosted_is_inside()) {
+		unsigned long from = address + done;
+		unsigned long now = min(count - done, RUN - from % RUN), did, new;
+
+		new = brings ? hosted_user_new_page(from, now) : 0;
+		/* One that cannot be had is asked for again, and the way outside says what became of it. */
+		if (new)
+			fault_run(new, from + now - new);
+		did = hosted_direct_bytes(from, kernel + done, now, what);
+		done += did;
+		if (did < now)
+			break;
+	}
+	return done;
+}
+
+/*
  * Does the bytes from `address` on, `count` at most, where the process has a device's memory
  * (kernel/device.c), which is no page of the kernel's. How many are done, 0 where it has none.
  */
@@ -630,8 +662,14 @@ static unsigned long user_bytes(unsigned long address, void *kernel, unsigned lo
 	address = untagged_addr(address);
 	if (write)
 		current->thread.inputs = false;
-	/* Inside the program's compartment its memory is there. What is not is done as from outside. */
-	direct = hosted_direct_bytes(address, kernel, count, what);
+	/*
+	 * Inside the program's compartment its memory is there. What is not is done as from outside. So is a
+	 * whole page that fills a new one of the program's: its process copies that in its own memory
+	 * (hosted_page_filled()), and what the kernel copied would have to be moved there afterwards.
+	 */
+	direct = what == FROM_USER && hosted_page_fills(kernel, count) ?
+			 0 :
+			 inside_bytes(address, kernel, count, what);
 	way.direct = direct;
 	address += direct;
 	kernel += direct;

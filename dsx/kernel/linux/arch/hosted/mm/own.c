@@ -167,18 +167,100 @@ void hosted_own_test_new(void *page)
 #endif
 
 #ifdef CONFIG_HOSTED_DOOR
+/*
+ * New pages that went to a program's process on this processor, where the kernel's memory may hold what was
+ * there before: the page was the kernel's until it was free. No process sees that. It would only be held
+ * for as long as the process has its own page, so the host has it back as soon as the thread is out of its
+ * compartment, which it is before the processor runs another task or none. A program that goes on in its
+ * own code until then has no more than these held.
+ *
+ * Written with interrupts off, and in the lock of a queue, so only as a whole: a page that is here twice,
+ * or did not go after all, costs the host a look.
+ */
+#define BEHIND	16
+
+struct behind {
+	unsigned long count;
+	unsigned long pages[BEHIND];
+};
+
+static DEFINE_PER_CPU(struct behind, behind);
+
 /* The page is in a program's tables, so the entry is there for as long as those are held. */
-bool hosted_page_fresh(unsigned long at)
+bool hosted_page_may_go(unsigned long at, unsigned long space, unsigned long guest)
 {
+	const struct behind *here = raw_cpu_ptr(&behind);
 	struct hosted_owner *owner = hosted_owner_of(at);
 
-	return owner && hosted_owner_fresh(owner, at, READ_ONCE(owner->guest));
+	/* Both ends of it: it may lie in two pieces of the kernel's memory. */
+	(void)READ_ONCE(here->count);
+	(void)READ_ONCE(here->pages[BEHIND - 1]);
+	return owner && (hosted_owner_new(owner, READ_ONCE(owner->guest)) ||
+			 hosted_owner_stays(owner, space, guest));
 }
 
 /* As above. */
 bool hosted_page_goes(unsigned long at, unsigned long space, unsigned long guest)
 {
+	struct behind *here = this_cpu_ptr(&behind);
+	struct hosted_owner *owner = hosted_owner_of(at);
+	unsigned long said, count;
+
+	if (!owner)
+		return false;
+	said = READ_ONCE(owner->guest);
+	if (!hosted_owner_new(owner, said))
+		return false;
+	if (!hosted_owner_holds_nothing(at, said)) {
+		count = READ_ONCE(here->count);
+		if (count >= BEHIND)
+			return false;
+		/* First: one that went and is not here would be held for as long as the process has it. */
+		WRITE_ONCE(here->pages[count], at);
+		WRITE_ONCE(here->count, count + 1);
+	}
+	hosted_spent_page_goes(!hosted_owner_holds_nothing(at, said));
 	return hosted_owner_goes(at, space, guest);
+}
+
+bool hosted_page_stays(unsigned long at, unsigned long space, unsigned long guest)
+{
+	struct hosted_owner *owner = hosted_owner_of(at);
+
+	return owner && hosted_owner_stays(owner, space, guest);
+}
+
+#ifdef CONFIG_HOSTED_TEST_SPENT
+enum hosted_spent_queue hosted_spent_owner(unsigned long at, unsigned long space, unsigned long guest)
+{
+	struct hosted_owner *owner = hosted_owner_of(at);
+	unsigned long has = owner ? READ_ONCE(owner->space) : 0;
+
+	if (!has)
+		return HOSTED_SPENT_QUEUE_KERNELS;
+	if (has == HOSTED_PAGE_NEW)
+		return raw_cpu_ptr(&behind)->count >= BEHIND ? HOSTED_SPENT_QUEUE_BEHIND_FULL :
+							       HOSTED_SPENT_QUEUE_REST;
+	return has == space ? HOSTED_SPENT_QUEUE_MOVED : HOSTED_SPENT_QUEUE_OTHERS;
+}
+#endif
+
+void hosted_pages_behind(void)
+{
+	struct behind *here;
+	unsigned long flags;
+
+	local_irq_save(flags);
+	here = this_cpu_ptr(&behind);
+	/*
+	 * The host waits for who moves one of them just now, and that one may wait for the lock of the
+	 * queue, which this thread has then. It is done with that before it runs its program again.
+	 */
+	if (here->count && !READ_ONCE(current->thread.door.turn)) {
+		hosted_host->page_behind(here->pages, here->count);
+		here->count = 0;
+	}
+	local_irq_restore(flags);
 }
 #endif
 
@@ -944,11 +1026,16 @@ int __wrap_shmem_mfill_atomic_pte(pmd_t *dst_pmd, struct vm_area_struct *dst_vma
 #endif
 #endif
 
-bool hosted_page_filled(void *to, const void *from)
+bool hosted_page_fills(const void *to, unsigned long count)
 {
 	/* An interrupt that reads the process's memory meanwhile reads it for itself. */
-	if (!current->thread.fills_pages || !in_task() || !PAGE_ALIGNED(to) ||
-	    !virt_addr_valid(to) || folio_test_large(virt_to_folio(to)))
+	return current->thread.fills_pages && in_task() && count == PAGE_SIZE && PAGE_ALIGNED(to) &&
+	       virt_addr_valid(to) && !folio_test_large(virt_to_folio(to));
+}
+
+bool hosted_page_filled(void *to, const void *from)
+{
+	if (!hosted_page_fills(to, PAGE_SIZE))
 		return false;
 	return hosted_host->page_copy(__pa(to), __pa(from), current->thread.guest);
 }

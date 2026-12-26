@@ -807,6 +807,24 @@ bool hosted_page_none(struct mm_struct *mm, unsigned long address)
 	return !pmd || pte_none(entry_of(pmd, address));
 }
 
+bool hosted_page_none_now(struct mm_struct *mm, unsigned long address)
+{
+	p4d_t *p4d = p4d_offset(pgd_offset(mm, address), address);
+	pud_t *pud;
+	pmd_t table;
+
+	if (p4d_none(*p4d))
+		return true;
+	pud = pud_offset(p4d, address);
+	if (pud_none(*pud))
+		return true;
+	/* Read once: the entry may go while this looks, and the table stays for as long as this does. */
+	table = pmdp_get_lockless(pmd_offset(pud, address));
+	if (pmd_none(table))
+		return true;
+	return !pmd_leaf(table) && pte_none(ptep_get(pte_offset_kernel(&table, address)));
+}
+
 #ifdef CONFIG_HOSTED_TEST_SPENT
 pte_t hosted_page_entry(struct mm_struct *mm, unsigned long address)
 {

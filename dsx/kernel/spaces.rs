@@ -303,6 +303,11 @@ pub trait Spaces: Sync {
     /// The `pages` pages from `at` are free: no space has them, and their bytes are lost.
     fn drop_pages(&self, _at: u64, _pages: u64) {}
 
+    /// The kernel's code in a compartment gave a process each of the pages at `pages` as a new one, and
+    /// the kernel's memory may hold there what it held before. The host has that back for those whose
+    /// bytes are in a process's memory now. The others are somebody's again, and stay as they are.
+    fn left_behind(&self, _pages: &[u64]) {}
+
     /// The pieces of the kernel's memory at these places, each with its number
     /// ([`dsx_memory::Pool::piece`]), are gone: every page of them was free. A process that was
     /// given one lets go of it, also when all its threads wait, and so does one of the pages of

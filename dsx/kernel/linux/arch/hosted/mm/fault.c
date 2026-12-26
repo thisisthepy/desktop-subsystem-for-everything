@@ -25,6 +25,29 @@ static bool brings_new_page(struct vm_area_struct *vma, unsigned long address, u
 	       hosted_page_none(vma->vm_mm, address);
 }
 
+unsigned long hosted_user_new_page(unsigned long address, unsigned long count)
+{
+	unsigned long at = address & PAGE_MASK, end = PAGE_ALIGN(address + count), flags;
+	struct mm_struct *mm = current->mm;
+	struct vm_area_struct *vma;
+	bool new;
+
+	if (!mm)
+		return 0;
+	/* Mostly all are there, and nobody waits for a lock. No table goes while the interrupts are off. */
+	local_irq_save(flags);
+	while (at < end && !hosted_page_none_now(mm, at))
+		at += PAGE_SIZE;
+	local_irq_restore(flags);
+	if (at >= end)
+		return 0;
+	mmap_read_lock(mm);
+	vma = vma_lookup(mm, at);
+	new = vma && vma->vm_flags & VM_WRITE && brings_new_page(vma, at, HOSTED_ACCESS_WRITE);
+	mmap_read_unlock(mm);
+	return new ? max(at, address) : 0;
+}
+
 int hosted_user_fault(unsigned long address, unsigned int access, bool own)
 {
 	struct mm_struct *mm = current->mm;

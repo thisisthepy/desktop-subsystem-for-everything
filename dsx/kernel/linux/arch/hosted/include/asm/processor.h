@@ -116,6 +116,17 @@ struct hosted_waiter {
 	char process_name[HOSTED_TASK_NAME];
 };
 
+/*
+ * Where a thread is between its program's code and the kernel's in its compartment, on the counter of
+ * kernel/spent.c: when the kernel's code began, and when it went back to the program. 0 for not known.
+ */
+struct hosted_inside_times {
+	u64 entered;
+	u64 returned;
+	/* What the thread came for, a row of kernel/spent.c. */
+	unsigned int row;
+};
+
 struct hosted_waiting {
 	/* When it began to sleep within a request; 0 when it does not. */
 	u64 began;
@@ -279,6 +290,8 @@ struct thread_struct {
 	u64 asks_told;
 	/* The task's sleep (kernel/waits.c). */
 	struct hosted_waiting waiting;
+	/* When it came and went between its program's code and the kernel's (kernel/spent.c). */
+	struct hosted_inside_times inside_times;
 #endif
 };
 

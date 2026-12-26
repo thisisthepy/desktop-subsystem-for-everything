@@ -907,6 +907,95 @@ fn x_fr33_a_page_that_was_queued_for_a_touch_comes_without_the_kernels_process()
     assert_eq!(guest.wait().unwrap().code(), Some(3));
 }
 
+/// The kernel's code gives the program a page, and writes there before the process has put it anywhere. The
+/// change is applied in the middle of that code, which goes on: the kernel's process is asked for nothing.
+#[test]
+fn x_fr33_the_kernels_code_writes_to_a_page_that_it_just_gave_the_program() {
+    if !Compartment::available() {
+        eprintln!("skipped: this computer's hypervisor is off");
+        return;
+    }
+    const TOUCHED_AT: u64 = 0x70_0000;
+    const WRITTEN_AT: u64 = 0x90_0000;
+    const WINDOW: u64 = 0xFFFF_8000_0000_0000;
+    let (touched, written, words) = (3 * PAGE, 4 * PAGE, 3 * VIEW + 0x4000);
+    let pool = Arc::new(Pool::create(4 * VIEW).unwrap());
+    for at in [0, VIEW, 3 * VIEW] {
+        pool.commit(at, VIEW).unwrap();
+    }
+    let base = pool.address(0) as u64;
+    // mov dword [TOUCHED_AT], 7; syscall
+    let mut program = vec![0xC7, 0x04, 0x25];
+    program.extend((TOUCHED_AT as u32).to_le_bytes());
+    program.extend([7, 0, 0, 0, 0x0F, 0x05]);
+    pool.write(2 * PAGE, &program).unwrap();
+    // mov rax, words; test rsi, rsi; jz call; mov [rax], rsi; wait: pause; cmp qword [rax + 8], 0; je wait
+    let mut kernel_code = vec![0x48, 0xB8];
+    kernel_code.extend((base + words).to_le_bytes());
+    kernel_code.extend([0x48, 0x85, 0xF6, 0x74, 0x20, 0x48, 0x89, 0x30]);
+    kernel_code.extend([0xF3, 0x90, 0x48, 0x83, 0x78, 0x08, 0x00, 0x74, 0xF7]);
+    // mov rax, WINDOW + WRITTEN_AT; stac; mov dword [rax], 9; clac; ret; call: ud2
+    kernel_code.extend([0x48, 0xB8]);
+    kernel_code.extend((WINDOW + WRITTEN_AT).to_le_bytes());
+    kernel_code.extend([
+        0x0F, 0x01, 0xCB, 0xC7, 0x00, 9, 0, 0, 0, 0x0F, 0x01, 0xCA, 0xC3,
+    ]);
+    let call = kernel_code.len();
+    // How far the jump over all of it goes, from behind it.
+    kernel_code[14] = (call - 15) as u8;
+    kernel_code.extend([0x0F, 0x0B]);
+    pool.write(VIEW, &kernel_code).unwrap();
+    let kernel = [base, pool.len(), VIEW, VIEW + PAGE, 0, 0, 0, 0, 0];
+    let guest = Guest::start(Path::new(HOST), &pool, 0, 2, kernel, &Asked::default()).unwrap();
+    let channel = guest.channel.clone();
+    assert!(matches!(channel.next(), Some(Request::Start { .. })));
+    let map = |guest_at, at, access| {
+        assert!(guest.changes.push(Change::Map {
+            guest: guest_at,
+            pages: 1,
+            at,
+            access,
+        }));
+    };
+    map(CODE_AT, 2 * PAGE, Access::READ_EXECUTE);
+    channel.reply(Reply::Enter {
+        stack: base + 3 * VIEW + 0x2008,
+        door: base + 3 * VIEW + 0x3000,
+        enter: base + VIEW,
+    });
+    if !matches!(channel.next(), Some(Request::Done(1..))) {
+        eprintln!("skipped: this processor has too few addresses");
+        channel.reply(Reply::Exit(0));
+        return;
+    }
+    let mut frame: Frame = [0; dsx_syscall::channel::FRAME];
+    (frame[FRAME_RIP], frame[FRAME_RFLAGS]) = (CODE_AT, 2);
+    channel.reply(Reply::SetFrame(frame));
+    for from in [3 * VIEW, VIEW] {
+        assert_eq!(channel.next(), Some(Request::Piece { from }));
+        give(&guest, &pool, from);
+        channel.reply(Reply::Resume);
+    }
+    let word = |at: u64| {
+        let mut bytes = [0; 8];
+        pool.read(at, &mut bytes).unwrap();
+        u64::from_le_bytes(bytes)
+    };
+    let began = std::time::Instant::now();
+    while word(words) == 0 && began.elapsed() < Duration::from_secs(5) {
+        std::hint::spin_loop();
+    }
+    assert_ne!(word(words), 0, "the kernel's code heard of no touch");
+    map(TOUCHED_AT, touched, Access::READ_WRITE);
+    map(WRITTEN_AT, written, Access::READ_WRITE);
+    pool.write(words + 8, &1u64.to_le_bytes()).unwrap();
+    // The call behind the touch is the next that the kernel's process hears of.
+    assert_eq!(channel.next(), Some(Request::Outside));
+    assert_eq!((word(written), word(touched)), (9, 7));
+    channel.reply(Reply::Exit(3));
+    assert_eq!(guest.wait().unwrap().code(), Some(3));
+}
+
 /// The process has more pieces to name than there is room for, and only the kernel's process can make
 /// some. The program reads a page that is not there: the kernel's process hears of it at once. The thread
 /// applied nothing over and over instead, and read again.
