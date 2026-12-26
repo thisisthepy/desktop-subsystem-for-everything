@@ -125,6 +125,15 @@ impl Service {
         ended(self.watched(enough))
     }
 
+    /// Whether the service ends or did, which is why it left something unanswered. Sleeps until it did.
+    pub fn is_gone(mut self) -> Result<bool, String> {
+        match self.status()? {
+            Some(now) if !now.is_over() => Ok(false),
+            Some(_) => self.watch(|_| false).map(|_| true),
+            None => Ok(true),
+        }
+    }
+
     fn watched(self, enough: impl Fn(&Status) -> bool) -> Result<Status, ClientError<Dsl>> {
         let mut news = self.0.watch_status()?;
         loop {
@@ -180,8 +189,12 @@ struct Launch<'a> {
 ///
 /// A service that is started for this has the distribution `first` start with it, which may still
 /// be starting then. One that ran already is asked for a distribution by itself
-/// ([`crate::integration::opener::start`]).
-pub fn ensure(state: &Path, programs: Option<&Path>, first: &str) -> Result<Service, String> {
+/// ([`crate::integration::opener::start`]). The second value says whether it was started for this.
+pub fn ensure(
+    state: &Path,
+    programs: Option<&Path>,
+    first: &str,
+) -> Result<(Service, bool), String> {
     let state = std::path::absolute(state).map_err(|why| why.to_string())?;
     let at = |path: &Path, why: std::io::Error| format!("{}: {why}", path.display());
     channels::make_folders(&state)
@@ -191,7 +204,7 @@ pub fn ensure(state: &Path, programs: Option<&Path>, first: &str) -> Result<Serv
     loop {
         if let Some(mut service) = Service::connect(&state)? {
             match service.status()? {
-                Some(now) if !now.is_over() => return Ok(service),
+                Some(now) if !now.is_over() => return Ok((service, false)),
                 // It is about to end, and says so by closing.
                 Some(_) => drop(service.watch(|_| false)?),
                 None => {}
@@ -204,7 +217,8 @@ pub fn ensure(state: &Path, programs: Option<&Path>, first: &str) -> Result<Serv
             continue;
         }
         start(&state, programs, ["--start", first])?;
-        return Service::connect(&state)?.ok_or_else(|| last_end(&state));
+        let service = Service::connect(&state)?.ok_or_else(|| last_end(&state))?;
+        return Ok((service, true));
     }
 }
 
@@ -412,5 +426,21 @@ mod tests {
             Err("DSL ended before the port was changed".to_owned())
         );
         assert!(matches!(Service::at(&mut One(None)), Ok(None)));
+    }
+
+    #[test]
+    fn l_fr13_whoever_heard_no_answer_goes_on_once_the_service_is_gone() {
+        for (state, gone) in [
+            (SessionState::Active, false),
+            (SessionState::Stopping, true),
+        ] {
+            let wire = status(state, "").to_wire();
+            let answer = move |asked: &request::Body| match asked {
+                request::Body::GetStatus(_) => response::Body::Status(wire.clone()),
+                asked => done(asked),
+            };
+            assert_eq!(service(answer, 2, Vec::new()).is_gone(), Ok(gone));
+        }
+        assert_eq!(service(done, 0, Vec::new()).is_gone(), Ok(true));
     }
 }

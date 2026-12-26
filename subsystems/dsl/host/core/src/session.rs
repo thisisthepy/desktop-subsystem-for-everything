@@ -91,6 +91,28 @@ pub enum KeptOff {
     Exporting,
 }
 
+/// Why a distribution that was asked for does not start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoStart {
+    /// The guest stops, and this service ends with it: the next service can start it. The words are for
+    /// whoever cannot ask that one.
+    Ends(String),
+    Refused(String),
+}
+
+impl From<String> for NoStart {
+    fn from(why: String) -> NoStart {
+        NoStart::Refused(why)
+    }
+}
+
+impl From<NoStart> for String {
+    fn from(why: NoStart) -> String {
+        let (NoStart::Ends(why) | NoStart::Refused(why)) = why;
+        why
+    }
+}
+
 impl KeptOff {
     fn why(self, id: &str) -> String {
         let what = match self {
@@ -249,18 +271,20 @@ impl Session {
 
     /// The distribution `id` is asked for. False when it is on already; an error says why it
     /// cannot start. One that is ending is waited for first.
-    pub fn begin(&self, id: &str) -> Result<bool, String> {
+    pub fn begin(&self, id: &str) -> Result<bool, NoStart> {
         let ends = |now: &mut Now| !now.is_over() && now.ending.iter().any(|one| one == id);
         drop(self.1.wait_while(self.now(), ends));
         let mut done = Ok(true);
         self.change(|now| {
             // It may have been asked to end again since the wait.
-            if now.is_over() || now.ending.iter().any(|one| one == id) {
-                done = Err(now.why_off(id));
+            if now.is_over() {
+                done = Err(NoStart::Ends(now.why_off(id)));
+            } else if now.ending.iter().any(|one| one == id) {
+                done = Err(now.why_off(id).into());
             } else if !now.all.iter().any(|one| one == id) {
-                done = Err(format!("{id} is not installed"));
+                done = Err(format!("{id} is not installed").into());
             } else if let Some(kept) = now.kept_off.get(id) {
-                done = Err(kept.why(id));
+                done = Err(kept.why(id).into());
             } else if now.is_on(id) {
                 done = Ok(false);
             } else {
@@ -523,6 +547,13 @@ mod tests {
         assert!(session.wait_until_up("a").is_err());
     }
 
+    fn refused(session: &Session, id: &str) -> String {
+        match session.begin(id) {
+            Err(NoStart::Refused(why)) => why,
+            other => panic!("{other:?}"),
+        }
+    }
+
     /// What the user is told of a kernel that ended with `code` by itself.
     fn told(code: u8, said: &str) -> String {
         why_ended(
@@ -544,10 +575,7 @@ mod tests {
         assert_eq!(session.begin("a"), Ok(false));
         assert_eq!(session.begin("b"), Ok(true));
         assert_eq!(session.begin("b"), Ok(false));
-        assert!(session
-            .begin("later")
-            .unwrap_err()
-            .contains("not installed"));
+        assert!(refused(&session, "later").contains("not installed"));
         // One that is installed meanwhile starts as any other.
         session.set_all(&["a".into(), "b".into(), "c".into(), "later".into()]);
         assert_eq!(session.begin("later"), Ok(true));
@@ -582,7 +610,7 @@ mod tests {
         // With the last one the guest goes, and nothing starts in one that does.
         assert!(!session.ended("a", ""));
         assert!(session.ended("b", ""));
-        assert!(session.begin("a").is_err());
+        assert!(matches!(session.begin("a"), Err(NoStart::Ends(_))));
         assert!(!session.ended("a", ""), "it is told to power off once");
     }
 
@@ -591,7 +619,7 @@ mod tests {
         let session = Session::new(&["a".into(), "b".into()], &["a".into()]);
         session.up("a");
         session.keep_off("b", KeptOff::Released).unwrap();
-        assert!(session.begin("b").unwrap_err().contains("moved or removed"));
+        assert!(refused(&session, "b").contains("moved or removed"));
         let twice = session.keep_off("b", KeptOff::ToExport).unwrap_err();
         assert!(twice.contains("moved or removed"));
         session.let_start("b");
@@ -602,7 +630,7 @@ mod tests {
         session.keep_off("a", KeptOff::ToExport).unwrap();
         assert!(!session.ended("a", ""));
         assert!(session.begin_export("a"));
-        assert!(session.begin("a").unwrap_err().contains("exported"));
+        assert!(refused(&session, "a").contains("exported"));
         assert!(session.ended("a", ""));
         assert!(!session.begin_export("b"));
     }

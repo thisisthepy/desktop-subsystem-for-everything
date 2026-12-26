@@ -44,6 +44,7 @@ use dsl_host_core::{
     choosing, install, layout, leaving, limit, log, places, running, service, session_end,
     terminal_profiles, update,
 };
+use dsx_api::answers::{Answers, Owed};
 use dsx_files::file_write::replace_in_new_folder;
 use dsx_memory::host_facts::HostFacts;
 use dsx_process::admissions::Admissions;
@@ -186,7 +187,6 @@ type UntilEnd = Option<(log::UntilWritten, running::Running)>;
 /// How a run of the guest ended.
 struct Ended {
     code: ExitCode,
-    why: String,
     /// The distributions to start again at once ([`starts_again`]).
     again: Vec<String>,
 }
@@ -221,21 +221,27 @@ fn run(
     };
     let ended = layout::ended(state);
     // In one piece, so that whoever follows the folder hears that DSL starts or ended.
-    let say_ended = |why: &str| replace_in_new_folder(&ended, why.as_bytes(), "new");
-    say_ended(DIED).map_err(at(&ended))?;
-    let done = run_guest(arguments, waiting, running);
-    let (Ok(Ended { why, .. }) | Err(why)) = &done;
-    say_ended(why).map_err(at(&ended))?;
-    let done = done?;
+    let say_ended =
+        |why: &str| replace_in_new_folder(&ended, why.as_bytes(), "new").map_err(at(&ended));
+    say_ended(DIED)?;
+    let done = match run_guest(arguments, waiting, running, &say_ended) {
+        Ok(done) => done,
+        Err(why) => {
+            say_ended(&why)?;
+            return Err(why);
+        }
+    };
     // Without a log it is a test's or a developer's, whose input is its life.
     Ok((done.code, if is_service { done.again } else { Vec::new() }))
 }
 
-/// Runs the guest from its start to its end, and gives why it ended.
+/// Runs the guest from its start to its end. `say_ended` is called with why it ended before any program
+/// can hear that it did.
 fn run_guest(
     arguments: &Arguments,
     waiting: &Arc<Waiting>,
     running: &running::Running,
+    say_ended: &dyn Fn(&str) -> Result<(), String>,
 ) -> Result<Ended, String> {
     let state = arguments.state.as_path();
     let own = std::env::current_exe().map_err(|e| format!("where this program is: {e}"))?;
@@ -290,6 +296,7 @@ fn run_guest(
         Arc::clone(&looking),
         &first,
     ));
+    let answers = Arc::new(Answers::default());
     let about = Running {
         distributions: installed.ids(),
         state,
@@ -298,6 +305,7 @@ fn run_guest(
         power: Arc::clone(&power),
         ports: Arc::clone(&ports),
         looking: Arc::clone(&looking),
+        answers: Arc::clone(&answers),
     };
     let mut parts = parts::parts();
     let control = Control::listen(state)?;
@@ -340,12 +348,14 @@ fn run_guest(
         let (powers, kept) = (Arc::clone(&power), state.to_owned());
         let place = channels::place(state, channels::SERVICE);
         let export = arguments.export.clone();
+        let taken = Arc::clone(&answers);
         let started = move |how: Result<(), String>| {
             // From here on the parts, the guest and the service all take connections.
-            match how.and_then(|()| answering.start(&place, &asked, &powers, &kept, &ports, &stop))
-            {
+            let answer =
+                |()| answering.start(&place, &asked, &powers, &kept, &ports, &stop, &taken);
+            match how.and_then(answer) {
                 Ok(()) => match (export, waiting.take()) {
-                    (Some(id), Some(starter)) => write_tarball(powers, id, starter),
+                    (Some(id), Some(starter)) => write_tarball(powers, id, starter, taken.take()),
                     (_, Some(starter)) => starter.tell(Ok(())),
                     (_, None) => {}
                 },
@@ -357,7 +367,12 @@ fn run_guest(
             }
         };
         control
-            .follow(Arc::clone(&session), shells, power, started)
+            .follow(
+                Arc::clone(&session),
+                Arc::clone(&shells),
+                Arc::clone(&power),
+                started,
+            )
             .map_err(|why| why.to_string())?;
     }
 
@@ -406,15 +421,23 @@ fn run_guest(
         true => session.on(),
         false => Vec::new(),
     };
+    let said_why = say_ended(&why);
     session.stopped(&why);
     waiting.tell(Err(&why));
+    // A guest that ended before its first program came is known to be gone from here alone.
+    power.guest_is_gone();
+    shells.guest_is_gone();
+    // Nothing that a request waits for comes any more, so each has its answer now. The connections go
+    // after that, by which the programs hear that this service is gone.
+    answers.end();
     answering.end();
+    said_why?;
     let code = match status.code() {
         Some(0) => ExitCode::SUCCESS,
         Some(code) => ExitCode::from(code.clamp(1, 255) as u8),
         None => ExitCode::FAILURE,
     };
-    Ok(Ended { code, why, again })
+    Ok(Ended { code, again })
 }
 
 /// Starts DSL again with the distributions `ids`, for nobody who waits.
@@ -431,12 +454,15 @@ fn start_again(state: &Path, ids: &[String]) -> Result<(), String> {
 
 /// Has the tarball of the distribution `id` go to whoever started this service, which ends after that
 /// unless somebody needs a distribution by then. On a thread of its own: the guest is heard meanwhile.
-fn write_tarball(power: Arc<Power>, id: String, starter: Starter) {
+fn write_tarball(power: Arc<Power>, id: String, starter: Starter, owed: Option<Owed>) {
+    let Some(owed) = owed else {
+        return;
+    };
     let run = move || {
         let ready = |to: &mut dyn Connection, how: Result<(), String>| {
             Starter::say(to, how.as_ref().copied().map_err(String::as_str));
         };
-        power.export(&id, starter.connection(), ready);
+        power.export(&id, starter.connection(), owed, ready);
         power.end_if_unused();
     };
     std::thread::spawn(run);
@@ -463,6 +489,7 @@ fn pass_on(errors: ChildStderr) -> JoinHandle<String> {
 struct Answering(Mutex<Option<(Stop, JoinHandle<()>)>>);
 
 impl Answering {
+    #[allow(clippy::too_many_arguments)]
     fn start(
         &self,
         place: &str,
@@ -471,16 +498,22 @@ impl Answering {
         state: &Path,
         ports: &Arc<Ports>,
         stop: &Arc<dyn Fn() + Send + Sync>,
+        taken: &Arc<Answers>,
     ) -> Result<(), String> {
         let listener = channels::bind(place, Carries::Frames, Caller::User)?;
         let over = Stop::new();
         let ends = over.clone();
         let (session, power) = (Arc::clone(session), Arc::clone(power));
         let state = state.to_owned();
-        let (ports, stop) = (Arc::clone(ports), Arc::clone(stop));
+        let (ports, stop, taken) = (Arc::clone(ports), Arc::clone(stop), Arc::clone(taken));
+        let serve = move || {
+            service::serve(
+                listener, &ends, &session, &power, &state, &ports, &stop, &taken,
+            );
+        };
         let thread = std::thread::Builder::new()
             .name("dsl-service".into())
-            .spawn(move || service::serve(listener, &ends, &session, &power, &state, &ports, &stop))
+            .spawn(serve)
             .map_err(|why| why.to_string())?;
         *lock(&self.0) = Some((over, thread));
         Ok(())
