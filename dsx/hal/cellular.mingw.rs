@@ -88,9 +88,10 @@ impl HostModems for Modems {
         // SAFETY: a table of as many rows as it says, which is there until it is freed.
         let rows = unsafe {
             let rows = (&raw const (*table).Table).cast();
-            std::slice::from_raw_parts::<
-                windows_sys::Win32::NetworkManagement::IpHelper::MIB_IF_ROW2,
-            >(rows, (*table).NumEntries as usize)
+            std::slice::from_raw_parts::<windows_sys::Win32::NetworkManagement::IpHelper::MIB_IF_ROW2>(
+                rows,
+                (*table).NumEntries as usize,
+            )
         };
         let found = rows
             .iter()
@@ -106,15 +107,15 @@ impl HostModems for Modems {
 
     fn open(&self, events: ModemSink) -> Result<Box<dyn HostCellular>, String> {
         Ok(Box::new(Modem::open(events).map_err(|why| {
-            format!(
-                "Windows does not give the modem ({})",
-                number(why.code())
-            )
+            format!("Windows does not give the modem ({})", number(why.code()))
         })?))
     }
 
     fn access(&self) -> Access {
-        let policy = policy_number(&format!(r"{POLICIES}\{APP_PRIVACY}"), "LetAppsAccessMessaging");
+        let policy = policy_number(
+            &format!(r"{POLICIES}\{APP_PRIVACY}"),
+            "LetAppsAccessMessaging",
+        );
         let user = text(
             HKEY_USERS,
             &format!(r"{}\{MESSAGING}", self.consent_store()),
@@ -245,7 +246,9 @@ impl Adapters {
         };
         if error != NO_ERROR {
             this.handle = std::ptr::null_mut();
-            return Err(format!("Windows tells of no change of an adapter ({error})"));
+            return Err(format!(
+                "Windows tells of no change of an adapter ({error})"
+            ));
         }
         Ok(this)
     }
@@ -491,7 +494,9 @@ impl Open {
     fn choose(&self) {
         // SAFETY: a call that returns an array of its own, or none when there is no modem.
         let found = unsafe { self.manager.GetInterfaces() }.ok();
-        let modems = found.map(OwnedArray).map(|it| objects::<IMbnInterface>(it.0));
+        let modems = found
+            .map(OwnedArray)
+            .map(|it| objects::<IMbnInterface>(it.0));
         let modem = modems.into_iter().flatten().find(speaks_gsm);
         let mut current = locked(&self.current);
         if current.is_none() {
@@ -556,7 +561,9 @@ impl Open {
     /// Asks the modem for something Windows answers later.
     fn ask(&self, asked: Asked, call: impl FnOnce(&IMbnSms) -> windows::core::Result<u32>) {
         let modem = locked(&self.current).clone();
-        let sms = modem.ok_or(E_HANDLE.into()).and_then(|it| it.cast::<IMbnSms>());
+        let sms = modem
+            .ok_or(E_HANDLE.into())
+            .and_then(|it| it.cast::<IMbnSms>());
         let sms = match sms {
             Ok(sms) => sms,
             Err(why) => return self.ended(asked, why.code()),
@@ -682,12 +689,7 @@ fn each<T>(array: *const SAFEARRAY, take: impl Fn(&*mut c_void) -> Option<T>) ->
         return Vec::new();
     }
     // SAFETY: an array of Windows', which has one dimension.
-    let bounds = unsafe {
-        (
-            SafeArrayGetLBound(array, 1),
-            SafeArrayGetUBound(array, 1),
-        )
-    };
+    let bounds = unsafe { (SafeArrayGetLBound(array, 1), SafeArrayGetUBound(array, 1)) };
     let (Ok(low), Ok(high)) = bounds else {
         return Vec::new();
     };
@@ -838,7 +840,10 @@ fn state(modem: &IMbnInterface) -> ModemState {
             state.sim_id = Private::new(digits(&sim.unwrap_or_default().to_string()));
             state.subscriber = Private::new(digits(&user.unwrap_or_default().to_string()));
             let numbers = numbers.map(OwnedArray).map(|it| strings(it.0));
-            let first = numbers.unwrap_or_default().into_iter().find(|it| !it.is_empty());
+            let first = numbers
+                .unwrap_or_default()
+                .into_iter()
+                .find(|it| !it.is_empty());
             state.number = Private::new(first.unwrap_or_default());
         }
     }
@@ -865,7 +870,9 @@ fn state(modem: &IMbnInterface) -> ModemState {
     if let Ok(signal) = modem.cast::<IMbnSignal>() {
         // SAFETY: a call that returns a number: from 0 to 31, or 99 when it is not known.
         let heard = unsafe { signal.GetSignalStrength() }.ok();
-        state.signal = heard.and_then(|it| u8::try_from(it).ok()).filter(|it| *it <= 31);
+        state.signal = heard
+            .and_then(|it| u8::try_from(it).ok())
+            .filter(|it| *it <= 31);
     }
     state
 }
@@ -932,12 +939,7 @@ impl IMbnInterfaceEvents_Impl for Sink_Impl {
         Ok(())
     }
 
-    fn OnSetPreferredProvidersComplete(
-        &self,
-        _: Ref<IMbnInterface>,
-        _: u32,
-        _: HRESULT,
-    ) -> Heard {
+    fn OnSetPreferredProvidersComplete(&self, _: Ref<IMbnInterface>, _: u32, _: HRESULT) -> Heard {
         Ok(())
     }
 
@@ -1070,7 +1072,11 @@ mod tests {
             (Some(1), [Some("Deny"), None], Access::Allowed),
             (Some(2), [Some("Allow"), Some("Allow")], Access::Denied),
         ] {
-            assert_eq!(access_of(policy, switches), access, "{policy:?} {switches:?}");
+            assert_eq!(
+                access_of(policy, switches),
+                access,
+                "{policy:?} {switches:?}"
+            );
         }
         assert_eq!(parent(r"a\b\chat"), r"a\b");
     }
@@ -1146,7 +1152,13 @@ mod tests {
         };
         assert!(matches!(
             requests.returned(Some((5, asked))),
-            Some((Asked::Send { id: 3, reference: 7 }, HRESULT(0)))
+            Some((
+                Asked::Send {
+                    id: 3,
+                    reference: 7
+                },
+                HRESULT(0)
+            ))
         ));
         // What other programs asked for is not kept.
         assert!(requests.early.is_empty());
