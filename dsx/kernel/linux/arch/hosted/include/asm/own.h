@@ -19,6 +19,8 @@ unsigned long hosted_pieces_again(void);
  * False when it does not, or the page is for something else: the caller copies then.
  */
 bool hosted_page_filled(void *to, const void *from);
+/* Whether the task fills such a page by copying `count` bytes to `to`. */
+bool hosted_page_fills(const void *to, unsigned long count);
 
 /*
  * Whether the bytes of the page at `page` went with the process that had them, which the host or its
@@ -58,12 +60,24 @@ unsigned long hosted_owners_there(void);
 
 #ifdef CONFIG_HOSTED_DOOR
 /*
- * For the kernel's code in a compartment (mm/queue.c), of a page that its program has in its
- * tables: whether nobody wrote to the page yet and the kernel's memory holds nothing there, and that it
- * is the process's of the host's space `space` from here on, at `guest` (hosted_owner_goes()).
+ * For the kernel's code in a compartment (mm/queue.c), of a page that its program has in its tables:
+ *
+ *  - hosted_page_may_go() whether one of the next two may do for it. It touches all that they do.
+ *  - hosted_page_goes() that the new page is the process's of the host's space `space` from here on, at
+ *    `guest` (hosted_owner_goes()). What the kernel's memory held there goes back to the host with
+ *    hosted_pages_behind().
+ *  - hosted_page_stays() whether it is the process's there already, and stays so (hosted_owner_stays()).
  */
-bool hosted_page_fresh(unsigned long at);
+bool hosted_page_may_go(unsigned long at, unsigned long space, unsigned long guest);
 bool hosted_page_goes(unsigned long at, unsigned long space, unsigned long guest);
+bool hosted_page_stays(unsigned long at, unsigned long space, unsigned long guest);
+/*
+ * The current task's thread left its compartment, whatever for: the host has back what the kernel's memory
+ * holds of the pages that the kernel's code gave the process there. In the kernel's process.
+ */
+void hosted_pages_behind(void);
+#else
+static inline void hosted_pages_behind(void) { }
 #endif
 
 #ifdef CONFIG_HOSTED_DATA
@@ -138,5 +152,12 @@ int hosted_space_held(void);
  * has, is a new one of a process's.
  */
 void hosted_own_test_new(void *page);
+
+/*
+ * Has the run hold new pages that lie side by side for its next ones, `most` at the most, without waiting
+ * for any. False when there are no two that do.
+ */
+struct hosted_run;
+bool hosted_run_takes(struct hosted_run *run, unsigned long most);
 
 #endif

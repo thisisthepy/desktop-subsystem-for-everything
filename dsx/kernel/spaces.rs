@@ -303,6 +303,11 @@ pub trait Spaces: Sync {
     /// The `pages` pages from `at` are free: no space has them, and their bytes are lost.
     fn drop_pages(&self, _at: u64, _pages: u64) {}
 
+    /// The kernel's code in a compartment gave a process each of the pages at `pages` as a new one, and
+    /// the kernel's memory may hold there what it held before. The host has that back for those whose
+    /// bytes are in a process's memory now. The others are somebody's again, and stay as they are.
+    fn left_behind(&self, _pages: &[u64]) {}
+
     /// The pieces of the kernel's memory at these places, each with its number
     /// ([`dsx_memory::Pool::piece`]), are gone: every page of them was free. A process that was
     /// given one lets go of it, also when all its threads wait, and so does one of the pages of
@@ -840,6 +845,9 @@ pub enum State {
     Background,
     /// It does nothing, and is kept to start fast.
     Cached,
+    /// It is a part of the guest that works for every program, and shows and plays nothing itself.
+    /// It goes as fast as one in front, whose calls it answers.
+    Unseen,
 }
 
 impl State {
@@ -848,6 +856,7 @@ impl State {
         match number {
             0 => State::Front,
             1 => State::Background,
+            3 => State::Unseen,
             _ => State::Cached,
         }
     }

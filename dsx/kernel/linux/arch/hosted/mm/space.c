@@ -48,6 +48,7 @@
 #include <asm/state.h>
 #include <asm/tlb.h>
 #include <asm/tlbflush.h>
+#include <asm/walks.h>
 #include <asm/touched.h>
 
 /*
@@ -118,6 +119,7 @@ int init_new_context(struct task_struct *task, struct mm_struct *mm)
 	mm->context.device_holds = false;
 	INIT_LIST_HEAD(&mm->context.pieces);
 	mm->context.held = NULL;
+	mm->context.walks = NULL;
 	mm->context.passes = NULL;
 	mm->context.host_at = 0;
 	mm->context.vdso = 0;
@@ -412,6 +414,7 @@ void __wrap_exit_mmap(struct mm_struct *mm)
 void destroy_context(struct mm_struct *mm)
 {
 	space_over(mm);
+	hosted_walks_end(mm);
 	hosted_leave_end(mm);
 	hosted_touched_end(mm);
 	hosted_program_end(mm);
@@ -804,6 +807,24 @@ bool hosted_page_none(struct mm_struct *mm, unsigned long address)
 	return !pmd || pte_none(entry_of(pmd, address));
 }
 
+bool hosted_page_none_now(struct mm_struct *mm, unsigned long address)
+{
+	p4d_t *p4d = p4d_offset(pgd_offset(mm, address), address);
+	pud_t *pud;
+	pmd_t table;
+
+	if (p4d_none(*p4d))
+		return true;
+	pud = pud_offset(p4d, address);
+	if (pud_none(*pud))
+		return true;
+	/* Read once: the entry may go while this looks, and the table stays for as long as this does. */
+	table = pmdp_get_lockless(pmd_offset(pud, address));
+	if (pmd_none(table))
+		return true;
+	return !pmd_leaf(table) && pte_none(ptep_get(pte_offset_kernel(&table, address)));
+}
+
 #ifdef CONFIG_HOSTED_TEST_SPENT
 pte_t hosted_page_entry(struct mm_struct *mm, unsigned long address)
 {
@@ -1132,11 +1153,18 @@ void hosted_space_mapped(struct mm_struct *mm, const struct hosted_mapped *mappe
  * The tables may have changed since a page of the run came, as by a fork or an unmapping of another
  * thread's: what they hold now is what the host is told, as in hosted_space_mapped().
  */
+void hosted_run_tell(struct mm_struct *mm, struct hosted_run *run)
+{
+	if (run->mapped.start < run->mapped.end)
+		sync(mm, run->mapped.start, run->mapped.end, HOSTED_SPENT_FAULT, false);
+	run->mapped = (struct hosted_mapped){ .start = ULONG_MAX };
+}
+
 void hosted_run_end(struct mm_struct *mm, struct hosted_run *run)
 {
 	if (run->mapped.start < run->mapped.end) {
 		mmap_read_lock(mm);
-		sync(mm, run->mapped.start, run->mapped.end, HOSTED_SPENT_FAULT, false);
+		hosted_run_tell(mm, run);
 		mmap_read_unlock(mm);
 	}
 	while (run->left) {
@@ -1597,5 +1625,7 @@ void flush_tlb_page(struct vm_area_struct *vma, unsigned long address)
 
 void flush_tlb_range(struct vm_area_struct *vma, unsigned long start, unsigned long end)
 {
+	/* As mremap() moved them. */
+	hosted_walks_gone(vma->vm_mm, start, end);
 	take_away(vma->vm_mm, start, end, HOSTED_SPENT_FLUSH_RANGE);
 }

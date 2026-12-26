@@ -66,6 +66,9 @@ pub mod peer;
 pub mod pool;
 pub mod refusal;
 pub mod slots;
+#[cfg_attr(windows, path = "soon.mingw.rs")]
+#[cfg_attr(unix, path = "soon.posix.rs")]
+mod soon;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod space;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]

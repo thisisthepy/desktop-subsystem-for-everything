@@ -46,11 +46,15 @@
 
 #include <asm/host.h>
 #include <asm/hosted_link.h>
+#include <asm/own.h>
 #include <asm/pass.h>
+#include <asm/processor.h>
 #include <asm/refused.h>
+#include <asm/tlbflush.h>
 
 #include "forward.h"
 #include "link.h"
+#include "link_file.h"
 #include "names.h"
 #include "packet.h"
 
@@ -766,12 +770,18 @@ out:
  * are pinned for as long as it does, which brings those that are in the memory of the caller's
  * host process into the kernel's, the memory the host can hand to another process; they go back
  * after the last pin (mm/own.c). The socket's lock is not taken: nothing of the socket changes.
+ *
+ * Memory that the caller never touched comes here for it, as a driver's library lends what it just mapped. It
+ * is for both from the start: the caller's process hears of the pages once, after the last, when they are in
+ * the kernel's memory already (struct hosted_run). Told of each as it came, the process would have taken it
+ * into its own memory, to bring it back at once.
  */
 static int link_lend(struct link_sock *link, const struct hosted_link_loan __user *user)
 {
 	unsigned long count, done = 0, page, *at;
 	struct hosted_link_loan loan;
 	struct link_lent *lent;
+	struct hosted_run run = { .mapped.start = ULONG_MAX };
 	unsigned int flags;
 	long error;
 
@@ -792,6 +802,11 @@ static int link_lend(struct link_sock *link, const struct hosted_link_loan __use
 	INIT_WORK(&lent->over, lent_over);
 	lent->dirty = !(loan.flags & HOSTED_LINK_LEND_READ);
 	flags = FOLL_LONGTERM | (lent->dirty ? FOLL_WRITE : 0);
+	run.from = loan.address;
+	run.to = loan.address + loan.length;
+	run.wanted = count;
+	current->thread.run = &run;
+	error = 0;
 	while (done < count) {
 		int more = pin_user_pages_fast(loan.address + (done << PAGE_SHIFT),
 					       min_t(unsigned long, count - done, SZ_64K), flags,
@@ -799,20 +814,24 @@ static int link_lend(struct link_sock *link, const struct hosted_link_loan __use
 
 		if (more <= 0) {
 			error = more ?: -EFAULT;
-			goto fail;
+			break;
 		}
 		done += more;
 		lent->count = done;
 		if (fatal_signal_pending(current)) {
 			error = -EINTR;
-			goto fail;
+			break;
 		}
 		cond_resched();
 	}
-	for (page = 0; page < count; page++) {
+	for (page = 0; !error && page < count; page++) {
 		hosted_page_here(page_address(lent->pages[page]));
 		at[page] = page_to_phys(lent->pages[page]);
 	}
+	current->thread.run = NULL;
+	hosted_run_end(current->mm, &run);
+	if (error)
+		goto fail;
 	error = hosted_host->link_lend(link->link, loan.address, at, count,
 				       (const unsigned long *)loan.key,
 				       (unsigned long)lent | LENT);
@@ -837,6 +856,8 @@ static int link_socket_ioctl(struct socket *sock, unsigned int command, unsigned
 				 (const struct hosted_link_gift __user *)argument);
 	case HOSTED_LINK_LEND:
 		return link_lend(link, (const struct hosted_link_loan __user *)argument);
+	case HOSTED_LINK_LEND_FILE:
+		return hosted_link_lend_file(link->link, (struct hosted_link_file __user *)argument);
 	default:
 		return -ENOIOCTLCMD;
 	}

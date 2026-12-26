@@ -11,6 +11,10 @@
  *   hosted_spent: call 257 had the host: read up to 8 bytes 400000 in 900000 us, copied a page ...
  *   hosted_spent: told of a fault: 250000 times, 300000 calls, 900000 pages, 0 known
  *   hosted_spent: touched: new pages 50000, copied 9000, there but not used before 400 ...
+ *   hosted_spent: queued in the compartments: new pages 40000, ...; and not, as the queue was closed 9, ...
+ *   hosted_inside: call 257: 60000 times to its end in 90000 us, 8000 times left after 40000 us
+ *   hosted_spent: ciphers: files read 9000 pages in 9000 us, files written 4000 pages in 4100 us, ...
+ *   hosted_spent: the processor's vectors: 20000 times, interrupts off for 2100 ns at most, 12 calls left their compartment for them
  *   hosted_spent: memcpy: 5000000 times up to 64 bytes, 200000 less than a page, 90000 pages, 600 MiB
  */
 
@@ -29,12 +33,18 @@
 #include <linux/sched/cputime.h>
 #include <linux/slab.h>
 #include <linux/smp.h>
+#include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/thread_info.h>
 
+#include <asm/host.h>
+#include <asm/inside.h>
+#include <asm/queue.h>
 #include <asm/sections.h>
 #include <asm/spent.h>
+#include <asm/stack.h>
 #include <asm/syscall.h>
+#include <asm/vectors.h>
 
 /* So that a check that compiles every file has nothing to compile in this one. */
 #ifdef CONFIG_HOSTED_TEST_SPENT
@@ -55,6 +65,9 @@ struct row {
 	/* How many of them slept. */
 	u64 sleepers;
 	struct did did[HOSTED_SPENT_WHATS];
+	/* In a compartment, on the counter: those that ended there, and those that left it until they had. */
+	struct did inside;
+	struct did left;
 };
 
 struct told {
@@ -70,6 +83,14 @@ enum { ROW_MEMORY, ROW_REST, ROW_NONE, ROWS };
 static DEFINE_PER_CPU(struct row *, rows);
 static DEFINE_PER_CPU(struct told, told[HOSTED_SPENT_WHYS]);
 static DEFINE_PER_CPU(u64, touched[HOSTED_SPENT_TOUCHES]);
+static DEFINE_PER_CPU(struct did, ciphered[HOSTED_SPENT_CIPHERS]);
+
+static const char *const cipher_names[HOSTED_SPENT_CIPHERS] = {
+	[HOSTED_SPENT_FILE_READ]	= "files read",
+	[HOSTED_SPENT_FILE_WRITTEN]	= "files written",
+	[HOSTED_SPENT_DISK_READ]	= "disks read",
+	[HOSTED_SPENT_DISK_WRITTEN]	= "disks written",
+};
 
 static const char *const touch_names[HOSTED_SPENT_TOUCHES] = {
 	[HOSTED_SPENT_TOUCH_NEW]	= "new pages",
@@ -105,6 +126,27 @@ static const char *const why_names[HOSTED_SPENT_WHYS] = {
 	[HOSTED_SPENT_FLUSH_RANGE]	= "a flush of a range",
 	[HOSTED_SPENT_FLUSH_PAGE]	= "a flush of a page",
 	[HOSTED_SPENT_OTHER]		= "something else",
+};
+
+static DEFINE_PER_CPU(u64, queued[HOSTED_SPENT_QUEUES]);
+/* The programs' own code between two times in the kernel's, on the counter. */
+static DEFINE_PER_CPU(struct did, programs);
+/* What a look at the counter costs in a compartment, once for each processor. */
+static DEFINE_PER_CPU(struct did, look);
+/* How often the counter could not be used, so that nothing was added. */
+static DEFINE_PER_CPU(u64, unknown);
+
+static const char *const queue_names[HOSTED_SPENT_QUEUES] = {
+	[HOSTED_SPENT_QUEUED_NEW]	 = "new pages",
+	[HOSTED_SPENT_QUEUED_BEHIND]	 = "new ones that the kernel's memory held something of",
+	[HOSTED_SPENT_QUEUED_AGAIN]	 = "its own once more",
+	[HOSTED_SPENT_QUEUE_CLOSED]	 = "the queue was closed",
+	[HOSTED_SPENT_QUEUE_FULL]	 = "it was full",
+	[HOSTED_SPENT_QUEUE_BEHIND_FULL] = "too many held something",
+	[HOSTED_SPENT_QUEUE_KERNELS]	 = "the page was the kernel's",
+	[HOSTED_SPENT_QUEUE_MOVED]	 = "it was the process's at another place or on its way",
+	[HOSTED_SPENT_QUEUE_OTHERS]	 = "it was another's",
+	[HOSTED_SPENT_QUEUE_REST]	 = "none of these",
 };
 
 static enum hosted_spent_touch touch_of(pte_t before, pte_t after, bool anonymous, bool write,
@@ -151,6 +193,48 @@ static void say_touched(char *line)
 	pr_info("hosted_spent: touched: %s\n", line);
 }
 
+/* Interrupts are off, and the queue's lock is held. */
+void hosted_spent_page_goes(bool behind)
+{
+	this_cpu_inc(queued[behind ? HOSTED_SPENT_QUEUED_BEHIND : HOSTED_SPENT_QUEUED_NEW]);
+}
+
+void hosted_spent_queued(const struct hosted_queue *queue, unsigned long space, unsigned long guest,
+			 unsigned long pages, unsigned long at, unsigned long done)
+{
+	enum hosted_spent_queue why;
+
+	this_cpu_add(queued[HOSTED_SPENT_QUEUED_AGAIN], done);
+	if (done == pages)
+		return;
+	if (!READ_ONCE(queue->open))
+		why = HOSTED_SPENT_QUEUE_CLOSED;
+	else if (READ_ONCE(queue->written) - READ_ONCE(queue->applied) >= READ_ONCE(queue->capacity))
+		why = HOSTED_SPENT_QUEUE_FULL;
+	else
+		why = hosted_spent_owner(at + (done << PAGE_SHIFT), space, guest + (done << PAGE_SHIFT));
+	this_cpu_inc(queued[why]);
+}
+
+static void say_queued(char *line)
+{
+	unsigned int which, cpu;
+	u64 all[HOSTED_SPENT_QUEUES] = {};
+	int length = 0;
+
+	for (which = 0; which < HOSTED_SPENT_QUEUES; which++)
+		for_each_possible_cpu(cpu)
+			all[which] += READ_ONCE(per_cpu(queued[which], cpu));
+	/* Those that went are counted with it: the new ones among them have a number of their own. */
+	all[HOSTED_SPENT_QUEUED_AGAIN] -= min(all[HOSTED_SPENT_QUEUED_AGAIN],
+					      all[HOSTED_SPENT_QUEUED_NEW] + all[HOSTED_SPENT_QUEUED_BEHIND]);
+	for (which = 0; which < HOSTED_SPENT_QUEUES; which++)
+		length += scnprintf(line + length, LINE - length, "%s%s %llu",
+				    !which ? "" : which == HOSTED_SPENT_QUEUE_CLOSED ? "; and not, as " : ", ",
+				    queue_names[which], all[which]);
+	pr_info("hosted_spent: queued in the compartments: %s\n", line);
+}
+
 /*
  * Where the code of each call left its compartment: how often for each place and call that it was seen
  * for. A place is found by where its row begins, and what finds no room is counted together.
@@ -179,6 +263,27 @@ static unsigned int row_of(long number)
 	if (number < 0 || number >= hosted_syscall_count)
 		return hosted_syscall_count + ROW_REST;
 	return number;
+}
+
+/*
+ * All that wait for a lock leave at the same few places. Who asked for it is on the stack: the first address
+ * of the kernel's code above that is none of a lock's functions. An old one may lie in between, which a few
+ * words are too few for to matter among thousands.
+ */
+unsigned long hosted_spent_place(unsigned long at, unsigned long sp)
+{
+	const unsigned long *word = (const unsigned long *)ALIGN(sp, sizeof(long));
+	const unsigned long *end = min(word + 32, (const unsigned long *)hosted_stack_end());
+
+	if (!in_lock_functions(at))
+		return at;
+	for (; word < end; word++) {
+		unsigned long from = READ_ONCE(*word);
+
+		if (core_kernel_text(from) && !in_lock_functions(from))
+			return from;
+	}
+	return at;
 }
 
 void hosted_spent_left(long number, unsigned long at)
@@ -291,6 +396,98 @@ void hosted_spent_ends(const struct hosted_spent_began *began)
 		}
 	}
 	local_irq_restore(flags);
+	current->thread.asks = 0;
+}
+
+static void add_did(struct did *to, u64 from, u64 until)
+{
+	if (!from || !until) {
+		this_cpu_inc(unknown);
+		return;
+	}
+	to->times++;
+	/* The counters of two processors differ a little. */
+	if (until > from)
+		to->took += until - from;
+}
+
+/*
+ * A thread's program and the kernel's code in its compartment follow each other on one host thread, and
+ * whatever keeps that from running counts for the one it hits. So these times are of the clock on the wall:
+ * on a computer that is busy all are too long, and by the same part.
+ *
+ * Interrupts are off in all of these.
+ */
+#define LOOKS	64
+
+void hosted_spent_enters(long number)
+{
+	struct hosted_inside_times *times = &current->thread.inside_times;
+	struct did *cost = this_cpu_ptr(&look);
+	u64 now = hosted_spent_counter();
+
+	/* The program ran since, and nothing else, where the thread's way back is known. */
+	if (times->returned)
+		add_did(this_cpu_ptr(&programs), times->returned, now);
+	times->returned = 0;
+	if (unlikely(!cost->times) && now) {
+		unsigned int at;
+
+		for (at = 0; at < LOOKS; at++)
+			hosted_spent_counter();
+		cost->times = LOOKS;
+		cost->took = hosted_spent_counter() - now;
+		now = hosted_spent_counter();
+	}
+	times->row = row_of(number);
+	times->entered = now;
+}
+
+static struct row *row_at(unsigned int number)
+{
+	struct row *all = this_cpu_read(rows);
+
+	return all ? &all[number] : NULL;
+}
+
+void hosted_spent_returns(void)
+{
+	struct hosted_inside_times *times = &current->thread.inside_times;
+	struct row *row = row_at(times->row);
+
+	/* The end of one that left is in the kernel's process, which goes on with it from there. */
+	if (!hosted_is_inside())
+		return;
+	times->returned = hosted_spent_counter();
+	if (row)
+		add_did(&row->inside, times->entered, times->returned);
+	times->entered = 0;
+	/* Its process changes its memory first, and that is not the program. */
+	if (hosted_queue_waits(current->mm) || READ_ONCE(current->thread.door.owes))
+		times->returned = 0;
+}
+
+void hosted_spent_leaves(void)
+{
+	struct hosted_inside_times *times = &current->thread.inside_times;
+	struct row *row = row_at(times->row);
+
+	if (row)
+		add_did(&row->left, times->entered, hosted_spent_counter());
+	times->entered = 0;
+	/*
+	 * What the kernel's process has the host do for it from here on is found in its row. The look at
+	 * requests that take long is not begun for it: that sets a timer, whose lock the thread may have.
+	 */
+	current->thread.asks = times->row + 1;
+	WRITE_ONCE(current->thread.asks_since, hosted_spent_now());
+}
+
+void hosted_spent_stopped(void)
+{
+	/* The program goes on some time after the kernel's process let it. */
+	current->thread.inside_times.returned = 0;
+	/* And one that left its compartment in the middle is over. */
 	current->thread.asks = 0;
 }
 
@@ -444,6 +641,52 @@ static unsigned long long us(u64 ns)
 	return div_u64(ns, 1000);
 }
 
+static void sum_did(struct did *to, const struct did *of)
+{
+	to->times += READ_ONCE(of->times);
+	to->took += READ_ONCE(of->took);
+}
+
+/* Counts of the processor's counter, in microseconds. */
+static unsigned long long counted_us(u64 counts)
+{
+	unsigned long frequency = hosted_host->counter_frequency;
+
+	return frequency ? mul_u64_u64_div_u64(counts, USEC_PER_SEC, frequency) : 0;
+}
+
+/* What all of the kernel's code in the compartments took, and what the programs' did. */
+static void say_inside(void)
+{
+	struct did inside = {}, left = {}, own = {}, cost = {};
+	unsigned long frequency = hosted_host->counter_frequency;
+	unsigned int cpu, number;
+	u64 not_known = 0, looks;
+
+	for_each_possible_cpu(cpu) {
+		const struct row *theirs = per_cpu(rows, cpu);
+
+		for (number = 0; theirs && number < hosted_syscall_count + ROWS; number++) {
+			sum_did(&inside, &theirs[number].inside);
+			sum_did(&left, &theirs[number].left);
+		}
+		sum_did(&own, per_cpu_ptr(&programs, cpu));
+		sum_did(&cost, per_cpu_ptr(&look, cpu));
+		not_known += READ_ONCE(per_cpu(unknown, cpu));
+	}
+	if (!inside.times && !left.times)
+		return;
+	looks = 2 * inside.times + 2 * left.times;
+	pr_info("hosted_inside: the kernel's code in the compartments: %llu times to its end in %llu us, and %llu times until the kernel's process went on after %llu us; the programs' own between two of the first: %llu times in %llu us; %llu times not known\n",
+		inside.times, counted_us(inside.took), left.times, counted_us(left.took), own.times,
+		counted_us(own.took), not_known);
+	pr_info("hosted_inside: a look at the counter takes %llu ns there, so that %llu of them took %llu us of this\n",
+		cost.times && frequency ?
+			div64_u64(mul_u64_u64_div_u64(cost.took, NSEC_PER_SEC, frequency), cost.times) :
+			0,
+		looks, cost.times ? counted_us(mul_u64_u64_div_u64(cost.took, looks, cost.times)) : 0);
+}
+
 static void say_row(unsigned int number, char *line)
 {
 	struct row all = {};
@@ -462,6 +705,8 @@ static void say_row(unsigned int number, char *line)
 		all.queued += READ_ONCE(theirs->queued);
 		all.slept += READ_ONCE(theirs->slept);
 		all.sleepers += READ_ONCE(theirs->sleepers);
+		sum_did(&all.inside, &theirs->inside);
+		sum_did(&all.left, &theirs->left);
 		for (what = 0; what < HOSTED_SPENT_WHATS; what++) {
 			all.did[what].times += READ_ONCE(theirs->did[what].times);
 			all.did[what].took += READ_ONCE(theirs->did[what].took);
@@ -472,7 +717,7 @@ static void say_row(unsigned int number, char *line)
 			length += scnprintf(line + length, LINE - length, "%s%s %llu in %llu us",
 					    length ? ", " : "", what_names[what],
 					    all.did[what].times, us(all.did[what].took));
-	if (!all.times && !length)
+	if (!all.times && !length && !all.inside.times && !all.left.times)
 		return;
 	if (number < hosted_syscall_count)
 		snprintf(name, sizeof(name), "call %u", number);
@@ -483,6 +728,46 @@ static void say_row(unsigned int number, char *line)
 		name, all.times, us(all.ran), us(all.queued), us(all.slept), all.sleepers);
 	if (length)
 		pr_info("hosted_spent: %s had the host: %s\n", name, line);
+	if (all.inside.times || all.left.times)
+		pr_info("hosted_inside: %s: %llu times to its end in %llu us, %llu times left after %llu us\n",
+			name, all.inside.times, counted_us(all.inside.took), all.left.times,
+			counted_us(all.left.took));
+}
+
+void hosted_spent_ciphered(enum hosted_spent_cipher what, u64 since)
+{
+	struct did *did = get_cpu_ptr(ciphered) + what;
+
+	did->times++;
+	did->took += hosted_spent_now() - since;
+	put_cpu_ptr(ciphered);
+}
+
+static void say_ciphers(void)
+{
+	struct did all[HOSTED_SPENT_CIPHERS] = {};
+	unsigned int cpu, what;
+
+	for_each_possible_cpu(cpu) {
+		for (what = 0; what < HOSTED_SPENT_CIPHERS; what++) {
+			all[what].times += READ_ONCE(per_cpu(ciphered, cpu)[what].times);
+			all[what].took += READ_ONCE(per_cpu(ciphered, cpu)[what].took);
+		}
+	}
+	pr_info("hosted_spent: ciphers:");
+	for (what = 0; what < HOSTED_SPENT_CIPHERS; what++)
+		pr_cont("%s %s %llu pages in %llu us", what ? "," : "", cipher_names[what], all[what].times,
+			div_u64(all[what].took, NSEC_PER_USEC));
+	pr_cont("\n");
+#ifdef CONFIG_HOSTED_VECTORS
+	{
+		struct hosted_vectors_use use;
+
+		hosted_vectors_used(&use);
+		pr_info("hosted_spent: the processor's vectors: %llu times, interrupts off for %llu ns at most, %llu calls left their compartment for them\n",
+			use.times, use.longest, use.left);
+	}
+#endif
 }
 
 void hosted_spent_say(void)
@@ -495,7 +780,9 @@ void hosted_spent_say(void)
 	for (number = 0; number < hosted_syscall_count + ROWS; number++)
 		say_row(number, line);
 	say_touched(line);
+	say_queued(line);
 	kfree(line);
+	say_inside();
 	say_left();
 	for (why = 0; why < HOSTED_SPENT_WHYS; why++) {
 		struct told all = told_of(why);
@@ -503,6 +790,7 @@ void hosted_spent_say(void)
 		pr_info("hosted_spent: told of %s: %llu times, %llu calls, %llu pages, %llu known\n",
 			why_names[why], all.times, all.runs, all.pages, all.known);
 	}
+	say_ciphers();
 	say_bytes();
 }
 

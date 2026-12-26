@@ -55,6 +55,7 @@
 
 #include <asm/host.h>
 #include <asm/report.h>
+#include <asm/walks.h>
 
 #include "../../../fs/internal.h"
 #include "../../../mm/internal.h"
@@ -373,6 +374,7 @@ static DECLARE_WORK(dropping, drop_now);
 /* Asked again before it began, it makes one pass; while it goes on, one more after it. */
 void hosted_let_go_interrupt(void)
 {
+	hosted_walks_let_go();
 	if (READ_ONCE(files)) {
 		/* First, so that the last one does not come between this and the pass for it. */
 		mod_delayed_work(system_unbound_wq, &last, LATER);

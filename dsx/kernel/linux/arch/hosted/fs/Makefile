@@ -3,6 +3,8 @@ obj-y := folder.o pages.o records.o
 # Behind the memory of a kernel of WebAssembly there is nothing that a file could be shown in.
 ifndef CONFIG_HOSTED_WASM
 obj-y += places.o
+# And no driver of the host's holds a program's memory.
+obj-y += straight.o
 endif
 obj-$(CONFIG_HOSTED_DISK) += disk.o pieces.o room.o
 obj-$(CONFIG_HOSTED_DATA) += checkpoint.o data.o given.o handles.o left.o locked.o order.o plain.o limit.o taken.o

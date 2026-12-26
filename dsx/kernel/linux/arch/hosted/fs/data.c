@@ -120,6 +120,7 @@
 #include <asm/host.h>
 #include <asm/own.h>
 #include <asm/page.h>
+#include <asm/spent.h>
 #include <asm/tlbflush.h>
 
 #include "calls_test.h"
@@ -346,8 +347,8 @@ static int data_path(struct data_fs *fs, unsigned long ino, char *room, size_t s
 }
 
 /* Opens the host file of `ino`, which `make` makes when there is none: 0 for none. */
-static long data_open_host(struct data_fs *fs, unsigned long ino, struct hosted_about *about,
-			   bool make, unsigned int how)
+long data_open_host(struct data_fs *fs, unsigned long ino, struct hosted_about *about, bool make,
+		    unsigned int how)
 {
 	char path[PATH_ROOM];
 	unsigned long open;
@@ -380,6 +381,9 @@ static void data_close_host(struct data_inode *di)
 	if (di->through)
 		hosted_host->file_close(di->through);
 	di->through = 0;
+	if (di->direct)
+		hosted_host->file_close(di->direct);
+	di->direct = 0;
 	if (di->host)
 		hosted_host->file_close(di->host);
 	di->host = 0;
@@ -974,6 +978,8 @@ static int data_crypt(struct inode *inode, fscrypt_direction_t rw, struct page *
 	struct inode *lower = DI(inode)->lower;
 	const struct fscrypt_inode_info *ci;
 	unsigned int unit, offset;
+	bool ciphered = false;
+	u64 began;
 	int err;
 
 	if (!IS_ENCRYPTED(lower))
@@ -983,6 +989,7 @@ static int data_crypt(struct inode *inode, fscrypt_direction_t rw, struct page *
 		return err;
 	ci = fscrypt_get_inode_info(lower);
 	unit = 1U << ci->ci_data_unit_bits;
+	began = hosted_spent_now();
 	for (offset = 0; offset < PAGE_SIZE; offset += unit) {
 		/* A part nothing was written to reads as zeros, as a hole of ext4's does. */
 		if (rw == FS_DECRYPT && data_hole(page, offset, unit))
@@ -991,7 +998,11 @@ static int data_crypt(struct inode *inode, fscrypt_direction_t rw, struct page *
 					      page, unit, offset);
 		if (err)
 			return err;
+		ciphered = true;
 	}
+	if (ciphered)
+		hosted_spent_ciphered(rw == FS_DECRYPT ? HOSTED_SPENT_FILE_READ : HOSTED_SPENT_FILE_WRITTEN,
+				      began);
 	return 0;
 }
 
@@ -4585,6 +4596,7 @@ static struct inode *data_alloc_inode(struct super_block *sb)
 	di->lower = NULL;
 	di->host = 0;
 	di->through = 0;
+	di->direct = 0;
 	di->host_end = 0;
 	di->known = false;
 	di->tail_clean = false;
@@ -5008,8 +5020,9 @@ static int data_show_stats(struct seq_file *m, struct dentry *root)
 {
 	struct data_fs *fs = FS(root->d_sb);
 
-	seq_printf(m, "reads %ld ordered %ld waiting %ld", atomic_long_read(&fs->reads),
-		   atomic_long_read(&fs->ordered), atomic_long_read(&fs->parts));
+	seq_printf(m, "reads %ld ordered %ld waiting %ld straight %ld past %ld", atomic_long_read(&fs->reads),
+		   atomic_long_read(&fs->ordered), atomic_long_read(&fs->parts),
+		   atomic_long_read(&fs->straight), atomic_long_read(&fs->past));
 	return 0;
 }
 

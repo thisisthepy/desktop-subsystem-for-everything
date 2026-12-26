@@ -59,12 +59,13 @@ pub const FOLDER: u32 = 2;
 /// What a file is opened to do ([`Folders::open`]): either, or both added up.
 pub const READ: u32 = 1;
 pub const WRITE: u32 = 2;
-/// Added to both: the bytes go between the disk and the caller's memory, past the host's
-/// cache, so that they are in memory once. The caller reads and writes whole sectors only,
-/// from memory that begins at a multiple of a page.
+/// Added to both, or to [`READ`] alone: the bytes go between the disk and the caller's memory, past
+/// the host's cache, so that they are in memory once. The caller reads and writes whole sectors only,
+/// from memory that begins at a multiple of a page. A file that is only read so is read in whole pages,
+/// and what somebody wrote to it may be in the host's cache alone until it is synced.
 pub const DIRECT: u32 = 4;
 /// Added to both: the file is the caller's alone, and no program of the host writes it. One that is
-/// [`DIRECT`] always is. The disk has the room of what is cut off it at once.
+/// [`DIRECT`] to be written always is. The disk has the room of what is cut off it at once.
 pub const OWN: u32 = 8;
 
 /// The path that stands for every drive the host has, instead of one folder: `/` has a folder
@@ -458,6 +459,8 @@ struct Open {
     drive: u64,
     /// The file was opened to go past the host's cache.
     direct: bool,
+    /// It was, and to be read only.
+    read_direct: bool,
     /// The file is the guest's alone.
     own: bool,
     /// It was opened to be written.
@@ -576,6 +579,23 @@ impl Open {
     fn file(&self) -> Result<&File, Errno> {
         self.file.as_ref().ok_or(errno::EINVAL)
     }
+
+    /// [`Folders::read_parts`]
+    fn read_parts(&self, at: u64, parts: &mut [io::IoSliceMut<'_>]) -> Result<usize, Errno> {
+        const PAGE: u64 = 4096;
+        let whole = |part: &io::IoSliceMut<'_>| {
+            part.as_ptr() as u64 % PAGE == 0 && part.len() as u64 % PAGE == 0
+        };
+        if self.read_direct && !(at % PAGE == 0 && parts.iter().all(whole)) {
+            return Err(errno::EINVAL);
+        }
+        loop {
+            match host::read_parts(self.file()?, self.read_direct, at, parts) {
+                Err(why) if why.kind() == io::ErrorKind::Interrupted => {}
+                done => return done.map_err(number_of),
+            }
+        }
+    }
 }
 
 impl Folders {
@@ -628,10 +648,11 @@ impl Folders {
     }
 
     /// Opens the file or folder at `path` in `folder`, for [`READ`], [`WRITE`] or both, and
-    /// [`DIRECT`] or [`OWN`] with both. The number stands for it until [`Folders::close`].
+    /// [`DIRECT`] or [`OWN`] with both, and [`DIRECT`] with the first alone. The number stands for it until [`Folders::close`].
     pub fn open(&self, folder: usize, path: &[u8], how: u32) -> Result<(u64, About), Errno> {
         let purpose = match (how & READ != 0, how & WRITE != 0, how & DIRECT != 0) {
             (true, true, true) => host::For::Direct,
+            (true, false, true) if how & OWN == 0 => host::For::ReadingDirect,
             (_, _, true) => return Err(errno::EINVAL),
             (false, _, false) | (_, false, false) if how & OWN != 0 => return Err(errno::EINVAL),
             (true, false, false) => host::For::Reading,
@@ -644,6 +665,7 @@ impl Folders {
         let opened = opener.open(path, purpose)?;
         let about = opened.about;
         let number = self.next.fetch_add(1, Ordering::Relaxed);
+        let changes = how & WRITE != 0;
         let open = Arc::new(Open {
             file: opened.file,
             id: about.id,
@@ -652,10 +674,11 @@ impl Folders {
             path: path.to_owned(),
             drive: opened.drive,
             direct: matches!(purpose, host::For::Direct),
-            own: how & (DIRECT | OWN) != 0,
-            written: how & WRITE != 0,
+            read_direct: matches!(purpose, host::For::ReadingDirect),
+            own: changes && how & (DIRECT | OWN) != 0,
+            written: changes,
             timed: AtomicBool::new(false),
-            holes: host::Holes::of(how & OWN != 0, how & DIRECT != 0),
+            holes: host::Holes::of(how & OWN != 0, changes && how & DIRECT != 0),
             entries: Mutex::new(Vec::new()),
         });
         let mut files = self.shelf.files();
@@ -686,6 +709,9 @@ impl Folders {
     /// Reads from byte `at` of an open file, until `into` is full or the file ends.
     pub fn read(&self, open: u64, at: u64, into: &mut [u8]) -> Result<usize, Errno> {
         let open = self.known(open)?;
+        if open.read_direct {
+            return open.read_parts(at, &mut [io::IoSliceMut::new(into)]);
+        }
         if open.direct && host::refuses_direct(at, into.len()) {
             return Err(errno::EINVAL);
         }
@@ -701,6 +727,18 @@ impl Folders {
             }
         }
         Ok(done)
+    }
+
+    /// Reads from byte `at` of an open file into the first of `parts`, then the next, with one call of the host
+    /// where it has one for that. Fewer bytes than there is room for where the file ends, or where the host
+    /// takes no more at once.
+    pub fn read_parts(
+        &self,
+        open: u64,
+        at: u64,
+        parts: &mut [io::IoSliceMut<'_>],
+    ) -> Result<usize, Errno> {
+        self.known(open)?.read_parts(at, parts)
     }
 
     /// Writes `bytes` to an open file from byte `at` on, or after its last byte ([`END`]), and

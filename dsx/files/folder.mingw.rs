@@ -32,8 +32,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE,
     FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
     FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_NO_BUFFERING,
-    FILE_ID_BOTH_DIR_INFO, FILE_NAME_OPENED, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
+    FILE_FLAG_OVERLAPPED, FILE_ID_BOTH_DIR_INFO, FILE_NAME_OPENED, FILE_READ_ATTRIBUTES,
+    FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
     FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, SYNCHRONIZE, VOLUME_NAME_NT, WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
@@ -48,6 +48,10 @@ pub(super) use holes::{
     clear, emptied, fill, hole, keep_holes, skip, write_at, Holes, CLEARED_AS_ONE,
 };
 
+#[path = "folder_parts.mingw.rs"]
+mod parts;
+pub(super) use parts::read_parts;
+
 /// What a file is opened for.
 #[derive(Clone, Copy)]
 pub(super) enum For {
@@ -59,6 +63,8 @@ pub(super) enum For {
     Direct,
     /// Its times and whether it may be written.
     Changing,
+    /// Read past the host's cache.
+    ReadingDirect,
 }
 
 const SHARED: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
@@ -76,7 +82,7 @@ pub(super) fn open(path: &Path, purpose: For) -> Result<File> {
     OpenOptions::new()
         .access_mode(match purpose {
             For::Looking => FILE_READ_ATTRIBUTES,
-            For::Reading => GENERIC_READ,
+            For::Reading | For::ReadingDirect => GENERIC_READ,
             For::Writing => GENERIC_WRITE | FILE_READ_ATTRIBUTES,
             For::Both | For::Direct => GENERIC_READ | GENERIC_WRITE,
             For::Changing => FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
@@ -84,6 +90,10 @@ pub(super) fn open(path: &Path, purpose: For) -> Result<File> {
         // Without it the host opens no folder.
         .custom_flags(match purpose {
             For::Direct => FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_NO_BUFFERING,
+            // Only such a file is read into several places at once.
+            For::ReadingDirect => {
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED
+            }
             _ => FILE_FLAG_BACKUP_SEMANTICS,
         })
         .open(path)

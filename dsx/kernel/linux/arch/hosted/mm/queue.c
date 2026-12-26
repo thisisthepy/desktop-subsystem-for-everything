@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only OR Apache-2.0
 /*
  * What the kernel's code in a program's compartment has the program's process change in its memory,
- * without leaving the compartment (asm/change_queue.h): new pages that the process has for itself, and
- * that pages are not written any more. Everything else goes through the host.
+ * without leaving the compartment (asm/change_queue.h): new pages that the process has for itself, what may
+ * be done with those it has, and that pages are not written any more. Everything else goes through the host.
  */
 
 #include <linux/compiler.h>
@@ -18,6 +18,7 @@
 #include <asm/page.h>
 #include <asm/processor.h>
 #include <asm/queue.h>
+#include <asm/spent.h>
 
 #ifdef CONFIG_HOSTED_LOCK_WAIT
 
@@ -36,13 +37,19 @@ unsigned long hosted_queue_own(struct mm_struct *mm, unsigned long guest, unsign
 	if (!hosted_is_inside() || mm != current->mm)
 		return 0;
 	/* These bring what is touched below as well. With the lock it would not come (asm/door.h). */
-	if (!READ_ONCE(queue->open) || !hosted_page_fresh(at))
+	if (!READ_ONCE(queue->open) || !hosted_page_may_go(at, space, guest)) {
+		hosted_spent_queued(queue, space, guest, pages, at, 0);
 		return 0;
+	}
 	local_irq_save(flags);
 	WRITE_ONCE(door->turn, 1);
 	done = hosted_queue_new(queue, space, guest, pages, at, access);
 	WRITE_ONCE(door->turn, 0);
 	local_irq_restore(flags);
+	hosted_spent_queued(queue, space, guest, pages, at, done);
+	/* It could not be told of them as the thread left with the lock (hosted_pages_behind()). */
+	if (!hosted_is_inside())
+		hosted_pages_behind();
 	return done;
 }
 

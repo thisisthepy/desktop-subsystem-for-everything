@@ -114,7 +114,7 @@ enum { READ = 0, WRITE = 1, CLOSE = 3, LSEEK = 8, MMAP = 9, MUNMAP = 11, IOCTL =
        RENAMEAT = 316, STATFS = 137, CLONE = 56, WAIT = 61, KILL = 62, SETRESUID = 117, CLOCK_GETTIME = 228,
        YIELD = 24, NANOSLEEP = 35, PIPE = 293, GETDENTS = 217, SENDFILE = 40, CACHESTAT = 451, MEMFD = 319,
        GETRUSAGE = 98, GETPID = 39, READ_OTHER = 310 /* process_vm_readv */,
-       FUTEX = 202, MADVISE = 28, MLOCK2 = 325 };
+       FUTEX = 202, MADVISE = 28, MLOCK2 = 325, SETAFFINITY = 203 };
 #define PAST_CACHE 040000	/* O_DIRECT */
 
 static long call(long number, long a, long b, long c, long d, long e, long f)
@@ -147,7 +147,7 @@ enum { MKNODAT = 33, MKDIRAT = 34, UNLINKAT = 35, IOCTL = 29, UMOUNT = 39, MOUNT
        RENAMEAT = 276, STATFS = 43, CLONE = 220, WAIT = 260, KILL = 129,
        SETRESUID = 147, CLOCK_GETTIME = 113, YIELD = 124, NANOSLEEP = 101, PIPE = 59, GETDENTS = 61, SENDFILE = 71, CACHESTAT = 451, MEMFD = 279,
        GETRUSAGE = 165, GETPID = 172, READ_OTHER = 270 /* process_vm_readv */,
-       FUTEX = 98, MADVISE = 233, MLOCK2 = 284 };
+       FUTEX = 98, MADVISE = 233, MLOCK2 = 284, SETAFFINITY = 122 };
 #define PAST_CACHE 0200000	/* O_DIRECT */
 
 static long call(long number, long a, long b, long c, long d, long e, long f)
@@ -3630,6 +3630,124 @@ static void run_cipher(void)
 	close_file(calls);
 }
 
+/* -------- what the program has in its vector registers -------- */
+
+/* The room of one register in what is given and found: the longest that is looked at. */
+#define VECTOR 32UL
+#if defined(__x86_64__)
+#define VECTORS 16UL
+#define EACH_VECTOR ".irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15\n"
+
+/* Whether the processor and the system have AVX, whose registers are twice as long. */
+static int has_avx(void)
+{
+	half a = 1, b, c = 0, d;
+
+	__asm__ volatile("cpuid" : "+a" (a), "=b" (b), "+c" (c), "=d" (d));
+	/* OSXSAVE and AVX, and then that both parts of the registers are kept. */
+	if ((c >> 27 & 3) != 3)
+		return 0;
+	__asm__ volatile("xgetbv" : "=a" (a), "=d" (d) : "c" (0));
+	return (a & 6) == 6;
+}
+
+/* Makes the call with `given` in the vector registers, and says in `found` what is in them right after it. */
+static long call_with(const unsigned char *given, unsigned char *found, word *each, long number, long a, long b,
+		      long c)
+{
+	register const unsigned char *r12 __asm__("r12") = given;
+	register unsigned char *r13 __asm__("r13") = found;
+	long result;
+
+	*each = has_avx() ? 32 : 16;
+	if (*each == 32)
+		__asm__ volatile(EACH_VECTOR "	vmovdqu \\n * 32(%%r12), %%ymm\\n\n .endr\n"
+				 "	syscall\n"
+				 EACH_VECTOR "	vmovdqu %%ymm\\n, \\n * 32(%%r13)\n .endr\n"
+				 "	vzeroupper\n"
+				 : "=a" (result)
+				 : "a" (number), "D" (a), "S" (b), "d" (c), "r" (r12), "r" (r13)
+				 : "rcx", "r11", "memory", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6",
+				   "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15");
+	else
+		__asm__ volatile(EACH_VECTOR "	movdqu \\n * 32(%%r12), %%xmm\\n\n .endr\n"
+				 "	syscall\n"
+				 EACH_VECTOR "	movdqu %%xmm\\n, \\n * 32(%%r13)\n .endr\n"
+				 : "=a" (result)
+				 : "a" (number), "D" (a), "S" (b), "d" (c), "r" (r12), "r" (r13)
+				 : "rcx", "r11", "memory", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6",
+				   "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15");
+	return result;
+}
+#else
+#define VECTORS 32UL
+#define EACH_VECTOR ".irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, " \
+		    "23, 24, 25, 26, 27, 28, 29, 30, 31\n"
+
+static long call_with(const unsigned char *given, unsigned char *found, word *each, long number, long a, long b,
+		      long c)
+{
+	register const unsigned char *x20 __asm__("x20") = given;
+	register unsigned char *x21 __asm__("x21") = found;
+	register long x8 __asm__("x8") = number;
+	register long x0 __asm__("x0") = a;
+	register long x1 __asm__("x1") = b;
+	register long x2 __asm__("x2") = c;
+
+	*each = 16;
+	__asm__ volatile(EACH_VECTOR "	ldr q\\n, [x20, #(\\n * 32)]\n .endr\n"
+			 "	svc #0\n"
+			 EACH_VECTOR "	str q\\n, [x21, #(\\n * 32)]\n .endr\n"
+			 : "+r" (x0) : "r" (x8), "r" (x1), "r" (x2), "r" (x20), "r" (x21)
+			 : "memory", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12",
+			   "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24",
+			   "v25", "v26", "v27", "v28", "v29", "v30", "v31");
+	return x0;
+}
+#endif
+
+/* The same call again and again, each with other bytes in the registers. Whether they were there after it. */
+static int keeps_vectors(word seed, word times, long number, long a, long b, long c)
+{
+	static unsigned char given[VECTORS * VECTOR], found[VECTORS * VECTOR];
+	word each, time, at;
+
+	for (time = 0; time < times; time++) {
+		for (at = 0; at < sizeof(given); at++) {
+			given[at] = (unsigned char)(at * 37 + time * 11 + seed);
+			found[at] = 0;
+		}
+		MUST(call_with(given, found, &each, number, a, b, c));
+		for (at = 0; at < sizeof(given); at++)
+			if (at % VECTOR < each && given[at] != found[at])
+				return 0;
+	}
+	return 1;
+}
+
+/*
+ * nfr4_a_program_has_its_vector_registers_after_the_kernel_used_them
+ *
+ * The kernel encrypts thousands of pages in one call, with the processor's vector registers where it has
+ * instructions for that. A program on the same processor goes on in between, with other bytes in its own.
+ */
+static void run_vectors(void)
+{
+	long calls = open_calls(), other, mask = 1;
+	half status = 1;
+
+	MUST(call(SETAFFINITY, 0, sizeof(mask), (long)&mask, 0, 0, 0));
+	other = MUST(call(CLONE, SIGCHLD, 0, 0, 0, 0, 0));
+	if (!other)
+		leave(!keeps_vectors(101, 3000, YIELD, 0, 0, 0));
+	CHECK(keeps_vectors(3, 5, WRITE, calls, (long)"c", 1));
+	CHECK(call(WAIT, other, (long)&status, 0, 0, 0, 0) == other && status == 0);
+	mask = -1;
+	MUST(call(SETAFFINITY, 0, sizeof(mask), (long)&mask, 0, 0, 0));
+	close_file(calls);
+	say("init: the vector registers are the program's own\n");
+}
+
 /* -------- what the kernel still had as the host ended it -------- */
 
 /*
@@ -3909,6 +4027,7 @@ void begin(word *start)
 	run_edges();
 	say("init: two programs that map a file of /data have the same bytes\n");
 	run_cipher();
+	run_vectors();
 	MUST(call(MKNODAT, AT_CWD, (long)"/cp-disk", DISK, DATA_DISK, 0, 0));
 	MUST(call(MKNODAT, AT_CWD, (long)"/cp-control", DEVICE, DM_CONTROL, 0, 0));
 	MUST(call(MKDIRAT, AT_CWD, (long)"/cp-sys", 0755, 0, 0, 0));

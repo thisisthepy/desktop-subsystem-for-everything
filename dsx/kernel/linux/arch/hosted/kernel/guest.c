@@ -679,6 +679,8 @@ run:
 		}
 		hosted_host->guest_run(thread->guest, (unsigned long *)regs, how, &left);
 		not_near();
+		hosted_spent_stopped();
+		hosted_pages_behind();
 		if (left.reason == HOSTED_LEFT_INSIDE) {
 			/* The call goes on to its end here, and what it leaves to do is the loop's. */
 			bool over = hosted_went_outside(left.detail);

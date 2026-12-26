@@ -107,6 +107,17 @@ fn open(ends: &[UnixStream]) -> usize {
         .count()
 }
 
+/// Waits until no descriptor holds any of those sockets open. A host closes what was in a message that
+/// nobody read some time after the connection ended (macOS), and tells the other end as it does.
+fn all_close(ends: &[UnixStream]) -> bool {
+    ends.iter().all(|end| {
+        end.set_nonblocking(false).unwrap();
+        end.set_read_timeout(Some(WAIT)).unwrap();
+        let mut end: &UnixStream = end;
+        matches!(end.read(&mut [0]), Ok(0))
+    })
+}
+
 fn refused(result: Result<Vec<u8>, TransportError>) -> bool {
     matches!(
         result,
@@ -140,7 +151,7 @@ fn nfr5_descriptors_nobody_expects_are_closed_and_end_the_connection() {
     assert!(service.fds().lock().unwrap().is_empty());
     assert_eq!(client.recv(Some(WAIT)), Err(TransportError::Closed));
     drop(service);
-    assert_eq!(open(&ends), 0, "the receiver kept descriptors");
+    assert!(all_close(&ends), "the receiver kept descriptors");
 }
 
 #[test]
@@ -160,5 +171,5 @@ fn nfr5_a_descriptor_no_message_took_ends_the_connection() {
     // The message was read and its descriptor left: the next one is not received over it.
     assert!(refused(window_manager.recv(Some(WAIT))));
     drop(window_manager);
-    assert_eq!(open(&ends), 0, "the receiver kept descriptors");
+    assert!(all_close(&ends), "the receiver kept descriptors");
 }

@@ -243,6 +243,33 @@ config HOSTED_DATA
 	  read and written past the host's cache, and the bytes a program reads are in that
 	  program's memory alone, not in the kernel's.
 
+# Kernel code that uses the processor's vector registers (kernel/vectors.c).
+config HOSTED_VECTORS
+	bool
+
+config HOSTED_COUNTS_VECTORS
+	bool
+	depends on HOSTED_VECTORS
+
+config HOSTED_AES
+	bool "AES by the processor's own instructions"
+	depends on CRYPTO_AES && !HOSTED_WASM
+	default y
+	select HOSTED_VECTORS
+	select CRYPTO_AEAD if HOSTED_X86_64
+	select CRYPTO_ALGAPI
+	select CRYPTO_HASH if HOSTED_ARM64
+	select CRYPTO_LIB_AES
+	select CRYPTO_LIB_GF128MUL if HOSTED_X86_64
+	select CRYPTO_LIB_SHA256 if HOSTED_ARM64
+	select CRYPTO_LIB_UTILS
+	select CRYPTO_SKCIPHER
+	help
+	  What files of /data hold and the disks of the guest are encrypted with AES, which takes
+	  the kernel's C code some 17 microseconds for a page. x86-64's and ARM64's own code does it
+	  with the instructions that nearly every processor has for that. On one that has none, and
+	  for the names of files, the C code stays.
+
 config HOSTED_FENCE
 	bool "Fences a program of the guest signals itself"
 	select SYNC_FILE
@@ -332,6 +359,17 @@ config HOSTED_TEST_BYTES
 	  processor do what a loop does, whatever the length and wherever the bytes are. For a
 	  kernel that is made to be tested.
 
+config HOSTED_TEST_AES
+	bool "Test the kernel's AES as it starts"
+	depends on HOSTED_AES
+	select CRYPTO_XTS
+	select CRYPTO_ECB
+	select HOSTED_COUNTS_VECTORS
+	help
+	  Checks, once as the kernel starts, that the processor's instructions make of a page what the C
+	  code makes, also when several threads and interrupts do so at the same time, and says what a
+	  page takes in both ways. For a kernel that is made to be tested.
+
 config HOSTED_TEST_ANSWERS
 	bool "Say which calls fail that should not"
 	help
@@ -343,6 +381,7 @@ config HOSTED_TEST_ANSWERS
 config HOSTED_TEST_SPENT
 	bool "Count where the time of system calls goes"
 	select HOSTED_TEST_ANSWERS
+	select HOSTED_COUNTS_VECTORS if HOSTED_VECTORS
 	select SCHED_INFO
 	select TRACEPOINTS
 	help
@@ -409,6 +448,15 @@ config HOSTED_TEST_PROGRAM_NAMES
 	help
 	  Checks, once as the kernel starts, to whom a name goes on, and that nobody gives one but
 	  root and whom root let. For a kernel that is made to be tested.
+
+config HOSTED_TEST_PROCESS_STATES
+	bool "Test what the host hears of the processes' states"
+	depends on HOSTED_PROCESS_STATES && SHMEM
+	help
+	  Checks, once as the kernel starts, that the host is told once what a process is to the user
+	  each time its oom_score_adj says something else, that a system process that carries the
+	  sound counts as noticed, by the whole name of its program's file, and that a process that
+	  is waited for does too. For a kernel that is made to be tested.
 
 config HOSTED_TEST_GRAPHICS_MEMORY
 	bool "Test who gets the guest's graphics memory"

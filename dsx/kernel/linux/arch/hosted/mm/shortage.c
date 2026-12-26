@@ -33,6 +33,7 @@
 
 #include <asm/host.h>
 #include <asm/report.h>
+#include <asm/walks.h>
 
 static void drop(struct work_struct *work)
 {
@@ -63,6 +64,7 @@ static DECLARE_WORK(dropping, drop);
 void hosted_shortage(void)
 {
 	queue_work(system_unbound_wq, &dropping);
+	hosted_walks_let_go();
 }
 
 #ifdef CONFIG_HOSTED_TEST_MEMORY

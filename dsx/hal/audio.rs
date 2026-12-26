@@ -239,6 +239,14 @@ pub struct JitterBuffer {
     stats: BufferStats,
 }
 
+/// How many streams were started and not paused, put in standby or closed.
+static PLAYING: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether this process plays any sound of the guest's now.
+pub fn plays() -> bool {
+    PLAYING.load(Ordering::Relaxed) != 0
+}
+
 impl Default for JitterBuffer {
     fn default() -> Self {
         JitterBuffer::new(TARGET_BUFFER_FRAMES, MAX_BUFFER_FRAMES)
@@ -459,14 +467,23 @@ impl JitterBuffer {
         }
     }
 
+    /// Whether it plays from now on, which [`plays`] goes by.
+    fn play(&mut self, playing: bool) {
+        match (std::mem::replace(&mut self.playing, playing), playing) {
+            (false, true) => PLAYING.fetch_add(1, Ordering::Relaxed),
+            (true, false) => PLAYING.fetch_sub(1, Ordering::Relaxed),
+            _ => 0,
+        };
+    }
+
     /// Plays what is queued and what comes.
     pub fn start(&mut self) {
-        self.playing = true;
+        self.play(true);
     }
 
     /// Keeps what is queued but plays nothing.
     pub fn pause(&mut self) {
-        self.playing = false;
+        self.play(false);
     }
 
     /// Drops what is queued. The next push starts a new timeline.
@@ -481,7 +498,13 @@ impl JitterBuffer {
     /// Drops what is queued and plays nothing.
     pub fn standby(&mut self) {
         self.flush();
-        self.playing = false;
+        self.play(false);
+    }
+}
+
+impl Drop for JitterBuffer {
+    fn drop(&mut self) {
+        self.play(false);
     }
 }
 

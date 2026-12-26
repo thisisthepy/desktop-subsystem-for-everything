@@ -5,7 +5,7 @@ ifdef CONFIG_HOSTED_WASM
 # records of all its pages are there from the start (asm/records.h).
 obj-y += maccess_wasm.o vmalloc_wasm.o
 else
-obj-y += maccess.o records.o vmap.o
+obj-y += maccess.o records.o vmap.o walks.o
 obj-$(CONFIG_HOSTED_ARM64) += maccess_arm64.o
 endif
 obj-$(CONFIG_HOSTED_X86_64) += maccess_x86_64.o places_x86_64.o direct_x86_64.o
@@ -28,6 +28,10 @@ endif
 obj-$(CONFIG_CROSS_MEMORY_ATTACH) += process_vm.o
 obj-$(CONFIG_PAGE_REPORTING) += away.o let_go.o lists.o report.o shortage.o small.o stacks.o
 obj-$(CONFIG_HOSTED_PROCESS_STATES) += state.o
+obj-$(CONFIG_HOSTED_TEST_PROCESS_STATES) += state_test.o
+# The compile check builds both in a kernel without the option too.
+CFLAGS_state_test.o := -DCONFIG_HOSTED_PROCESS_STATES=1
+CFLAGS_state.o := -DCONFIG_HOSTED_PROCESS_STATES=1
 obj-$(CONFIG_HOSTED_TEST_RESIDENT) += resident.o
 ifeq ($(CONFIG_ANDROID_BINDER_IPC),y)
 obj-$(CONFIG_HOSTED_PROCESS_STATES) += calls.o

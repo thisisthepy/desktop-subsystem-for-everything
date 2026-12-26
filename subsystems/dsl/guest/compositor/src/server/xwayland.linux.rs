@@ -43,6 +43,10 @@ use super::State;
 const SERVER: &str = "Xwayland";
 /// Says to the starter which descriptors are the display's sockets.
 const SOCKETS: &str = "DSL_X11_SOCKETS";
+/// What Xwayland draws with the GPU through, by the names it has them loaded by when it first needs
+/// them, and in place of the second the third. No package of it asks for them, and without them it
+/// aborts at its start.
+const GPU_LIBRARIES: [&str; 3] = ["libEGL.so.1", "libGL.so.1", "libOpenGL.so.0"];
 /// The largest picture of a window read, in pixels.
 const ICON: u32 = 256 * 256;
 
@@ -61,12 +65,53 @@ pub fn start_as_server() -> Option<io::Error> {
             "the distribution has no Xwayland",
         ));
     };
+    let gpu = draws_with_the_gpu(&server);
     let mut command = Command::new(server);
     command.args(args.filter(|arg| arg != "-verbose"));
+    if !gpu {
+        command.arg("-shm");
+    }
     for socket in sockets.split(',').filter(|socket| !socket.is_empty()) {
         command.arg("-listenfd").arg(socket);
     }
     Some(command.env_remove(SOCKETS).exec())
+}
+
+/// Whether the distribution has what `server` draws with the GPU through. Otherwise it is to draw into
+/// shared memory, which its windows show as well.
+fn draws_with_the_gpu(server: &Path) -> bool {
+    has_the_gpus(&what_is_loaded(server, &GPU_LIBRARIES))
+}
+
+fn has_the_gpus(loaded: &str) -> bool {
+    let [egl, gl, other_gl] = GPU_LIBRARIES.map(|library| is_loaded(loaded, library));
+    egl && (gl || other_gl)
+}
+
+/// What the distribution's own loader loads for `program` with `libraries` beside what it has. It is
+/// asked to say so in place of running it. A loader that knows no such question, as musl's, runs the
+/// program, which then says its version and ends.
+fn what_is_loaded(program: &Path, libraries: &[&str]) -> String {
+    let said = Command::new(program)
+        .arg("-version")
+        .env("LD_TRACE_LOADED_OBJECTS", "1")
+        .env("LD_PRELOAD", libraries.join(" "))
+        .env_remove(SOCKETS)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    let said = said.map(|done| done.stdout).unwrap_or_default();
+    String::from_utf8_lossy(&said).into_owned()
+}
+
+/// Whether a line of `loaded` is of `library`: `<name> => <file> (<address>)`, or
+/// `<file> (<address>)`.
+fn is_loaded(loaded: &str, library: &str) -> bool {
+    loaded.lines().any(|line| {
+        let mut words = line.split_whitespace();
+        let is_it = words.next().and_then(|name| name.rsplit('/').next()) == Some(library);
+        is_it && words.last().is_some_and(|last| last.starts_with("(0x"))
+    })
 }
 
 /// The distribution's Xwayland, which is any but this program under that name.
@@ -992,6 +1037,42 @@ mod tests {
             wanted_size((10, 20).into(), Some(0), Some(90_000)),
             (1, 32_767).into()
         );
+    }
+
+    #[test]
+    fn lfr4_an_x_server_without_the_gpus_libraries_draws_into_shared_memory() {
+        let line = |name: &str| format!("\t{name} => /usr/lib/{name} (0x00007f5759e7b000)\n");
+        let [egl, gl, other] = GPU_LIBRARIES.map(line);
+        // As a distribution has it with the server's package alone.
+        let alone = line("libepoxy.so.0");
+        assert!(!has_the_gpus(&alone));
+        assert!(!has_the_gpus(&format!("{alone}{egl}")));
+        assert!(!has_the_gpus(&format!("{gl}{other}{alone}")));
+        assert!(has_the_gpus(&format!("{egl}{gl}{alone}")));
+        assert!(has_the_gpus(&format!("{egl}{other}{alone}")));
+        assert!(has_the_gpus(&format!(
+            "\t/opt/gl/libEGL.so.1 (0x1000)\n{gl}"
+        )));
+        assert!(!has_the_gpus(&format!("\tlibEGL.so.1 => not found\n{gl}")));
+        // One whose loader runs it, and one that is not there.
+        assert!(!has_the_gpus(
+            "The X.Org Foundation Xwayland Version 24.1.6"
+        ));
+        assert!(!draws_with_the_gpu(Path::new("/nothing/Xwayland")));
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_env = "musl",
+        ignore = "looks at the loader of the build's own C library"
+    )]
+    fn lfr4_the_loader_says_which_libraries_it_finds() {
+        // A program of the GNU C library's, whose loader the distribution's is.
+        let program = std::env::current_exe().unwrap();
+        let [there, not_there] = ["libdl.so.2", "libEGL-of-nobody.so.1"];
+        let loaded = what_is_loaded(&program, &[there, not_there]);
+        assert!(is_loaded(&loaded, there), "{loaded}");
+        assert!(!is_loaded(&loaded, not_there), "{loaded}");
     }
 
     #[test]

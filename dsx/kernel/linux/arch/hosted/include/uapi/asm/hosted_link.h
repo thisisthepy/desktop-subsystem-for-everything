@@ -43,6 +43,16 @@
  * the connection before: the memory goes to the program that heard them and to nobody else.
  * EOPNOTSUPP: the program of the host cannot have memory. When it can but is not reached with
  * it, the connection ends.
+ *
+ * Where a program has a file in its memory, it can lend the file in place of the memory
+ * (HOSTED_LINK_LEND_FILE): the program of the host reads that part of the file from the host's
+ * disk itself, and nothing of it comes into the memory of the guest's program for that. The
+ * kernel answers with `length`, how many bytes from the address on are alike, and whether they
+ * are lent: they are when they are a file's as it is and the program may read them. They are not
+ * where the program wrote to a mapping of its own, after the end of the file, or in memory
+ * that is no file of the host's: the program lends or copies those bytes, and asks again for
+ * what is behind them. The loan has the key's words as memory has, and lasts until the program of
+ * the host lets go of it.
  */
 #ifndef _UAPI_ASM_HOSTED_LINK_H
 #define _UAPI_ASM_HOSTED_LINK_H
@@ -79,6 +89,18 @@ struct hosted_link_loan {
 
 /* On the connected socket. Returns 0 once the memory is on its way to the program. */
 #define HOSTED_LINK_LEND	_IOW('H', 0xd1, struct hosted_link_loan)
+
+/* What a program of the guest has in its memory of a file. */
+struct hosted_link_file {
+	__u64 address;
+	__u64 length;	/* and the answer: how much of it is alike */
+	__u64 key[2];
+	__u64 least;	/* fewer bytes than this are not lent */
+	__u64 lent;	/* the answer: 1 when it is on its way to the program of the host */
+};
+
+/* On the connected socket. Returns 0 with the answers. EFAULT: nothing is at the address. */
+#define HOSTED_LINK_LEND_FILE	_IOWR('H', 0xd3, struct hosted_link_file)
 
 /* The most memory a connection shares with the host. */
 #define HOSTED_LINK_SHARED_MOST	(256UL << 20)

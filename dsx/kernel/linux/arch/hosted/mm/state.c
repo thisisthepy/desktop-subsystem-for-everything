@@ -9,28 +9,85 @@
  * of what it means here.
  *
  * A process that one in front waits for is in front too, for as long (mm/calls.c).
+ *
+ * The parts of the system itself have a value below 0, and no app has. The user notices none of
+ * them, so the host may put their memory away while the guest rests, all but those of the programs that
+ * the command line names (hosted_at_hand=): what carries the sound is to play at once.
  */
 
+#include <linux/dcache.h>
+#include <linux/file.h>
+#include <linux/fs.h>
 #include <linux/init.h>
+#include <linux/mm.h>
 #include <linux/mm_types.h>
 #include <linux/oom.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/task.h>
+#include <linux/string.h>
 
 #include <trace/events/oom.h>
 
 #include <asm/host.h>
 #include <asm/state.h>
+#include <asm/walks.h>
 
 /* Android's values (ProcessList.java): what the user notices is at most PERCEPTIBLE_APP_ADJ. */
 #define NOTICED_MOST	200
 /* CACHED_APP_MIN_ADJ: processes that do nothing and are kept to start fast. */
 #define CACHED_LEAST	900
 
-static unsigned long state_of(const struct task_struct *task)
+/* The names of programs' files, with a comma between two. */
+static char at_hand[256] __ro_after_init;
+
+static int __init at_hand_are(char *names)
+{
+	return strscpy(at_hand, names, sizeof(at_hand)) >= 0;
+}
+__setup("hosted_at_hand=", at_hand_are);
+
+#ifdef CONFIG_HOSTED_TEST_PROCESS_STATES
+void __init hosted_state_test_at_hand(const char *names)
+{
+	strscpy(at_hand, names ?: "", sizeof(at_hand));
+}
+#endif
+
+/* Whether the command line names the file that `mm` runs. */
+static bool is_at_hand(struct mm_struct *mm)
+{
+	const char *name = at_hand;
+	struct file *file;
+	bool found = false;
+
+	if (!*name)
+		return false;
+	file = get_mm_exe_file(mm);
+	/* A space that fork makes has no program yet: it gets its maker's, who runs this. */
+	if (!file && current->mm)
+		file = get_mm_exe_file(current->mm);
+	if (!file)
+		return false;
+	while (*name && !found) {
+		size_t length = strcspn(name, ",");
+		struct name_snapshot program;
+
+		take_dentry_name_snapshot(&program, file_dentry(file));
+		found = program.name.len == length && !memcmp(program.name.name, name, length);
+		release_dentry_name_snapshot(&program);
+		name += length;
+		name += *name == ',';
+	}
+	fput(file);
+	return found;
+}
+
+static unsigned long state_of(const struct task_struct *task, struct mm_struct *mm)
 {
 	short adj = READ_ONCE(task->signal->oom_score_adj);
 
+	if (adj < 0)
+		return is_at_hand(mm) ? HOSTED_STATE_FRONT : HOSTED_STATE_UNSEEN;
 	if (adj <= NOTICED_MOST)
 		return HOSTED_STATE_FRONT;
 	return adj < CACHED_LEAST ? HOSTED_STATE_BACKGROUND : HOSTED_STATE_CACHED;
@@ -59,6 +116,8 @@ static void tell(struct mm_struct *mm)
 		smp_mb();
 	}
 	spin_unlock(&mm->context.telling);
+	if (!hosted_in_front(READ_ONCE(mm->context.state)))
+		hosted_walks_rest(mm);
 }
 
 /*
@@ -67,7 +126,7 @@ static void tell(struct mm_struct *mm)
  */
 void hosted_state_tell(struct task_struct *task, struct mm_struct *mm)
 {
-	WRITE_ONCE(mm->context.own, state_of(task));
+	WRITE_ONCE(mm->context.own, state_of(task, mm));
 	tell(mm);
 }
 

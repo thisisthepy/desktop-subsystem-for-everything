@@ -8,6 +8,7 @@
 
 struct hosted_leave;
 struct hosted_touched;
+struct hosted_walks;
 struct hosted_program_name;
 struct mm_struct;
 struct task_struct;
@@ -62,6 +63,8 @@ typedef struct {
 	struct list_head pieces;
 	/* Its pages that a plain get_user_pages() took and that are held (mm/own.c), or NULL. */
 	struct xarray *held;
+	/* Where the program writes new memory from one end to the other (mm/walks.c), or NULL. */
+	struct hosted_walks *walks;
 	/*
 	 * The descriptors whose calls the host's kernel carries out for the process, where it
 	 * does (kernel/pass.c). NULL until the first is passed.

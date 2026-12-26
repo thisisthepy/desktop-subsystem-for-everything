@@ -1,2 +1,2 @@
 # SPDX-License-Identifier: GPL-2.0-only OR Apache-2.0
-obj-y += fs/ kernel/ lib/ mm/ net/ security/ vdso/
+obj-y += crypto/ fs/ kernel/ lib/ mm/ net/ security/ vdso/

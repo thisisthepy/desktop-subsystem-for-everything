@@ -377,6 +377,8 @@ jobs:
           cp "subsystems/dsl/target/release/dsl-cuda$end" "$programs"
           if [ "$RUNNER_OS" = Windows ]; then
             cp subsystems/dsl/target/release/{dsl-open,dsl-wm,dsl-app-window}.exe "$programs"
+            # The names of the functions, which a debugger looks for beside the programs.
+            cp subsystems/dsl/target/release/{dsl_kernel,dsl_process}.pdb "$programs"
           fi
           ls -l "$programs"
 
@@ -447,6 +449,7 @@ jobs:
           if [[ "$1" != *"$DSL_TEST_ONLY"* ]]; then echo "not asked for"; exit; fi
           limit="${2:-600}"
           timed=(timeout "$limit")
+          export KERNEL_PROGRAMS="$DSL_TEST_PROGRAMS"
           if [ "$RUNNER_OS" = Windows ]; then timed=(bash ../../.github/scripts/kernel/timed.sh "$limit"); fi
           bash "${0%/*}/told.sh" "${timed[@]}" cargo test -p dsl-host-core --test boot -- --ignored --exact --nocapture "$1"
           END

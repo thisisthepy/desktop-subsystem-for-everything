@@ -568,6 +568,7 @@ fn answer(own: &Own, request: &Request<'_>, file: Option<File>) -> Answer {
                 For::Writing,
                 For::Both,
                 For::Direct,
+                For::ReadingDirect,
             ]
             .into_iter()
             .find(|purpose| *purpose as u8 == request.how)

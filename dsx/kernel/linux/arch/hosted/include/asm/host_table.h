@@ -285,6 +285,12 @@ struct hosted_host {
 	void (*page_bring)(unsigned long at, unsigned long thread);
 	void (*page_drop)(unsigned long at, unsigned long pages);
 	/*
+	 * page_behind says that the `count` pages at `pages` were given to processes by the kernel's code in a
+	 * compartment, which left in the kernel's memory whatever was there: the host has back what that holds of those
+	 * whose bytes are in a process's memory still, and leaves any other as it is.
+	 */
+	void (*page_behind)(const unsigned long *pages, unsigned long count);
+	/*
 	 * The first files of the guest, which the kernel unpacks beside those it carries inside
 	 * itself: an archive in its memory at physical address `first_files`, where a page begins,
 	 * of so many bytes. 0 bytes when there are none.
@@ -884,6 +890,12 @@ struct hosted_host {
 	 */
 	void (*file_rest)(unsigned long at, unsigned long length);
 	/*
+	 * The program reads the `length` bytes, whole pages, of a host file that file_show showed at byte `at`
+	 * of the kernel's memory, one after the other, and touches them next: the host reads those it does not have
+	 * in its cache from its disk now, many at once. Nothing changes when it does not.
+	 */
+	void (*file_soon)(unsigned long at, unsigned long length);
+	/*
 	 * The program that listens at `place`, a number socket_bind returned, is one of the guest's user
 	 * `user`: the host says so to who asks which ports the guest's programs listen on. The kernel
 	 * calls it before socket_listen.
@@ -1330,6 +1342,20 @@ struct hosted_host {
 	 * guest process runs for the processor, or when nothing is in its way.
 	 */
 	unsigned long (*processor_run)(unsigned long processor);
+	/*
+	 * Reads from byte `at` of an open file, as file_read does, into the first of the `count` places at `parts`, then
+	 * the next, with one call of the host where it has one for that. How many bytes came: fewer than there is
+	 * room for where the file ends, or where the host takes no more at once. A file that is open past the host's
+	 * cache only to be read (HOSTED_READ | HOSTED_DIRECT) is read in whole pages into whole pages.
+	 */
+	long (*file_read_parts)(unsigned long open, unsigned long at, const struct hosted_part *parts, unsigned long count);
+	/*
+	 * Lends the program that serves connection `link` the `length` bytes from byte `from` of an open file, which the
+	 * guest's program has at `address`, to read them itself. How that program knows them is as with link_lend, by
+	 * `key`. With `past` the host's disk has all of the file. The file may be closed after this. Fails as link_lend
+	 * does.
+	 */
+	long (*link_lend_file)(unsigned long link, unsigned long open, unsigned long from, unsigned long length, unsigned long address, const unsigned long *key, unsigned long past);
 };
 
 #endif

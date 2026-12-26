@@ -24,6 +24,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_ProcessStatus",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    # How much a process has worked.
+    "Win32_System_WindowsProgramming",
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

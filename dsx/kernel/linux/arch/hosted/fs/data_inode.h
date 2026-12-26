@@ -22,6 +22,7 @@
 struct checkpoint;
 struct cred;
 struct data_release;
+struct hosted_about;
 struct order;
 struct vfsmount;
 
@@ -57,6 +58,9 @@ struct data_fs {
 	bool commits;
 	/* How many times the host's files were read. */
 	atomic_long_t reads;
+	/* And how many of the reads went straight into a program's memory, or past the host's cache (plain). */
+	atomic_long_t straight;
+	atomic_long_t past;
 	/* What has the host's disk have a file before ext4's has what is said of it, and how many it had so. */
 	struct order *order;
 	atomic_long_t ordered;
@@ -96,6 +100,8 @@ struct data_inode {
 	unsigned long host;
 	/* The same open through the host's cache, for parts of pages: 0 until one is written. */
 	unsigned long through;
+	/* The same open past the host's cache, for large reads that ask for that: 0 until one does (plain). */
+	unsigned long direct;
 	/* How long the host's file is, once it was opened, with what is being written at its end. */
 	loff_t host_end;
 	bool known;
@@ -181,6 +187,8 @@ struct inode *data_inode_get(struct super_block *sb, struct dentry *lower);
 
 /* What each of these does is said where it is, in data.c. */
 long data_host(struct inode *inode, bool make);
+long data_open_host(struct data_fs *fs, unsigned long ino, struct hosted_about *about, bool make,
+		    unsigned int how);
 long data_end_host(struct data_inode *di, unsigned long host, loff_t end);
 long data_sync_host(struct data_inode *di);
 long data_clear(struct inode *inode, unsigned long host, loff_t pos, loff_t length);

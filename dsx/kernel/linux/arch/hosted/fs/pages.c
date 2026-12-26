@@ -25,6 +25,7 @@
 
 #include <asm/host.h>
 #include <asm/tlbflush.h>
+#include <asm/walks.h>
 
 #include "places.h"
 #include "shown.h"
@@ -232,14 +233,13 @@ static vm_fault_t give_copy(struct vm_fault *vmf, struct page *page)
 }
 
 /*
- * Puts the pages of `piece` that `vma` has room for in the process's tables and attaches them.
- * A fault costs far more than a page, so all of them come with the one that was touched.
+ * Puts the pages of `piece`, which has page `pgoff` of the file, in the process's tables where `vma` has room
+ * for them: from `*start` to `*end`. The answer is that of page `pgoff`.
  */
-static vm_fault_t give_pages(struct vm_fault *vmf, unsigned long piece)
+static vm_fault_t enter_pages(struct vm_area_struct *vma, pgoff_t pgoff, unsigned long piece, bool write,
+			      unsigned long *begins, unsigned long *ends)
 {
-	struct vm_area_struct *vma = vmf->vma;
-	bool write = vmf->flags & FAULT_FLAG_WRITE;
-	pgoff_t first = ALIGN_DOWN(vmf->pgoff, PIECE_PAGES);
+	pgoff_t first = ALIGN_DOWN(pgoff, PIECE_PAGES);
 	pgoff_t from = max(first, vma->vm_pgoff);
 	pgoff_t to = min(first + piece_pages(piece), vma->vm_pgoff + vma_pages(vma));
 	unsigned long start = vma->vm_start + ((from - vma->vm_pgoff) << PAGE_SHIFT);
@@ -257,10 +257,78 @@ static vm_fault_t give_pages(struct vm_fault *vmf, unsigned long piece)
 		page_ref_inc(page);
 		fault = vmf_insert_page_mkwrite(&one, page, write);
 		put_page(page);
-		if (at == vmf->pgoff)
+		if (at == pgoff)
 			answer = fault;
 	}
-	hosted_space_sync(vma->vm_mm, start, start + ((to - from) << PAGE_SHIFT));
+	*begins = start;
+	*ends = start + ((to - from) << PAGE_SHIFT);
+	return answer;
+}
+
+/*
+ * Shows the pieces of the file behind `to`, `more` bytes at the most, for a program that reads it from one end
+ * to the other, and puts them in its tables. Returns where that ends. The host reads what it does not have
+ * from its disk before, in as few parts as the pieces lie together. What cannot come now is asked for when it
+ * is touched.
+ */
+static unsigned long give_ahead(struct vm_area_struct *vma, struct shown_file *of, unsigned long to,
+				unsigned long more)
+{
+	pgoff_t first = linear_page_index(vma, to), pages, pgoff;
+	pgoff_t size = DIV_ROUND_UP(i_size_read(file_inode(vma->vm_file)), PAGE_SIZE);
+	unsigned long run = 0, length = 0, begins, end = to;
+	int error = 0;
+
+	if (first >= size)
+		return to;
+	pages = min(more >> PAGE_SHIFT, size - first);
+	for (pgoff = first; pgoff < first + pages && !fatal_signal_pending(current); pgoff += PIECE_PAGES) {
+		unsigned long piece = piece_get(of, vma->vm_file, pgoff / PIECE_PAGES, false, &error), at;
+
+		if (!piece || pgoff % PIECE_PAGES)
+			break;
+		at = place_at(piece / PIECE_PLACE);
+		if (length && at != run + length) {
+			hosted_host->file_soon(run, length);
+			length = 0;
+		}
+		if (!length)
+			run = at;
+		length += piece_pages(piece) << PAGE_SHIFT;
+	}
+	if (length)
+		hosted_host->file_soon(run, length);
+	pages = min(pages, pgoff - first);
+	for (pgoff = first; pgoff < first + pages; pgoff += PIECE_PAGES) {
+		unsigned long piece = xa_to_value(xa_load(&of->pieces, pgoff / PIECE_PAGES) ?:
+						  xa_mk_value(0));
+
+		if (!piece || (enter_pages(vma, pgoff, piece, false, &begins, &end) & VM_FAULT_ERROR))
+			break;
+	}
+	return end;
+}
+
+/*
+ * Gives the process the pages of `piece` and attaches them. A fault costs far more than a page, so all of
+ * them come with the one that was touched, and more of the file when it is read in order (mm/walks.c).
+ */
+static vm_fault_t give_pages(struct vm_fault *vmf, struct shown_file *of, unsigned long piece)
+{
+	struct vm_area_struct *vma = vmf->vma;
+	bool write = vmf->flags & FAULT_FLAG_WRITE;
+	unsigned long start, to, end, more = 0;
+	vm_fault_t answer = enter_pages(vma, vmf->pgoff, piece, write, &start, &to);
+
+	end = to;
+	/* A piece that is to be written is shown another way, and needs room on the disk. */
+	if (!(piece & PIECE_WRITE) && !write && !(answer & VM_FAULT_ERROR))
+		more = hosted_walk_reads(vma, start, to);
+	if (more) {
+		end = give_ahead(vma, of, to, more);
+		hosted_walk_read(vma->vm_mm, to, end);
+	}
+	hosted_space_sync(vma->vm_mm, start, end);
 	return answer;
 }
 
@@ -322,7 +390,7 @@ static vm_fault_t pages_bring(struct vm_fault *vmf, bool changes)
 			else if (vmf->cow_page)
 				fault = give_copy(vmf, piece_page(piece) + within);
 			else
-				fault = give_pages(vmf, piece);
+				fault = give_pages(vmf, of, piece);
 			filemap_invalidate_unlock_shared(mapping);
 			return fault;
 		}

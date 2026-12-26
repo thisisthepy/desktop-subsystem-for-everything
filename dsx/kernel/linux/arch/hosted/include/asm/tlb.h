@@ -15,6 +15,7 @@
 
 #include <asm/page.h>
 #include <asm/tlbflush.h>
+#include <asm/walks.h>
 
 struct mmu_gather;
 #define tlb_flush tlb_flush
@@ -76,6 +77,7 @@ static inline void tlb_flush(struct mmu_gather *tlb)
 		hosted_gather_told(tlb->mm, tlb->start, tlb->end);
 		return;
 	}
+	hosted_walks_gone(tlb->mm, tlb->start, tlb->end);
 	hosted_gather_flush(tlb->mm, tlb->start, tlb->end);
 }
 

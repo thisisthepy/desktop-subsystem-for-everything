@@ -783,6 +783,31 @@ fn fr44_the_kernel_reads_and_writes_a_processs_own_page_where_it_is() {
     guest.guests.close(space, false);
 }
 
+/// A process at rest was told to give a page back, and does that once its code runs again. The kernel
+/// reads and writes its other pages where they are meanwhile, and none comes into the kernel's memory for it.
+#[test]
+fn x_nfr7_the_pages_of_a_process_at_rest_are_in_reach_after_one_was_given_back() {
+    let Some(guest) = Adders::new() else { return };
+    let (space, thread) = guest.process(0);
+    guest.hand_out(space);
+    let owners = guest.guests.owners().unwrap();
+    let other = PAGE_AT + PAGE;
+    owners.set(other, Owner::New);
+    (guest.guests).map(space, DATA_AT + PAGE, 1, other, Access::READ_WRITE);
+    assert_eq!(guest.add(thread), Left::Syscall);
+    for word in [1, 42] {
+        guest.guests.unmap(space, DATA_AT + PAGE, 1);
+        guest.guests.drop_pages(other, 1);
+        assert_eq!(guest.own_word(PAGE_AT), Some(word));
+        assert!(guest.set_own_word(PAGE_AT, 41));
+        assert_eq!(guest.add(thread), Left::Syscall);
+        // There is one to give back once more.
+        owners.set(other, Owner::New);
+        (guest.guests).map(space, DATA_AT + PAGE, 1, other, Access::READ_WRITE);
+    }
+    guest.guests.close(space, false);
+}
+
 /// Much that the kernel copies at once goes to pages that lie side by side in the process's memory. It
 /// ends with the last byte before a page that is not the process's, however many come after it, and the
 /// kernel is told how many bytes that were: the count a program's read returns is made of it.
@@ -845,7 +870,7 @@ fn fr44_the_kernel_reads_a_new_page_of_a_process_as_zeros() {
 }
 
 /// The place of a page the process gave back holds what it held until the process has applied
-/// that: the kernel brings such a page instead, and reaches its place again once it is applied.
+/// that. The process does so before the kernel reads there, which never finds what the page held.
 #[test]
 fn fr44_the_kernel_reaches_no_place_whose_memory_is_still_to_go_back() {
     let Some(guest) = Adders::new() else { return };
@@ -855,7 +880,7 @@ fn fr44_the_kernel_reaches_no_place_whose_memory_is_still_to_go_back() {
     guest.guests.unmap(space, DATA_AT, 1);
     guest.guests.drop_pages(PAGE_AT, 1);
     guest.hand_out(space);
-    assert_eq!(guest.own_word(PAGE_AT), None);
+    assert_eq!(guest.own_word(PAGE_AT), Some(0), "what the page held");
     assert_eq!(guest.add(thread), Left::Syscall);
     assert_eq!(guest.own_word(PAGE_AT), Some(1));
     guest.guests.close(space, false);
@@ -1168,10 +1193,22 @@ impl Drop for OwnView {
 /// Whether process `pid` shows memory whose bytes 64 on are `mark`, as the host says which memory
 /// of others it has.
 fn shows_mark(pid: u32, mark: u64) -> bool {
+    use windows_sys::Win32::System::Memory::MEM_MAPPED;
+    has_word(pid, mark, |kind| kind == MEM_MAPPED, VIEW, 64)
+}
+
+/// Whether process `pid` has a page of any memory that begins with `mark`.
+fn holds_mark(pid: u32, mark: u64) -> bool {
+    has_word(pid, mark, |_| true, PAGE, 0)
+}
+
+/// Whether process `pid` has `mark` in its memory of a kind that `of` takes, `into` bytes into one of
+/// the pieces of `step` bytes there.
+fn has_word(pid: u32, mark: u64, of: impl Fn(u32) -> bool, step: u64, into: usize) -> bool {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Memory::{
-        VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_MAPPED,
+        VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_COMMIT,
     };
     use windows_sys::Win32::System::Threading::{
         OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
@@ -1187,10 +1224,10 @@ fn shows_mark(pid: u32, mark: u64) -> bool {
             && VirtualQueryEx(process, at as _, &mut region, size_of_val(&region))
                 == size_of_val(&region)
         {
-            if region.State == MEM_COMMIT && region.Type == MEM_MAPPED {
+            if region.State == MEM_COMMIT && of(region.Type) {
                 // A view may be of several pieces side by side.
-                for piece in (0..region.RegionSize).step_by(VIEW as usize) {
-                    let from = region.BaseAddress as usize + piece + 64;
+                for piece in (0..region.RegionSize).step_by(step as usize) {
+                    let from = region.BaseAddress as usize + piece + into;
                     let mut word = 0u64;
                     let read = (&raw mut word).cast();
                     if ReadProcessMemory(process, from as _, read, 8, std::ptr::null_mut()) != 0 {
@@ -1245,16 +1282,18 @@ fn nfr1_a_process_that_waits_gives_back_its_own_page_that_was_freed() {
     let (space, thread) = guest.process(0);
     guest.hand_out(space);
     assert_eq!(guest.add(thread), Left::Syscall);
+    let mark = 0x7E57_0300_0000_0000 | u64::from(std::process::id());
+    assert!(guest.set_own_word(PAGE_AT, mark));
+    // The host is asked for what the process has: a read of the kernel's would have the page go.
+    let holds = || holds_mark(guest.guests.host_ids()[&space], mark);
+    assert!(holds());
     guest.guests.unmap(space, DATA_AT, 1);
     guest.guests.drop_pages(PAGE_AT, 1);
     guest.hand_out(space);
-    // Its place is reached again only once the process has applied that the page went.
-    assert_eq!(guest.own_word(PAGE_AT), None);
+    assert!(holds(), "nothing told the process yet");
     guest.guests.pieces_gone(&[]);
-    assert!(
-        comes_to_be(|| guest.own_word(PAGE_AT) == Some(0)),
-        "the process keeps the page"
-    );
+    assert!(comes_to_be(|| !holds()), "the process keeps the page");
+    assert_eq!(guest.own_word(PAGE_AT), Some(0));
     guest.guests.close(space, false);
 }
 

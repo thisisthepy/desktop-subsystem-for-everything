@@ -12,6 +12,7 @@ struct hosted_about;
 struct hosted_address;
 struct hosted_door;
 struct hosted_echo;
+struct hosted_part;
 struct hosted_last_lines;
 struct hosted_left;
 struct hosted_name;
@@ -65,6 +66,15 @@ bool alone_lock(unsigned int *word)
 bool hosted_page_goes(unsigned long at, unsigned long space, unsigned long guest)
 {
 	return hosted_owner_goes(at, space, guest);
+}
+
+bool hosted_page_stays(unsigned long at, unsigned long space, unsigned long guest)
+{
+	const struct hosted_owner *owner = hosted_owner_of(at);
+
+	return owner && (hosted_owner_stays(owner, space, guest) ||
+			 (hosted_owner_new(owner, owner->guest) &&
+			  hosted_owner_holds_nothing(at, owner->guest)));
 }
 
 unsigned long alone_queue(struct hosted_queue *queue);

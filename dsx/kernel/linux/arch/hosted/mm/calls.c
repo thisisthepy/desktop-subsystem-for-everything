@@ -57,8 +57,8 @@ static void call_begins(void *data, bool reply, struct binder_transaction *call,
 		return;
 	/* binder holds the process called until this returns, and that one its address space. */
 	called = call->to_proc->alloc.mm;
-	if (READ_ONCE(called->context.own) == HOSTED_STATE_FRONT ||
-	    READ_ONCE(current->mm->context.state) != HOSTED_STATE_FRONT)
+	if (hosted_in_front(READ_ONCE(called->context.own)) ||
+	    !hosted_in_front(READ_ONCE(current->mm->context.state)))
 		return;
 	/* Without the memory the call only takes longer. */
 	awaited = kmalloc(sizeof(*awaited), GFP_ATOMIC | __GFP_NOWARN);

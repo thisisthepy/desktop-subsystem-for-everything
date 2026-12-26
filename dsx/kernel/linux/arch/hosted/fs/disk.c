@@ -54,6 +54,7 @@
 #include <crypto/b128ops.h>
 #include <crypto/gf128mul.h>
 #include <crypto/sha2.h>
+#include <crypto/skcipher.h>
 #include <linux/bio.h>
 #include <linux/blkdev.h>
 #include <linux/capability.h>
@@ -66,6 +67,7 @@
 #include <linux/mutex.h>
 #include <linux/pid_namespace.h>
 #include <linux/platform_device.h>
+#include <linux/scatterlist.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/sort.h>
@@ -74,6 +76,7 @@
 #include <linux/workqueue.h>
 
 #include <asm/host.h>
+#include <asm/spent.h>
 
 #include <../block/blk.h>
 
@@ -92,6 +95,8 @@ struct disk {
 	struct pieces pieces;
 	/* The keys of every page (data, tweaks), NULL for a disk the host has no key for. */
 	struct crypto_aes_ctx *cipher;
+	/* The same with the processor's instructions, once the kernel has them for that (disk_quicken()). */
+	struct crypto_sync_skcipher *quick;
 	/* The room its file has on the host's volume, for a disk that grows with that, or NULL. */
 	struct room *room;
 	/* The block device's name, for what the kernel's log says of it. */
@@ -208,21 +213,46 @@ static const struct dax_operations disk_dax_operations = {
 
 /*
  * Encrypts or decrypts the `length` bytes at `bytes`, whole pages from byte `at` of the disk:
- * AES-256-XTS, each page a unit whose number is its tweak. The kernel's AES library does it,
- * which is there from the start, before the crypto API's algorithms are.
+ * AES-256-XTS, each page a unit whose number is its tweak. The kernel's AES library does it until the
+ * crypto API's algorithms are there, which come later in the start than the first disks.
  */
+static int disk_crypt_quickly(struct crypto_sync_skcipher *quick, char *bytes, unsigned long page,
+			      bool encrypt)
+{
+	SYNC_SKCIPHER_REQUEST_ON_STACK(request, quick);
+	__le64 place[AES_BLOCK_SIZE / sizeof(__le64)] = { cpu_to_le64(page) };
+	struct scatterlist list;
+
+	skcipher_request_set_callback(request, 0, NULL, NULL);
+	sg_init_one(&list, bytes, PAGE_SIZE);
+	skcipher_request_set_crypt(request, &list, &list, PAGE_SIZE, place);
+	return encrypt ? crypto_skcipher_encrypt(request) : crypto_skcipher_decrypt(request);
+}
+
 static int disk_crypt(struct disk *disk, char *bytes, unsigned long at, unsigned long length,
 		      bool encrypt)
 {
+	struct crypto_sync_skcipher *quick = smp_load_acquire(&disk->quick);
 	unsigned long done, offset;
 
 	for (done = 0; done < length; done += PAGE_SIZE) {
 		u8 first[AES_BLOCK_SIZE] = {};
+		u64 began = hosted_spent_now();
 		le128 tweak;
 
 		/* Never written, or discarded: zeros, as a disk without a key has them. */
 		if (!encrypt && !memchr_inv(bytes + done, 0, PAGE_SIZE))
 			continue;
+		if (quick) {
+			int error = disk_crypt_quickly(quick, bytes + done, (at + done) >> PAGE_SHIFT,
+						       encrypt);
+
+			if (error)
+				return error;
+			hosted_spent_ciphered(encrypt ? HOSTED_SPENT_DISK_WRITTEN : HOSTED_SPENT_DISK_READ,
+					      began);
+			continue;
+		}
 		put_unaligned_le64((at + done) >> PAGE_SHIFT, first);
 		aes_encrypt(&disk->cipher[1], first, first);
 		memcpy(&tweak, first, sizeof(tweak));
@@ -238,6 +268,7 @@ static int disk_crypt(struct disk *disk, char *bytes, unsigned long at, unsigned
 			gf128mul_x_ble(&tweak, &tweak);
 		}
 		memzero_explicit(&tweak, sizeof(tweak));
+		hosted_spent_ciphered(encrypt ? HOSTED_SPENT_DISK_WRITTEN : HOSTED_SPENT_DISK_READ, began);
 	}
 	return 0;
 }
@@ -371,24 +402,18 @@ static int disk_transfer(struct disk *disk, struct bio *bio, bool write)
 }
 
 /*
- * The keys of the disk `name`, made for it from the one the host has: one for the data and one
- * for the tweaks. NULL when the host has none for it.
+ * The keys of the disk `name`, made for it from the host's `secret`, which is forgotten: one for the data and one
+ * for the tweaks.
  */
-static struct crypto_aes_ctx *disk_cipher(const char *name)
+static struct crypto_aes_ctx *disk_cipher_of(const char *name, u8 secret[HOSTED_DISK_KEY])
 {
-	u8 secret[HOSTED_DISK_KEY], key[SHA512_DIGEST_SIZE];
 	struct crypto_aes_ctx *cipher;
-	long answer;
+	u8 key[SHA512_DIGEST_SIZE];
 	int error;
 
-	answer = hosted_host->disk_key(name, strlen(name), secret);
-	if (answer == -ENOENT)
-		return NULL;
-	if (answer)
-		return ERR_PTR(answer);
 	/* Two AES-256 keys, for this disk alone. */
-	hmac_sha512_usingrawkey(secret, sizeof(secret), name, strlen(name), key);
-	memzero_explicit(secret, sizeof(secret));
+	hmac_sha512_usingrawkey(secret, HOSTED_DISK_KEY, name, strlen(name), key);
+	memzero_explicit(secret, HOSTED_DISK_KEY);
 	cipher = kmalloc_array(2, sizeof(*cipher), GFP_KERNEL);
 	error = -ENOMEM;
 	if (cipher) {
@@ -403,6 +428,63 @@ static struct crypto_aes_ctx *disk_cipher(const char *name)
 	}
 	return cipher;
 }
+
+/* The same with the secret the host has for the disk. NULL when it has none. */
+static struct crypto_aes_ctx *disk_cipher(const char *name)
+{
+	u8 secret[HOSTED_DISK_KEY];
+	long answer = hosted_host->disk_key(name, strlen(name), secret);
+
+	if (answer == -ENOENT)
+		return NULL;
+	return answer ? ERR_PTR(answer) : disk_cipher_of(name, secret);
+}
+
+/* Whether every algorithm that is built in is there. */
+static bool disks_quick;
+
+#ifdef CONFIG_HOSTED_AES
+/*
+ * Has the crypto API do what is encrypted on the disk from here on. A page is the same in both ways. Without the
+ * memory for it the disk goes on as it is. Called with disks_lock held.
+ */
+static void disk_quicken(struct disk *disk)
+{
+	struct crypto_sync_skcipher *quick;
+	u8 key[2 * AES_KEYSIZE_256];
+	unsigned int i, half;
+	int error;
+
+	if (!disk->cipher || disk->quick)
+		return;
+	quick = crypto_alloc_sync_skcipher("xts(aes)", 0, 0);
+	if (IS_ERR(quick)) {
+		/* A processor without the instructions, for which nobody has more than the library does. */
+		if (PTR_ERR(quick) != -ENOENT)
+			pr_warn("%s: encrypted by the kernel's library alone (%ld)\n", disk->name,
+				PTR_ERR(quick));
+		return;
+	}
+	/* The first words of what a key is made into are the key. */
+	for (half = 0; half < 2; half++)
+		for (i = 0; i < AES_KEYSIZE_256 / sizeof(u32); i++)
+			put_unaligned_le32(disk->cipher[half].key_enc[i],
+					   key + half * AES_KEYSIZE_256 + i * sizeof(u32));
+	error = crypto_sync_skcipher_setkey(quick, key, sizeof(key));
+	memzero_explicit(key, sizeof(key));
+	if (error) {
+		pr_warn("%s: encrypted by the kernel's library alone (%d)\n", disk->name, error);
+		crypto_free_sync_skcipher(quick);
+		return;
+	}
+	/* Who reads or writes the disk now may still do it the other way. */
+	smp_store_release(&disk->quick, quick);
+}
+#else
+static void disk_quicken(struct disk *disk)
+{
+}
+#endif
 
 /* Whether the host's file has only holes in the `length` bytes from byte `at`: they are zeros without room. */
 static bool disk_holes(struct disk *disk, u64 at, u64 length)
@@ -800,6 +882,8 @@ static void disk_end(struct disk *disk)
 {
 	pieces_end(&disk->pieces);
 	room_end(disk->room);
+	if (disk->quick)
+		crypto_free_sync_skcipher(disk->quick);
 	kfree_sensitive(disk->cipher);
 	hosted_host->file_close(disk->open);
 	kfree(disk);
@@ -898,6 +982,8 @@ static int disk_add(struct device *parent, const char *name, const char *path, b
 	error = device_add_disk(parent, gendisk, NULL);
 	if (!error) {
 		list_add_tail(&disk->among, &disks);
+		if (disks_quick)
+			disk_quicken(disk);
 		return 0;
 	}
 	if (dax)
@@ -1102,3 +1188,30 @@ static int __init disks_init(void)
 	return later ? device_add_groups(&parent->dev, later_groups) : 0;
 }
 device_initcall(disks_init);
+
+#ifdef CONFIG_HOSTED_TEST_AES
+#include "disk_test.h"
+#else
+static void __init disk_test_begins(void)
+{
+}
+
+static void __init disk_test(void)
+{
+}
+#endif
+
+static int __init disks_quicken(void)
+{
+	struct disk *disk;
+
+	disk_test_begins();
+	mutex_lock(&disks_lock);
+	disks_quick = true;
+	list_for_each_entry(disk, &disks, among)
+		disk_quicken(disk);
+	mutex_unlock(&disks_lock);
+	disk_test();
+	return 0;
+}
+late_initcall_sync(disks_quicken);
