@@ -27,7 +27,7 @@ use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, IntoRawHandle, 
 use std::path::Path;
 use std::process::ExitStatus;
 use std::ptr::null;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::Instant;
 use windows_sys::Win32::Foundation::HANDLE;
@@ -55,6 +55,12 @@ pub struct Guest {
     block: std::ops::Range<u64>,
     /// The pieces of the pool the process was given ([`Guest::give_piece`]), by where each is.
     pieces: Mutex<Pieces>,
+    /// How much the process had worked ([`Peer::worked`]) before it was last made to hold no page of
+    /// the kernel's memory, and once it last held none of the files it reads.
+    rested: AtomicU64,
+    rested_files: AtomicU64,
+    /// How far its own memory was put away.
+    away: Mutex<Away>,
     /// Counts the process among those the kernel let go of from when this goes until it ended.
     _left: Option<LetGo>,
     /// The process lives while this does: it ends when the kernel's side drops it, and when
@@ -118,6 +124,16 @@ impl Ending {
 
 /// The kernel's hold on a process, for the count of those it let go of.
 struct LetGo(Arc<Ending>);
+
+/// How far a process's own memory was put away.
+#[derive(Default)]
+struct Away {
+    /// Where to go on, 0 to begin.
+    at: u64,
+    /// What it had worked as the round that is under way began, and as the last whole one did.
+    began: Option<u64>,
+    worked: Option<u64>,
+}
 
 impl Drop for LetGo {
     fn drop(&mut self) {
@@ -546,6 +562,9 @@ impl Waiting {
             pool_at: self.start.pool_at,
             block: self.start.block.all.clone(),
             pieces: Mutex::new(pieces),
+            rested: AtomicU64::new(0),
+            rested_files: AtomicU64::new(0),
+            away: Mutex::default(),
             _left: None,
             _tie: self.tie,
             control: Controls::new(self.control, self.watch.child().clone()),
@@ -896,7 +915,15 @@ impl crate::guests::Process for Guest {
     }
 
     fn rest_files(&self) -> std::io::Result<()> {
-        Guest::rest_files(self)
+        // One that did not run since holds none, and goes on sleeping.
+        let rested = self.rested_files.load(Ordering::Relaxed);
+        if self.peer.worked().is_some_and(|it| it == rested) {
+            return Ok(());
+        }
+        Guest::rest_files(self)?;
+        let worked = self.peer.worked().unwrap_or(0);
+        self.rested_files.store(worked, Ordering::Relaxed);
+        Ok(())
     }
 
     fn take_file(&self, file: u32) {
@@ -971,6 +998,44 @@ impl crate::guests::Process for Guest {
 
     fn piece_shut(&self, piece: u64) -> Option<bool> {
         (self.pool_at != 0).then(|| self.peer.take_piece(self.pool_at + piece))
+    }
+
+    fn rest_pieces(&self) -> usize {
+        let worked = self.peer.worked();
+        if self.pool_at == 0 || worked.is_some_and(|it| it == self.rested.load(Ordering::Relaxed)) {
+            return 0;
+        }
+        let mut pieces = Guest::given(self);
+        // The kernel's code and constants are nobody's to free.
+        pieces.retain(|piece| !self.block.contains(piece));
+        for piece in &pieces {
+            self.peer.rest(self.pool_at + piece, VIEW);
+        }
+        // What it had worked before: whatever it touched meanwhile is let go of the next time.
+        self.rested.store(worked.unwrap_or(0), Ordering::Relaxed);
+        pieces.len()
+    }
+
+    fn worked(&self) -> Option<u64> {
+        self.peer.worked()
+    }
+
+    fn put_away(&self, most: u64) -> Result<u64> {
+        let worked = self.peer.worked();
+        let mut away = self.away.lock().unwrap_or_else(|held| held.into_inner());
+        if away.at == 0 {
+            if worked.is_some() && worked == away.worked {
+                return Ok(0);
+            }
+            away.began = worked;
+        }
+        let (gone, next) = self.peer.put_away(away.at, most)?;
+        away.at = next.unwrap_or(0);
+        if next.is_none() {
+            // What it had worked as this began: it may have touched some of it again meanwhile.
+            away.worked = away.began;
+        }
+        Ok(gone)
     }
 
     fn let_go(&self) -> bool {

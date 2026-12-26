@@ -48,7 +48,7 @@ static inline void hosted_resident_say(void)
  * Gives the host the pages of sleeping threads' kernel stacks that hold nothing (mm/stacks.c), and says
  * how many it was given in all.
  */
-void hosted_stacks_give_back(void);
+void hosted_stacks_give_back(bool again);
 unsigned long hosted_stacks_given(void);
 /* How long the last walk over the threads took, and the longest call to the host for one of them. */
 unsigned long hosted_stacks_us(void);
