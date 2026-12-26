@@ -83,6 +83,15 @@ enum hosted_spent_touch {
 	HOSTED_SPENT_TOUCHES,
 };
 
+/* What is encrypted or decrypted a page at a time: what files of /data hold, and a disk of the guest's. */
+enum hosted_spent_cipher {
+	HOSTED_SPENT_FILE_READ,
+	HOSTED_SPENT_FILE_WRITTEN,
+	HOSTED_SPENT_DISK_READ,
+	HOSTED_SPENT_DISK_WRITTEN,
+	HOSTED_SPENT_CIPHERS,
+};
+
 /* What a thread left for that is no system call. */
 #define HOSTED_SPENT_MEMORY	(-1L)
 #define HOSTED_SPENT_REST	(-2L)
@@ -175,6 +184,9 @@ void hosted_spent_told_of(enum hosted_spent_why why, u64 *pages, u64 *known);
 /* How often the tables were gone through for `why` since the start. */
 u64 hosted_spent_told_times(enum hosted_spent_why why);
 
+/* A page went through the cipher since `since`, on hosted_spent_now()'s clock. */
+void hosted_spent_ciphered(enum hosted_spent_cipher what, u64 since);
+
 /* Says all of it in the kernel's log, since the start. */
 void hosted_spent_say(void);
 #else
@@ -249,6 +261,10 @@ static inline void hosted_spent_touched(pte_t before, pte_t after, bool anonymou
 static inline pte_t hosted_page_entry(struct mm_struct *mm, unsigned long address)
 {
 	return __pte(0);
+}
+
+static inline void hosted_spent_ciphered(enum hosted_spent_cipher what, u64 since)
+{
 }
 
 static inline void hosted_spent_say(void)

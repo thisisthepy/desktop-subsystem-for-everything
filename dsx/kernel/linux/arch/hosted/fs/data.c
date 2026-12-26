@@ -120,6 +120,7 @@
 #include <asm/host.h>
 #include <asm/own.h>
 #include <asm/page.h>
+#include <asm/spent.h>
 #include <asm/tlbflush.h>
 
 #include "calls_test.h"
@@ -974,6 +975,8 @@ static int data_crypt(struct inode *inode, fscrypt_direction_t rw, struct page *
 	struct inode *lower = DI(inode)->lower;
 	const struct fscrypt_inode_info *ci;
 	unsigned int unit, offset;
+	bool ciphered = false;
+	u64 began;
 	int err;
 
 	if (!IS_ENCRYPTED(lower))
@@ -983,6 +986,7 @@ static int data_crypt(struct inode *inode, fscrypt_direction_t rw, struct page *
 		return err;
 	ci = fscrypt_get_inode_info(lower);
 	unit = 1U << ci->ci_data_unit_bits;
+	began = hosted_spent_now();
 	for (offset = 0; offset < PAGE_SIZE; offset += unit) {
 		/* A part nothing was written to reads as zeros, as a hole of ext4's does. */
 		if (rw == FS_DECRYPT && data_hole(page, offset, unit))
@@ -991,7 +995,11 @@ static int data_crypt(struct inode *inode, fscrypt_direction_t rw, struct page *
 					      page, unit, offset);
 		if (err)
 			return err;
+		ciphered = true;
 	}
+	if (ciphered)
+		hosted_spent_ciphered(rw == FS_DECRYPT ? HOSTED_SPENT_FILE_READ : HOSTED_SPENT_FILE_WRITTEN,
+				      began);
 	return 0;
 }
 

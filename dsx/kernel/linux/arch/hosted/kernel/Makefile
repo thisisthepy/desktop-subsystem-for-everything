@@ -28,6 +28,7 @@ obj-$(CONFIG_HOSTED_PROGRAM_NAMES) += program.o
 obj-$(CONFIG_HOSTED_TEST_PROGRAM_NAMES) += program_test.o
 obj-$(CONFIG_PERF_EVENTS) += callchain.o
 obj-$(CONFIG_HOSTED_FENCE) += fence.o
+obj-$(CONFIG_HOSTED_VECTORS) += vectors.o
 ifeq ($(CONFIG_DRM)$(CONFIG_TRACING),yy)
 obj-y += drm_trace.o
 obj-$(CONFIG_HOSTED_TEST_MEMORY) += drm_trace_test.o
@@ -72,16 +73,21 @@ obj-$(CONFIG_UPROBES) += uprobes.o uprobes_$(cpu).o
 obj-$(CONFIG_HOSTED_X86_64) += syscall_x86_64.o
 obj-$(CONFIG_HOSTED_DOOR) += door.o door_$(cpu).o inside_$(cpu).o
 obj-$(CONFIG_HOSTED_ARM64) += cpu_arm64.o abi_arm64.o
+ifdef CONFIG_HOSTED_VECTORS
+obj-$(CONFIG_HOSTED_ARM64) += vectors_arm64.o
+endif
 
 ifdef CONFIG_HOSTED_X86_64
+obj-y += cpu_x86_64.o
 obj-$(CONFIG_PROC_FS) += capflags.o
 obj-$(CONFIG_UPROBES) += instructions_x86_64.o
 
 # The names /proc/cpuinfo gives the processor's features are x86's: its own script makes them
-# from its own list, in the pinned kernel, as x86's build does. Both files take the list's
+# from its own list, in the pinned kernel, as x86's build does. All three files take the list's
 # numbers (NCAPINTS and the features) from that list.
 x86 := $(srctree)/arch/x86
 CFLAGS_cpuinfo_x86_64.o := -include $(x86)/include/asm/cpufeatures.h
+CFLAGS_cpu_x86_64.o := -include $(x86)/include/asm/cpufeatures.h
 CFLAGS_capflags.o := -include $(x86)/include/asm/cpufeatures.h
 
 quiet_cmd_mkcapflags = MKCAP   $@
