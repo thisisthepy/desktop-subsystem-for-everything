@@ -6,15 +6,18 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use dsw_nt::settings::{wide, Settings, EXPANDING_TEXT, LONG_NUMBER, NUMBER, TEXT};
+use dsw_nt::settings::{wide, Settings, BYTES, EXPANDING_TEXT, LONG_NUMBER, NUMBER, TEXT};
 use roxmltree::Node;
 
 use super::chosen::below;
 use super::says::{number, with_folders};
+use crate::rights::of_text;
 
 /// Those who may write to a channel and read it, where a part says nothing of its own: of programs, and of the system.
 const OF_PROGRAMS: &str = "O:BAG:SYD:(A;;0x2;;;S-1-15-2-1)(A;;0x2;;;S-1-15-3-1024-3153509613-960666767-3724611135-2725662640-12138253-543910227-1950414635-4190290187)(A;;0xf0007;;;SY)(A;;0x7;;;BA)(A;;0x7;;;SO)(A;;0x3;;;IU)(A;;0x3;;;SU)(A;;0x3;;;S-1-5-3)(A;;0x3;;;S-1-5-33)(A;;0x1;;;S-1-5-32-573)";
 const OF_THE_SYSTEM: &str = "O:BAG:SYD:(A;;0xf0007;;;SY)(A;;0x7;;;BA)(A;;0x3;;;BO)(A;;0x5;;;SO)(A;;0x1;;;IU)(A;;0x3;;;SU)(A;;0x1;;;S-1-5-3)(A;;0x2;;;S-1-5-33)(A;;0x1;;;S-1-5-32-573)";
+
+const AT_A_START: &str = r"ControlSet001\Control\WMI\Autologger\EventLog-";
 
 /// The kinds of a channel, of which the first two are always written down, and the logs that these go to at a start.
 const KINDS: [&str; 4] = ["Admin", "Operational", "Analytic", "Debug"];
@@ -143,13 +146,99 @@ pub fn publishers(root: Node) -> Vec<Publisher> {
     all.filter_map(one).collect()
 }
 
+/// The logs that were there before publishers were, and how long each is until its oldest events go.
+const OLD_LOGS: [&str; 4] = ["Application", "Security", "System", "HardwareEvents"];
+const LONGEST: u32 = 20 << 20;
+
+/// Puts the old logs into the settings of a system, with those of `all` that write to them: whoever reads events there
+/// looks for the publisher below its log.
+fn put_old(all: &BTreeMap<String, Publisher>, system: &mut Settings) {
+    let logs = system.key(r"ControlSet001\Services\EventLog");
+    for log in OLD_LOGS {
+        let key = logs.key(log);
+        let file = format!(r"%SystemRoot%\system32\winevt\Logs\{log}.evtx");
+        key.set("File", EXPANDING_TEXT, wide(&file));
+        key.number("MaxSize", LONGEST);
+        key.number("Retention", 0);
+        for one in all.values() {
+            let mut channels = one.channels.iter();
+            if !channels.any(|to| to.own.is_none() && to.name.eq_ignore_ascii_case(log)) {
+                continue;
+            }
+            let key = key.key(&one.name);
+            key.text("ProviderGuid", &one.guid);
+            let file = one
+                .files
+                .iter()
+                .find(|(name, _)| *name == "MessageFileName");
+            if let Some((_, file)) = file {
+                key.set("EventMessageFile", EXPANDING_TEXT, wide(file));
+            }
+        }
+    }
+}
+
+/// How the two logs are written that events go to as they happen: by a session that is there from the start. Its name is
+/// the log's, and its number is made of that, the same on every computer.
+struct Session {
+    log: &'static str,
+    guid: &'static str,
+    most: u32,
+    mode: u32,
+    /// Who may write to it: whoever may write to the log. And the system and the service of the events may do all.
+    access: &'static str,
+}
+
+const SESSIONS: [Session; 2] = [
+    Session {
+        log: LOGS[0],
+        guid: "c4a0a2bc-c743-5810-8ad4-2655a8ca2744",
+        most: 64,
+        mode: 0x1900_0180,
+        access: "O:BAG:BAD:(A;;0x200;;;S-1-15-2-1)(A;;0x200;;;S-1-15-3-1024-3153509613-960666767-3724611135-2725662640-12138253-543910227-1950414635-4190290187)(A;;0x200;;;SY)(A;;0x200;;;BA)(A;;0x200;;;SO)(A;;0x200;;;IU)(A;;0x200;;;SU)(A;;0x200;;;S-1-5-3)(A;;0x200;;;S-1-5-33)(A;;0xffff;;;SY)(A;;0xff7f;;;BA)(A;;0xffff;;;S-1-5-80-880578595-1860270145-482643319-2788375705-1540778122)",
+    },
+    Session {
+        log: LOGS[1],
+        guid: "d2112be4-cd15-5a9c-e38f-080a207e08d5",
+        most: 16,
+        mode: 0x9800_0180,
+        access: "O:BAG:BAD:(A;;0x200;;;SY)(A;;0x200;;;BA)(A;;0x200;;;BO)(A;;0x200;;;SU)(A;;0x200;;;S-1-5-33)(A;;0xffff;;;SY)(A;;0xff7f;;;BA)(A;;0xffff;;;S-1-5-80-880578595-1860270145-482643319-2788375705-1540778122)",
+    },
+];
+
+/// Puts the sessions into the settings of a system. Without them the service of the events has nothing to read from.
+fn put_sessions(system: &mut Settings) {
+    for one in &SESSIONS {
+        let key = system.key(&format!(r"{AT_A_START}{}", one.log));
+        for (name, number) in [
+            ("Start", 1),
+            ("BufferSize", 64),
+            ("MinimumBuffers", 0),
+            ("MaximumBuffers", one.most),
+            ("FlushTimer", 1),
+            ("LogFileMode", one.mode),
+            ("ClockType", 2),
+        ] {
+            key.number(name, number);
+        }
+        key.text("Guid", &format!("{{{}}}", one.guid));
+        key.text("OwningChannel", one.log);
+        // Only Windows makes rights of the words for them.
+        if let Ok(access) = of_text(one.access) {
+            let all = system.key(r"ControlSet001\Control\WMI\Security");
+            all.set(one.guid, BYTES, access);
+        }
+    }
+}
+
 /// Puts all publishers of a system, by their numbers, into its settings and into those of its programs.
 pub fn put(all: Vec<Publisher>, system: &mut Settings, software: &mut Settings) {
     const EVENTS: &str = r"Microsoft\Windows\CurrentVersion\WINEVT";
-    const AT_A_START: &str = r"ControlSet001\Control\WMI\Autologger\EventLog-";
     let all: BTreeMap<String, Publisher> = (all.into_iter())
         .map(|one| (one.guid.clone(), one))
         .collect();
+    put_old(&all, system);
+    put_sessions(system);
     // Which log each channel goes to when it is on and is written down. One may be another publisher's.
     let mut logs: HashMap<String, Option<u32>> = HashMap::new();
     for (index, name) in LOGS[..2].iter().enumerate() {
@@ -290,5 +379,22 @@ mod tests {
         assert_eq!(log("System"), Some(1 << 62));
         assert_eq!(log("Application"), Some(1 << 61));
         assert!(events.at(r"Publishers\{cd}\ChannelReferences").is_none());
+        let session = system.at(&format!("{AT_A_START}System")).unwrap();
+        assert_eq!(session.value("Start"), Some(&word(1)));
+        assert_eq!(
+            session.value("OwningChannel"),
+            Some(&(TEXT, wide("System")))
+        );
+        let access = system.at(r"ControlSet001\Control\WMI\Security");
+        let access = access.and_then(|all| all.value(SESSIONS[1].guid));
+        assert_eq!(access.is_some(), cfg!(windows));
+        let old = system.at(r"ControlSet001\Services\EventLog").unwrap();
+        let log = old.at("System").unwrap();
+        assert_eq!(log.value("MaxSize"), Some(&word(0x140_0000)));
+        let one = log.at("One").unwrap();
+        assert_eq!(one.value("ProviderGuid"), Some(&(TEXT, wide("{ab}"))));
+        let file = (EXPANDING_TEXT, wide("m"));
+        assert_eq!(one.value("EventMessageFile"), Some(&file));
+        assert!(log.at("Two").is_none() && old.at(r"Application\One").is_none());
     }
 }

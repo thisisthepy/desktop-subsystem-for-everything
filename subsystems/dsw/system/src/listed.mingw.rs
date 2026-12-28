@@ -779,11 +779,12 @@ fn is_another(why: &io::Error) -> bool {
 #[cfg(test)]
 pub(crate) fn unread(table: &Table, system: &Path, given: &Path) -> Vec<String> {
     let files = (0..table.count()).filter(|one| !table.node(*one).is_folder);
-    let wrong = files.filter_map(|one| {
+    let files: Vec<Which> = files.collect();
+    let wrong = each(&files, |one| {
         let held = Held::new(system.to_owned(), given.to_owned());
-        Some(held.file(table, one).err()?.to_string())
+        Ok(held.file(table, *one).err().map(|why| why.to_string()))
     });
-    wrong.collect()
+    wrong.unwrap().into_iter().flatten().collect()
 }
 
 impl Held {
@@ -1069,6 +1070,22 @@ mod tests {
         fs::remove_dir_all(system).unwrap();
     }
 
+    #[test]
+    #[ignore = "opens every file of this computer's system"]
+    fn w_fr8_every_file_is_the_one_that_the_list_of_its_folder_tells_of() {
+        let system = crate::facts().windows.unwrap().folder;
+        let listed = list(&system, &FOLDERS, None).unwrap();
+        let form = Form {
+            sectors: 1 << 31,
+            ..form()
+        };
+        let table = Table::new(listed.tree, form).unwrap();
+        let begun = Instant::now();
+        let wrong = unread(&table, &system, Path::new(""));
+        println!("all were opened in {:?}", begun.elapsed());
+        assert_eq!(wrong, [""; 0]);
+    }
+
     /// Every folder where a system keeps what is its computer's or its users', on the computer that this runs on.
     #[test]
     #[ignore = "looks through all of this computer's system"]
@@ -1122,8 +1139,6 @@ mod tests {
             ..form()
         };
         let table = Table::new(listed.tree, form).unwrap();
-        // What a list of a folder says of each is what the file says that is opened for the guest.
-        assert_eq!(unread(&table, &system, Path::new("")), [""; 0]);
         let (mut count, mut wrong) = (0, Vec::new());
         let mut inside: HashMap<&str, usize> = HashMap::new();
         for which in 0..table.count() {

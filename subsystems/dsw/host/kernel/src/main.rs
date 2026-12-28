@@ -29,6 +29,10 @@
 //!                          `--touches Function+0x10~0x40` has it say every address that the kernel reads or
 //!                          writes in that stretch of the function and what was there, but for what handles an interrupt meanwhile and what the
 //!                          stretch calls, until it leaves the stretch. Both are places of instructions
+//!                          `--until <program>[:<time>]` has it stand still as a program of that name comes,
+//!                          such as `csrss.exe:3` for the third one, and `--until-end <program>` just before
+//!                          the first one of that name ends. It then says of each program that comes and of whoever
+//!                          ends one, and with `--inside <program>`, as with `--for`, where that one's threads are
 //!                          `--no-disk` starts it without its system disk. `--threads` has it say at the end where
 //!                          every thread of the kernel is and what it waits for
 //! dsw-kernel --call <library> <function> [<number>]...
@@ -46,6 +50,8 @@
 
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 mod devices;
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+mod heard;
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 mod inside;
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
@@ -77,7 +83,7 @@ const MEMORY: u64 = 2048;
 
 const USAGE: &str = "usage: dsw-kernel [--system <folder> | --settings <image>] --symbols <file> [--memory <MiB>] \
     [--options <words>] [--for <seconds>] [--show <place>[:<structure>]]... [--trace <depth> [--from <function>[#<time>]]] \
-    [--no-disk] [--again] [--threads] [--inside <program>]... [--names <folder>] [--touches <function>+<begin>~<end>[#<time>]] [--add <place>:<structure>.<field>]... [--word <place>=<value>]... [--mark <place>:<structure>[-<field>,...]]... [--reads <place>:<structure>]... | dsw-kernel [--system <folder>] --call <library> <function> [<number>]... | \
+    [--no-disk] [--again] [--threads] [--until <program>[:<time>]] [--until-end <program>] [--inside <program>]... [--names <folder>] [--touches <function>+<begin>~<end>[#<time>]] [--add <place>:<structure>.<field>]... [--word <place>=<value>]... [--mark <place>:<structure>[-<field>,...]]... [--reads <place>:<structure>]... | dsw-kernel [--system <folder>] --call <library> <function> [<number>]... | \
     dsw-kernel [--system <folder>] --about";
 
 /// What the words ask for.
@@ -99,6 +105,8 @@ struct Asked {
     again: bool,
     inside: Vec<String>,
     names: Option<PathBuf>,
+    until: Option<String>,
+    until_end: Option<String>,
     threads: bool,
     add: Vec<String>,
     word: Vec<String>,
@@ -134,6 +142,8 @@ fn read(words: &[String]) -> Option<Asked> {
             "--no-disk" => asked.no_disk = true,
             "--again" => asked.again = true,
             "--inside" => asked.inside.push(words.next()?.clone()),
+            "--until" => asked.until = Some(words.next()?.clone()),
+            "--until-end" => asked.until_end = Some(words.next()?.clone()),
             "--names" => asked.names = Some(words.next()?.into()),
             "--threads" => asked.threads = true,
             "--touches" => {
@@ -433,6 +443,19 @@ fn run(
         }
         goes_on
     };
+    let until = heard::Until {
+        comes: match &asked.until {
+            Some(said) => Some(heard::Until::comes(said).ok_or(USAGE)?),
+            None => None,
+        },
+        ends: asked.until_end.clone(),
+    };
+    let mut heard = match until.is_never() || symbols.is_empty() {
+        true => None,
+        false => Some(heard::Heard::new(&until, ready, symbols, memory)?),
+    };
+    let addresses = heard.as_ref().map(heard::Heard::addresses);
+    let mut hears = |standing: &_| heard.as_mut().is_none_or(|heard| heard.at(standing));
     let mut begins = |stopper: Option<_>| match stopper {
         Some(stopper) => stop_when_asked(stopper, asked.seconds, says.clone()),
         None => println!("on this host the run cannot be stopped from outside"),
@@ -479,6 +502,7 @@ fn run(
         within: within.map(|(end, touched)| (end, touched as _)),
         before: asked.from.as_ref().map_or(0, |(_, time)| time - 1),
         looks: (!stretches.is_empty()).then_some((stretches, &mut touched)),
+        heard: addresses.map(|addresses| (addresses, &mut hears as _)),
     });
     let used = disk.map(used::Used::new);
     let disk = used.as_ref().map(|used| used as &dyn Disk);
@@ -603,6 +627,9 @@ mod tests {
         let asked = read(&words("--symbols k.pdb --inside a.exe --names n")).unwrap();
         assert_eq!(asked.inside, ["a.exe"]);
         assert_eq!(asked.names, Some("n".into()));
+        let asked = read(&words("--symbols k.pdb --until a.exe:2 --until-end b.exe")).unwrap();
+        assert_eq!(asked.until.as_deref(), Some("a.exe:2"));
+        assert_eq!(asked.until_end.as_deref(), Some("b.exe"));
         let asked = read(&words("--symbols k.pdb --reads handed:_B")).unwrap();
         assert_eq!(asked.reads, ["handed:_B"]);
         for wrong in [

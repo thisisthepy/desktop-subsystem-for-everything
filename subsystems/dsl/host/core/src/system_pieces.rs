@@ -333,7 +333,7 @@ impl Way {
         let mut first: BTreeSet<u64> = self.list.first.iter().copied().collect();
         // Those are not among what a start reads, which `alone` is there to find out.
         if !self.alone {
-            let features = Features::open(self.list.features.as_slice().to_vec())?;
+            let features = Features::open(self.list.features.to_vec())?;
             for feature in 0..features.count() {
                 let feature = features.get(feature)?;
                 if feature.name == TIME_ZONES {

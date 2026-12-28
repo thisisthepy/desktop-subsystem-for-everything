@@ -24,11 +24,14 @@ pub const SYSTEM: &str = r"Windows\System32\config\SYSTEM";
 /// What a file of settings has two of beside it, for what changed and is not in the file yet.
 pub const LOGS: [&str; 2] = [".LOG1", ".LOG2"];
 
+/// Those of the programs.
+const PROGRAMS: &str = r"Windows\System32\config\SOFTWARE";
+
 /// The files of settings: where each is in the guest, by which name whoever has them knows them, and whether a new system
 /// has nothing in it.
 const SETTINGS: [(&str, &str, bool); 9] = [
     (SYSTEM, "system", false),
-    (r"Windows\System32\config\SOFTWARE", "software", false),
+    (PROGRAMS, "software", false),
     (r"Windows\System32\config\DEFAULT", "default", false),
     (r"Windows\System32\config\DRIVERS", "drivers", false),
     (r"Windows\System32\config\SAM", "sam", true),
@@ -119,6 +122,7 @@ fn settings(files: &dyn Files, says: Says<'_>) -> Result<Vec<(String, Vec<u8>)>,
                 continue;
             }
             Some(file) if path == SYSTEM => dsw_nt::disk::for_a_start(&file)?,
+            Some(file) if path == PROGRAMS => dsw_nt::disk::programs_for_a_start(&file)?,
             Some(file) => file,
         };
         // A kernel that finds something wrong stops, and says no more than a number.

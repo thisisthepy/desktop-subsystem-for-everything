@@ -42,6 +42,8 @@ pub struct Says {
     pub file: File,
     key: String,
     values: Vec<(String, Value, Goes)>,
+    /// A value of another key that belongs to it: the key, the name and the value.
+    pub above: Option<(String, String, Value)>,
     /// Who may do what with the key, as the part says it (SDDL).
     rights: Option<String>,
     /// It adds to what others set, whichever part these are of. So it has its turn when all of them had theirs.
@@ -69,6 +71,7 @@ impl Says {
             values: values
                 .map(|(name, value)| (name, value, Goes::Instead))
                 .collect(),
+            above: None,
             rights: None,
             is_last: false,
         }
@@ -76,6 +79,9 @@ impl Says {
 
     /// Puts it into `settings`. The rights stay the text that they are until all parts had their turn.
     pub fn put(self, settings: &mut Settings) {
+        if let Some((key, name, (kind, bytes))) = self.above {
+            settings.key(&key).set(&name, kind, bytes);
+        }
         let key = settings.key(&self.key);
         if let Some(rights) = self.rights {
             key.rights = Some(rights.into_bytes().into());
@@ -319,6 +325,7 @@ impl All {
             file,
             key,
             values: Vec::new(),
+            above: None,
             rights: None,
             is_last: false,
         });
@@ -530,7 +537,9 @@ impl All {
             ("RequiredPrivileges", "requiredPrivileges"),
         ] {
             if let Some(said) = read(from) {
-                put(name, Some(texts(said.split(',').map(str::trim))));
+                // An empty one would end the list for whoever reads it.
+                let all = said.split(',').map(str::trim);
+                put(name, Some(texts(all.filter(|one| !one.is_empty()))));
             }
         }
         if let Some(said) = read("tag") {
@@ -982,7 +991,7 @@ mod tests {
     fn w_fr4_a_service_is_kept_as_the_system_keeps_it() {
         let told = r#"<assembly><memberships><categoryMembership><categoryInstance>
             <serviceData name="Own" displayName="@own,-1" errorControl="critical" start="delayedAuto"
-                type="win32ShareProcess" imagePath="%SystemRoot%\own.exe" dependOnService="A, B"
+                type="win32ShareProcess" imagePath="%SystemRoot%\own.exe" dependOnService="A, B,"
                 sidType="restricted" launchProtected="windowsLight">
                 <failureActions resetPeriod="86400"><actions>
                     <action delay="120000" type="restartService"/>

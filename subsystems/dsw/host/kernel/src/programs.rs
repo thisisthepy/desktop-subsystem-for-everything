@@ -173,20 +173,25 @@ fn word_bytes(memory: &Pool, tables: u64, at: u64) -> String {
     })
 }
 
-/// What is at `at` for whoever has the tables at `tables`: a file of the program that they are of, or only the program.
-pub fn place(all: &[Program], tables: u64, at: u64) -> Option<String> {
-    /// The addresses that a program can have.
-    const PROGRAMS: u64 = 1 << 47;
+/// The program whose tables are at `tables`, one of its two.
+pub fn of_tables(all: &[Program], tables: u64) -> Option<&Program> {
     /// What of the register is where the tables are.
     const WHERE: u64 = 0x000F_FFFF_FFFF_F000;
-    if at >= PROGRAMS {
-        return None;
-    }
     let is_its = |one: &&Program| {
         let mut own = one.tables.iter().filter(|own| **own & WHERE != 0);
         own.any(|own| own & WHERE == tables & WHERE)
     };
-    let one = all.iter().find(is_its)?;
+    all.iter().find(is_its)
+}
+
+/// What is at `at` for whoever has the tables at `tables`: a file of the program that they are of, or only the program.
+pub fn place(all: &[Program], tables: u64, at: u64) -> Option<String> {
+    /// The addresses that a program can have.
+    const PROGRAMS: u64 = 1 << 47;
+    if at >= PROGRAMS {
+        return None;
+    }
+    let one = of_tables(all, tables)?;
     let file = (one.files.iter()).find(|(base, len, _)| (*base..base + len).contains(&at));
     Some(match file {
         Some((base, _, name)) => format!("{at:#x}, {name}+{:#x} in {}", at - base, one.name),
