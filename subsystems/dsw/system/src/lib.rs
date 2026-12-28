@@ -193,8 +193,13 @@ pub fn ready(says: &(dyn Fn(&str) + Sync)) -> Result<bool, String> {
 pub fn unread() -> Result<parts::unread::Unread, String> {
     match source::choose(&facts())? {
         source::Source::Host {
-            folder, edition, ..
-        } => parts::made::unread(&parts::Installed(folder), &edition, &|_| {}),
+            folder,
+            release,
+            edition,
+        } => {
+            let installed = parts::Installed(folder);
+            parts::made::unread(&installed, &edition, release.build, &|_| {})
+        }
         source::Source::Image { why } => {
             Err(format!("this computer's own files cannot be used: {why}"))
         }

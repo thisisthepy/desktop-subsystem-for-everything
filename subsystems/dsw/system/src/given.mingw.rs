@@ -143,9 +143,9 @@ pub fn put(files: &[(String, Vec<u8>)], folder: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// The rights that `text` says (SDDL).
+/// The rights that `text` says (SDDL). This computer reads it, and takes its own accounts where it means the system's.
 fn rights(text: &str) -> io::Result<Option<Rights>> {
-    Ok(Rights::read(&of_text(text)?))
+    Ok(Rights::read(&of_text(text)?).map(Rights::without_accounts))
 }
 
 /// The tree, and where in it everything is.
@@ -309,6 +309,8 @@ mod tests {
     #[test]
     fn w_fr8_a_disk_gets_the_folders_and_the_settings_of_a_new_system() {
         let own = rights("O:SYG:SYD:P(A;OICI;FA;;;SY)").unwrap().unwrap();
+        let guest = rights("O:LAG:SYD:P(D;OICI;FA;;;LG)(A;OICI;FA;;;SY)").unwrap();
+        assert_eq!(guest.as_ref(), Some(&own));
         let folder = |id| Node {
             is_folder: true,
             id,

@@ -39,7 +39,8 @@ pub use crate::parts::places::FOLDERS;
 const PARTS: &str = "WinSxS";
 
 /// What in them is this computer's and its users', and no guest is given: the settings, the journals and what was done.
-const OF_THIS_COMPUTER: [&str; 15] = [
+const OF_THIS_COMPUTER: [&str; 16] = [
+    r"system32\appmgmt",
     r"system32\catroot2",
     r"system32\config",
     r"system32\logfiles",
@@ -1090,7 +1091,8 @@ mod tests {
     #[test]
     #[ignore = "looks through all of this computer's system"]
     fn w_fr8_nothing_of_this_computer_and_its_users_is_the_guests() {
-        const ITS: [&str; 24] = [
+        const ITS: [&str; 25] = [
+            r"System32\appmgmt",
             r"System32\config",
             r"SysWOW64\config",
             r"System32\LogFiles",
@@ -1133,6 +1135,10 @@ mod tests {
             let read = Rights::read(rights).unwrap();
             assert_eq!(read.clone().without_accounts(), read);
         }
+        // Folders of a user are called by the user's number, which has the computer's in it.
+        let names = listed.tree.names.iter().map(|one| one.name.to_string());
+        let of_users = names.filter(|name| name.contains("S-1-5-21-"));
+        assert_eq!(of_users.count(), 0);
         // The files are more than the volume of the other tests has room for.
         let form = Form {
             sectors: 1 << 31,

@@ -111,6 +111,19 @@ fn joined(first: &[u8], second: &[u8]) -> Vec<u8> {
     [&first[..first.len().saturating_sub(2)], second].concat()
 }
 
+/// What `one` says as `name`, whichever words the name is of.
+fn said_of<'a>(one: Node<'a, '_>, name: &str) -> Option<&'a str> {
+    one.attributes()
+        .find(|it| it.name() == name)
+        .map(|it| it.value())
+}
+
+/// What something that can be set is kept as.
+fn name_of<'a>(one: Node<'a, '_>) -> &'a str {
+    let name = said_of(one, "legacyName").or_else(|| said_of(one, "name"));
+    name.unwrap_or_default()
+}
+
 /// The file and the key that `path` is in the guest, for a part for programs of 32 bits when `is_short`. `None`
 /// for what is a user's, and for what is in a file of its own.
 fn key(path: &str, is_short: bool) -> Option<(File, String)> {
@@ -399,13 +412,8 @@ impl All {
                 continue;
             };
             self.key(place);
-            if let Some(says) = self.says.last_mut() {
-                let said = below(one, "securityDescriptor").next();
-                let said = said.and_then(|said| rights.get(said.attribute("name")?));
-                // What says so by a word has what the key above gives, as one that nothing is said of.
-                let said = said.filter(|said| !said.eq_ignore_ascii_case("(inherit)"));
-                says.rights = said.map(|said| (*said).to_owned());
-            }
+            let said = below(one, "securityDescriptor").next();
+            self.guard(said.and_then(|said| rights.get(said.attribute("name")?)));
             for has in below(one, "registryValue") {
                 let read = |name: &str| has.attribute(name).unwrap_or_default();
                 let goes = match read("operationHint") {
@@ -434,66 +442,110 @@ impl All {
         }
     }
 
-    /// What can be set, each with the key it is kept in and what it is when nobody set it.
-    fn defaults(&mut self, node: Node, is_short: bool) {
+    /// What can be set, each with the key it is kept in and what it is when nobody set it. One that is of a type with
+    /// things of its own in it is a key, with these as its values. Some only say that a key is there with whatever is in it.
+    /// `rights` are by their names, and what can be set may name those of its key.
+    fn defaults(&mut self, node: Node, is_short: bool, rights: &HashMap<&str, &str>) {
         // Lists have their values apart from what says where they are kept.
         let lists: HashMap<&str, Node> = below(node, "metadata")
             .flat_map(|one| below(one, "elements"))
             .flat_map(|one| one.children().filter(Node::is_element))
             .map(|one| (one.tag_name().name(), one))
             .collect();
+        let types: HashMap<&str, Node> = node
+            .descendants()
+            .filter(|one| one.tag_name().name() == "complexType")
+            .filter_map(|one| Some((one.attribute("name")?, one)))
+            .collect();
         for one in node
             .descendants()
             .filter(|one| one.tag_name().name() == "element")
         {
-            let read = |name: &str| {
-                let mut all = one.attributes().filter(|it| it.name() == name);
-                all.next().map(|it| it.value())
-            };
+            let read = |name: &str| said_of(one, name);
             // `regkey('HKEY_LOCAL_MACHINE\...')`
-            let kept = read("handler").and_then(|kept| kept.trim().strip_prefix("regkey"));
-            let path = kept.and_then(|kept| kept.trim().strip_prefix('(')?.strip_suffix(')'));
+            let kept = read("handler").map(str::trim);
+            let whole = kept.and_then(|kept| kept.strip_prefix("regtree"));
+            let path = whole.or(kept.and_then(|kept| kept.strip_prefix("regkey")));
+            let path = path.and_then(|kept| kept.trim().strip_prefix('(')?.strip_suffix(')'));
             let Some(path) = path.map(|path| path.trim().trim_matches(['\'', '"'])) else {
                 continue;
             };
             let Some(place) = key(path, is_short) else {
                 continue;
             };
+            let own = read("accessControl").and_then(|name| rights.get(name));
             if let Some(list) = read("name").and_then(|name| lists.get(name)) {
                 self.list(place, list);
+                self.guard(own);
+                continue;
+            }
+            if whole.is_some() {
+                self.key(place);
+                self.guard(own);
+                continue;
+            }
+            // `<element type='app:AType'>`, or the type itself in it.
+            let kind = read("type").map(|kind| kind.rsplit(':').next().unwrap_or(kind));
+            let kind = kind.and_then(|kind| types.get(kind).copied());
+            let kind = kind.or_else(|| below(one, "complexType").next());
+            let inside = kind.into_iter().flat_map(|kind| kind.descendants());
+            let mut inside = inside
+                .filter(|one| one.tag_name().name() == "element")
+                .filter(|one| said_of(*one, "default").is_some())
+                .peekable();
+            if inside.peek().is_some() {
+                let (file, above) = place;
+                self.key((file, format!(r"{above}\{}", name_of(one))));
+                self.guard(own);
+                inside.for_each(|one| self.unset(one, is_short));
                 continue;
             }
             self.key(place);
-            let Some(said) = read("default") else {
-                continue;
-            };
-            let name = read("legacyName").or_else(|| read("name"));
-            let kind = read("legacyType").unwrap_or(match read("type") {
-                Some("xsd:string") => "REG_SZ",
-                Some("wcm:multiString") => "REG_MULTI_SZ",
-                Some("xsd:hexBinary") => "REG_BINARY",
-                Some("xsd:long" | "xsd:unsignedLong") => "REG_QWORD",
-                _ => "REG_DWORD",
-            });
-            let value = match (kind, said) {
-                ("REG_MULTI_SZ", list) => {
-                    let list: Vec<String> = list
-                        .split_whitespace()
-                        .map(|one| with_places(&unwritten(one)))
-                        .collect();
-                    Some(texts(list.iter().map(|one| &**one)))
-                }
-                ("REG_DWORD", "true") => Some(word(1)),
-                ("REG_DWORD", "false") => Some(word(0)),
-                ("REG_QWORD", said) => {
-                    number(said).map(|number| (LONG_NUMBER, number.to_le_bytes().to_vec()))
-                }
-                // What stands for a folder is put there by who sets it, but in a text that is itself to be read so.
-                ("REG_SZ", said) => value(kind, &with_places(said), is_short),
-                (kind, said) => value(kind, said, is_short),
-            };
-            self.put(name.unwrap_or_default(), value, Goes::Instead);
+            self.guard(own);
+            self.unset(one, is_short);
         }
+    }
+
+    /// Gives the key that was put last the rights in `said`.
+    fn guard(&mut self, said: Option<&&str>) {
+        // What says so by a word has what the key above gives, as one that nothing is said of.
+        let said = said.filter(|said| !said.eq_ignore_ascii_case("(inherit)"));
+        if let Some(says) = self.says.last_mut() {
+            says.rights = said.map(|said| (*said).to_owned());
+        }
+    }
+
+    /// What `one` that can be set is when nobody set it, if it says so.
+    fn unset(&mut self, one: Node, is_short: bool) {
+        let read = |name: &str| said_of(one, name);
+        let Some(said) = read("default") else {
+            return;
+        };
+        let kind = read("legacyType").unwrap_or(match read("type") {
+            Some("xsd:string") => "REG_SZ",
+            Some("wcm:multiString") => "REG_MULTI_SZ",
+            Some("xsd:hexBinary") => "REG_BINARY",
+            Some("xsd:long" | "xsd:unsignedLong") => "REG_QWORD",
+            _ => "REG_DWORD",
+        });
+        let value = match (kind, said) {
+            ("REG_MULTI_SZ", list) => {
+                let list: Vec<String> = list
+                    .split_whitespace()
+                    .map(|one| with_places(&unwritten(one)))
+                    .collect();
+                Some(texts(list.iter().map(|one| &**one)))
+            }
+            ("REG_DWORD", "true") => Some(word(1)),
+            ("REG_DWORD", "false") => Some(word(0)),
+            ("REG_QWORD", said) => {
+                number(said).map(|number| (LONG_NUMBER, number.to_le_bytes().to_vec()))
+            }
+            // What stands for a folder is put there by who sets it, but in a text that is itself to be read so.
+            ("REG_SZ", said) => value(kind, &with_places(said), is_short),
+            (kind, said) => value(kind, said, is_short),
+        };
+        self.put(name_of(one), value, Goes::Instead);
     }
 
     fn service(&mut self, node: Node, rights: &HashMap<&str, &str>) {
@@ -768,7 +820,7 @@ pub fn says(root: Node, is_short: bool) -> (Vec<Says>, usize) {
     let rights: HashMap<&str, &str> = rights.collect();
     // What is set outright comes last: it is what holds.
     for node in below(root, "configuration") {
-        all.defaults(node, is_short);
+        all.defaults(node, is_short, &rights);
     }
     for node in below(root, "memberships") {
         let services = node.descendants();
@@ -910,6 +962,42 @@ mod tests {
         let base = (BYTES, vec![1, 0, 0, 0, 2, 0, 0, 0]);
         assert_eq!(order.value("Base"), Some(&base));
         assert_eq!(order.value("Pointer Port"), Some(&(BYTES, vec![0])));
+    }
+
+    #[test]
+    fn w_fr4_what_is_set_of_a_type_is_a_key_with_what_is_in_the_type() {
+        let told = r#"<assembly xmlns:wcm="w"><configuration><schema>
+            <complexType name="OneType"><sequence><element default="0aFF" name="Blob" type="xsd:hexBinary"/>
+                <element name="Unset" type="xsd:string"/></sequence></complexType>
+            <element name="One" type="app:OneType" wcm:legacyName="4F65"
+                wcm:handler="regkey('HKEY_LOCAL_MACHINE\SOFTWARE\Certificates')" wcm:accessControl="Some"/>
+            <element name="Two" wcm:handler="regkey('HKEY_LOCAL_MACHINE\SOFTWARE\Certificates')">
+                <complexType><element default="true" name="On" type="xsd:boolean"/></complexType></element>
+            <element name="Asked" type="EmptyType" wcm:handler="regkey('HKEY_LOCAL_MACHINE\SOFTWARE\Lists')"/>
+            <complexType name="EmptyType"><element name="Path" type="xsd:string"/></complexType>
+            <element name="Whole" type="xsd:string" wcm:handler="regtree('HKLM\SOFTWARE\Whole\Of It')"/>
+            <element name="Set" default="1" type="xsd:int" wcm:accessControl="Some"
+                wcm:handler="regkey('HKEY_LOCAL_MACHINE\SOFTWARE\Set')"/>
+        </schema></configuration><trustInfo><securityDescriptorDefinition name="Some" sddl="D:P(A;;KA;;;SY)"/>
+        </trustInfo></assembly>"#;
+        let all = settings(told, false, File::Software);
+        let one = all.at(r"Certificates\4F65").unwrap();
+        assert_eq!(one.value("Blob"), Some(&(BYTES, vec![10, 255])));
+        assert_eq!(one.values.len(), 1);
+        let two = all.at(r"Certificates\Two").unwrap();
+        assert_eq!(two.value("On"), Some(&word(1)));
+        // What nobody set is not there.
+        assert!(all.at("Lists").unwrap().keys.is_empty());
+        let whole = all.at(r"Whole\Of It").unwrap();
+        assert!(whole.values.is_empty() && whole.keys.is_empty());
+        // Who may do what with the key is said with the value.
+        let rights = |key: &Settings| key.rights.as_deref().map(<[u8]>::to_vec);
+        for (key, has_some) in [(one, true), (two, false), (all.at("Set").unwrap(), true)] {
+            assert_eq!(
+                rights(key).as_deref(),
+                has_some.then_some(&b"D:P(A;;KA;;;SY)"[..])
+            );
+        }
     }
 
     #[test]

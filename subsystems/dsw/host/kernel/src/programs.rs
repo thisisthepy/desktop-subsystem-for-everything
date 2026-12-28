@@ -10,6 +10,7 @@ use crate::stopped::function;
 use crate::threads::listed;
 
 /// A program that runs or has just ended.
+#[cfg_attr(test, derive(Default))]
 pub struct Program {
     /// Where the kernel keeps what it has of it.
     pub at: u64,

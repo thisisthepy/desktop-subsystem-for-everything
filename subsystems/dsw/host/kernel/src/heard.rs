@@ -60,7 +60,9 @@ pub struct Heard<'a> {
     places: Vec<(u64, &'static str)>,
     /// Where a thread has its program.
     of: u64,
-    seen: HashSet<u64>,
+    /// Where the kernel has each program that came and is still there, with its number: a new one may be put where one was
+    /// that ended.
+    seen: HashSet<(u64, u64)>,
     came: u32,
     begun: Instant,
 }
@@ -114,7 +116,8 @@ impl<'a> Heard<'a> {
                 let read = |at| space::read(self.memory, standing.tables, at);
                 let of = read(first.wrapping_add(self.of));
                 let one = all.iter().find(|one| Some(one.at) == of);
-                let Some(one) = one.filter(|one| self.seen.insert(one.at)) else {
+                let is_new = |one: &&Program| is_new(&mut self.seen, &all, one);
+                let Some(one) = one.filter(is_new) else {
                     return true;
                 };
                 let starter = named(&all, one.starter);
@@ -166,6 +169,12 @@ impl<'a> Heard<'a> {
     }
 }
 
+/// Whether `one` was not `seen` yet, which it is from now on. What is not in `all` any more is forgotten.
+fn is_new(seen: &mut HashSet<(u64, u64)>, all: &[Program], one: &Program) -> bool {
+    seen.retain(|(at, number)| (all.iter()).any(|one| (one.at, one.number) == (*at, *number)));
+    seen.insert((one.at, one.number))
+}
+
 fn called(one: &Program) -> String {
     format!("{} (number {})", one.name, one.number)
 }
@@ -192,5 +201,22 @@ mod tests {
         assert!(is_it("fontdrvhost.exe", "fontdrvhost.ex"));
         assert!(is_it("CSRSS.exe", "csrss.exe") && !is_it("smss.exe", "csrss.exe"));
         assert!(Until::default().is_never());
+    }
+
+    #[test]
+    fn w_fr1_a_program_that_is_put_where_another_one_ended_is_new() {
+        let one = |at, number| {
+            let mut one = Program::default();
+            (one.at, one.number) = (at, number);
+            one
+        };
+        let mut seen = HashSet::new();
+        let mut comes = |all: &[Program], one: &Program| is_new(&mut seen, all, one);
+        assert!(comes(&[one(1, 10)], &one(1, 10)));
+        assert!(!comes(&[one(1, 10)], &one(1, 10)));
+        let all = [one(1, 12), one(2, 11)];
+        assert!(comes(&all, &all[0]) && comes(&all, &all[1]) && !comes(&all, &all[0]));
+        // Its number may be that of the first again.
+        assert!(comes(&[one(1, 10)], &one(1, 10)));
     }
 }
