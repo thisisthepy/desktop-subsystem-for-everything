@@ -290,12 +290,60 @@ pub fn ran(_channel: &Channel, _thread: &Thread<'_>, _from: Option<Instant>) {
             _channel.did(work, more);
         }
         #[cfg(target_arch = "x86_64")]
-        for (kind, [times, cycles]) in dsx_syscall::host_calls::taken().into_iter().enumerate() {
+        for (kind, [times, cycles, lasted]) in
+            dsx_syscall::host_calls::taken().into_iter().enumerate()
+        {
             let [called, calling] = PLATFORM_CALLS[kind];
             _channel.did(called, times);
             _channel.did(calling, cycles);
+            match called {
+                Work::CalledRun => _channel.did(Work::LastedRun, lasted),
+                Work::CalledMap | Work::CalledTakeUp => {}
+                _ => _channel.did(Work::LastedOthers, lasted),
+            }
+        }
+        let [stood, looked] = STOOD.take();
+        for (works, [times, took]) in [
+            ([Work::Stood, Work::Standing], stood),
+            ([Work::StoodToLook, Work::StandingToLook], looked),
+        ] {
+            _channel.did(works[0], times);
+            _channel.did(works[1], took);
         }
     }
+}
+
+#[cfg(feature = "settle-dump")]
+thread_local! {
+    /// How often the calling thread waited for the process's memory outside of a pass, and how long, and the same
+    /// for what is only done to count.
+    static STOOD: Cell<[[u64; 2]; 2]> = const { Cell::new([[0; 2]; 2]) };
+}
+
+#[cfg(feature = "settle-dump")]
+fn stands<T>(which: usize, wait: impl FnOnce() -> T) -> T {
+    let began = Instant::now();
+    let held = wait();
+    let mut all = STOOD.get();
+    all[which][0] += 1;
+    all[which][1] += began.elapsed().as_nanos() as u64;
+    STOOD.set(all);
+    held
+}
+
+/// `wait`, which has the process's memory be left alone, and how long that took in a build that counts.
+#[inline]
+pub fn stood<T>(wait: impl FnOnce() -> T) -> T {
+    #[cfg(feature = "settle-dump")]
+    return stands(0, wait);
+    #[cfg(not(feature = "settle-dump"))]
+    wait()
+}
+
+/// As [`stood`], for what only a build that counts does.
+#[cfg(all(feature = "settle-dump", target_arch = "x86_64"))]
+pub fn stood_to_look<T>(wait: impl FnOnce() -> T) -> T {
+    stands(1, wait)
 }
 
 /// Where the calls of each kind are counted, in the order of `dsx_syscall::host_calls::Kind`.

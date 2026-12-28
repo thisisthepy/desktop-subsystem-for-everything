@@ -25,6 +25,7 @@ pub mod made;
 pub mod network;
 pub mod packed;
 pub mod places;
+pub mod policy;
 pub mod says;
 pub mod sockets;
 pub mod unread;

@@ -27,8 +27,8 @@ pub const KINDS: usize = 8;
 
 #[cfg(feature = "counts")]
 thread_local! {
-    static COST: [std::cell::Cell<[u64; 2]>; KINDS] =
-        const { [const { std::cell::Cell::new([0; 2]) }; KINDS] };
+    static COST: [std::cell::Cell<[u64; 3]>; KINDS] =
+        const { [const { std::cell::Cell::new([0; 3]) }; KINDS] };
 }
 
 #[cfg(feature = "counts")]
@@ -46,13 +46,14 @@ fn cycles() -> u64 {
 pub(crate) fn of<T>(_kind: Kind, work: impl FnOnce() -> T) -> T {
     #[cfg(feature = "counts")]
     {
-        let began = cycles();
+        let (began, since) = (cycles(), std::time::Instant::now());
         let done = work();
         let took = cycles().saturating_sub(began);
+        let lasted = since.elapsed().as_nanos() as u64;
         COST.with(|cost| {
             let one = &cost[_kind as usize];
-            let [times, all] = one.get();
-            one.set([times + 1, all + took]);
+            let [times, all, long] = one.get();
+            one.set([times + 1, all + took, long + lasted]);
         });
         done
     }
@@ -60,9 +61,10 @@ pub(crate) fn of<T>(_kind: Kind, work: impl FnOnce() -> T) -> T {
     work()
 }
 
-/// How often the calling thread made a call of each kind since it asked this before, and the cycles in them.
+/// How often the calling thread made a call of each kind since it asked this before, the cycles in them, and how
+/// long they lasted in nanoseconds: the thread waited for something in what the cycles do not come to.
 #[cfg(feature = "counts")]
-pub fn taken() -> [[u64; 2]; KINDS] {
+pub fn taken() -> [[u64; 3]; KINDS] {
     COST.with(|cost| std::array::from_fn(|kind| cost[kind].take()))
 }
 
@@ -76,7 +78,7 @@ mod tests {
         assert_eq!(of(Kind::Read, || 5), 5);
         of(Kind::Read, || ());
         of(Kind::Look, || ());
-        assert_eq!(taken().map(|[times, _]| times), [0, 2, 0, 0, 0, 0, 0, 1]);
-        assert_eq!(taken(), [[0; 2]; KINDS]);
+        assert_eq!(taken().map(|[times, ..]| times), [0, 2, 0, 0, 0, 0, 0, 1]);
+        assert_eq!(taken(), [[0; 3]; KINDS]);
     }
 }

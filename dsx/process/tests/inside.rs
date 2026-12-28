@@ -27,7 +27,11 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
-use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, GetCurrentProcess, OpenProcess, WaitForSingleObject,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
+};
 
 const HOST: &str = env!("CARGO_BIN_EXE_dsx-process-host");
 const CODE_AT: u64 = 0x40_0000;
@@ -1157,6 +1161,444 @@ fn event() -> OwnedHandle {
         let event = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
         assert!(!event.is_null());
         OwnedHandle::from_raw_handle(event as _)
+    }
+}
+
+/// The kernel gives back a page of its records while its code writes to the pages beside it in a compartment, and
+/// the piece they are all in is taken out of that process each time. Every write is there afterwards, for both.
+///
+/// The code writes the numbers from 4096 on, each to the next of 4096 places, and stops where a place does not have
+/// what it wrote there the last time.
+#[test]
+fn x_fr33_nothing_that_the_kernels_code_writes_is_lost_as_a_page_beside_it_goes() {
+    if !Compartment::available() {
+        eprintln!("skipped: this computer's hypervisor is off");
+        return;
+    }
+    const PLACES: u64 = 4096;
+    const ROUNDS: u32 = 4000;
+    let (code, data, len, room) = (VIEW, 2 * VIEW, 3 * VIEW, VIEW);
+    let (pool, window) = Pool::for_kernel_with_window(len, room, 32 * VIEW, 0, 1 << 20).unwrap();
+    let pool = Arc::new(pool);
+    pool.commit(0, len).unwrap();
+    pool.write(2 * PAGE, &[0x0F, 0x05]).unwrap();
+    let records = 10 * VIEW;
+    window.own(records, VIEW).unwrap();
+    window.commit(records, VIEW).unwrap();
+    let base = pool.address(0) as u64;
+    // The first page of the piece is what goes. The code writes behind it.
+    let places = pool
+        .address(len + room + records + PAGE)
+        .cast::<AtomicU64>();
+    // SAFETY: the piece is there as long as the window is, and all look at it as at atomics.
+    let place = |number: u64| unsafe { &*places.add((number % PLACES) as usize) };
+    for number in 0..PLACES {
+        place(number).store(number, Ordering::Relaxed);
+    }
+    let last = data + 0x4000;
+    // mov rcx, places; mov rdx, last; mov r8d, 4096
+    let mut kernel_code = vec![0x48, 0xB9];
+    kernel_code.extend((places as u64).to_le_bytes());
+    kernel_code.extend([0x48, 0xBA]);
+    kernel_code.extend((base + last).to_le_bytes());
+    kernel_code.extend([0x41, 0xB8, 0, 0x10, 0, 0]);
+    kernel_code.extend([
+        0x4C, 0x89, 0xC0, // again: mov rax, r8
+        0x25, 0xFF, 0x0F, 0, 0, // and eax, 4095
+        0x4C, 0x8D, 0x0C, 0xC1, // lea r9, [rcx + rax * 8]
+        0x49, 0x8B, 0x01, // mov rax, [r9]
+        0x4D, 0x8D, 0x90, 0, 0xF0, 0xFF, 0xFF, // lea r10, [r8 - 4096]
+        0x4C, 0x39, 0xD0, // cmp rax, r10
+        0x75, 0x0B, // jne lost
+        0x4D, 0x89, 0x01, // mov [r9], r8
+        0x4C, 0x89, 0x02, // mov [rdx], r8
+        0x49, 0xFF, 0xC0, // inc r8
+        0xEB, 0xDA, // jmp again
+        0x48, 0x89, 0x42, 0x10, // lost: mov [rdx + 16], rax
+        0x4C, 0x89, 0x42, 0x08, // mov [rdx + 8], r8
+        0xEB, 0xFE, // jmp $
+    ]);
+    pool.write(code, &kernel_code).unwrap();
+
+    let guests = Guests::new(HOST.into());
+    guests.begin(&pool);
+    assert!(guests.kernel_inside(&KernelPlace {
+        base,
+        len: pool.inside_len(),
+        code: code..code + PAGE,
+        constants: 0..0,
+    }));
+    let space = guests.open(0, 2).unwrap();
+    guests.map(space, CODE_AT, 1, 2 * PAGE, Access::READ_EXECUTE);
+    let thread = guests.thread_open(space).unwrap();
+    let entrance = Entrance {
+        stack: base + data + 0x2008,
+        door: base + data + 0x3000,
+        enter: base + code,
+    };
+    if !guests.enters(thread, entrance) {
+        eprintln!("skipped: this processor has too few addresses");
+        guests.close(space, false);
+        return;
+    }
+    let word = |at: u64| {
+        let mut bytes = [0; 8];
+        pool.read(at, &mut bytes).unwrap();
+        u64::from_le_bytes(bytes)
+    };
+    std::thread::scope(|scope| {
+        let guests = &guests;
+        let runs = scope.spawn(move || {
+            let mut registers: Registers = [0; REGISTERS];
+            (registers[IP], registers[FLAGS]) = (CODE_AT, 0x202);
+            let nothing = AtomicU64::new(0);
+            guests.run(1, thread, &mut registers, true, &nothing)
+        });
+        let began = std::time::Instant::now();
+        while word(last) == 0 && began.elapsed() < Duration::from_secs(5) {
+            std::hint::spin_loop();
+        }
+        let mut lost = None;
+        for round in 0..ROUNDS {
+            let gone = window.give_back(&pool, records, PAGE).unwrap();
+            guests.pieces_gone(&gone);
+            // What was written before `last` was is there. A later round of the code only makes it more.
+            let written = word(last);
+            let found = (written.saturating_sub(PLACES / 2).max(PLACES)..=written)
+                .map(|number| (number, place(number).load(Ordering::Acquire)))
+                .find(|(number, has)| has < number);
+            if found.is_some() || word(last + 8) != 0 {
+                lost = Some((round, found, word(last + 8), word(last + 16)));
+                break;
+            }
+        }
+        let written = word(last);
+        guests.interrupt(1);
+        assert_eq!(runs.join().unwrap(), Left::Inside);
+        assert!(written > PLACES, "the code did not run: {written}");
+        assert_eq!(
+            lost, None,
+            "the round, the number that is not there for this process with what is, and the one that the \
+             code did not find with what it found"
+        );
+    });
+    guests.close(space, false);
+}
+
+/// Has Windows take every page from the working set of `process`, or of this one: what was written goes to the list
+/// of pages that are to be paged out, as when memory is short. Of a page that is written meanwhile too.
+fn puts_away(process: Option<u32>) {
+    // SAFETY: plain calls, and the handle is this function's own.
+    unsafe {
+        let Some(process) = process else {
+            K32EmptyWorkingSet(GetCurrentProcess());
+            return;
+        };
+        let handle = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA,
+            0,
+            process,
+        );
+        assert!(!handle.is_null(), "{}", std::io::Error::last_os_error());
+        let handle = OwnedHandle::from_raw_handle(handle as _);
+        assert_ne!(K32EmptyWorkingSet(handle.as_raw_handle() as _), 0);
+    }
+}
+
+/// The kernel's code in the compartments of two processes, on two processors each, and the kernel's process count in
+/// one piece of the records under one lock, as the kernel changes its lists there: with plain writes, one after the
+/// other to the same words. All the time a page beside them is given back, filled anew, and the piece taken out of
+/// both processes, whose threads then touch it for the first time again. Every few rounds a process has its working
+/// set put away. A single write that does not stay makes the sum less for good.
+///
+/// A thread that the host takes off its processor with the lock keeps all others from going on, so fewer run than
+/// there are processors, and each leaves the lock alone for a moment after it had it. How many rounds there are is
+/// then a matter of how fast the computer is, and a lock that nobody lets go of is told as that.
+#[test]
+fn x_fr33_what_is_counted_under_a_lock_in_the_records_is_counted_whoever_counts() {
+    if !Compartment::available() {
+        eprintln!("skipped: this computer's hypervisor is off");
+        return;
+    }
+    const PLACES: u64 = 4096;
+    const ROUNDS: u32 = 4000;
+    // It shares no factor with the number of places, so each comes in its turn, far from the last one.
+    const STEP: u64 = 521;
+    const MOST_RUNNERS: u64 = 4;
+    /// How long the rounds go on at most, how many are enough for all that is done in them, and how long somebody
+    /// may have the lock.
+    const LONG: Duration = Duration::from_secs(10);
+    const ENOUGH: u32 = 64;
+    const TOO_LONG: Duration = Duration::from_secs(60);
+    let processors = std::thread::available_parallelism().map_or(1, |it| it.get() as u64);
+    // One for this process and one for the rest of the computer. Two processes have as many each.
+    let runners = (processors.saturating_sub(2) / 2 * 2).clamp(2, MOST_RUNNERS);
+    let (code, data, len, room) = (VIEW, 2 * VIEW, 3 * VIEW, VIEW);
+    let (pool, window) = Pool::for_kernel_with_window(len, room, 32 * VIEW, 0, 1 << 20).unwrap();
+    let pool = Arc::new(pool);
+    pool.commit(0, len).unwrap();
+    pool.write(2 * PAGE, &[0x0F, 0x05]).unwrap();
+    let records = 10 * VIEW;
+    window.own(records, VIEW).unwrap();
+    window.commit(records, VIEW).unwrap();
+    let base = pool.address(0) as u64;
+    // The first page of the piece is the one that goes.
+    let goes = pool.address(len + room + records).cast::<AtomicU64>();
+    let places = pool
+        .address(len + room + records + PAGE)
+        .cast::<AtomicU64>();
+    let (lock_at, totals_at) = (data + 0x4000, data + 0x4100);
+    // SAFETY: the three are there as long as the pool and the window are, and all here look at them as at atomics.
+    let (lock, places_here, totals) = unsafe {
+        (
+            &*pool.address(lock_at).cast::<AtomicU32>(),
+            std::slice::from_raw_parts(places, PLACES as usize),
+            // One for each runner, in a cache line of its own.
+            std::slice::from_raw_parts(
+                pool.address(totals_at).cast::<[AtomicU64; 8]>(),
+                runners as usize,
+            ),
+        )
+    };
+    // Where the thread `runner` begins, and has its stack and the words for the host.
+    let entrance = |runner: u64| Entrance {
+        stack: base + data + 0x5000 + runner * 0x2000 + 0x1008,
+        door: base + data + 0x5000 + runner * 0x2000 + 0x1800,
+        enter: base + code + runner * 0x100,
+    };
+    for runner in 0..runners {
+        // mov rcx, places; mov rdx, total; mov r9, lock; mov r8d, where it begins
+        let mut kernel_code = vec![0x48, 0xB9];
+        kernel_code.extend((places as u64).to_le_bytes());
+        kernel_code.extend([0x48, 0xBA]);
+        kernel_code.extend((base + totals_at + runner * 64).to_le_bytes());
+        kernel_code.extend([0x49, 0xB9]);
+        kernel_code.extend((base + lock_at).to_le_bytes());
+        kernel_code.extend([0x41, 0xB8]);
+        kernel_code.extend((runner as u32 * 977).to_le_bytes());
+        kernel_code.extend([
+            0x31,
+            0xC0, // again: xor eax, eax
+            0x41,
+            0xBB,
+            runner as u8 + 2,
+            0,
+            0,
+            0, // mov r11d, who it is
+            0xF0,
+            0x45,
+            0x0F,
+            0xB1,
+            0x19, // lock cmpxchg [r9], r11d
+            0x74,
+            0x04, // je has
+            0xF3,
+            0x90, // pause
+            0xEB,
+            0xED, // jmp again
+            0x4C,
+            0x89,
+            0xC0, // has: mov rax, r8
+            0x25,
+            0xFF,
+            0x0F,
+            0,
+            0, // and eax, 4095
+            0x4C,
+            0x8D,
+            0x14,
+            0xC1, // lea r10, [rcx + rax * 8]
+            0x49,
+            0x8B,
+            0x02, // mov rax, [r10]
+            0x48,
+            0xFF,
+            0xC0, // inc rax
+            0x49,
+            0x89,
+            0x02, // mov [r10], rax
+            0x48,
+            0xFF,
+            0x02, // inc qword [rdx]
+            0x31,
+            0xC0, // xor eax, eax
+            0x41,
+            0x87,
+            0x01, // xchg [r9], eax
+            0x49,
+            0x81,
+            0xC0,
+            0x09,
+            0x02,
+            0,
+            0, // add r8, 521
+            0x41,
+            0xBB,
+            64,
+            0,
+            0,
+            0, // mov r11d, 64
+            0xF3,
+            0x90, // more: pause
+            0x41,
+            0xFF,
+            0xCB, // dec r11d
+            0x75,
+            0xF9, // jnz more
+            0xEB,
+            0xBA, // jmp again
+        ]);
+        pool.write(code + runner * 0x100, &kernel_code).unwrap();
+    }
+
+    let guests = Guests::new(HOST.into());
+    guests.begin(&pool);
+    assert!(guests.kernel_inside(&KernelPlace {
+        base,
+        len: pool.inside_len(),
+        code: code..code + PAGE,
+        constants: 0..0,
+    }));
+    // The queues of the two are before the page of the program and behind it.
+    let spaces = [0, 4 * PAGE].map(|queue| guests.open(queue, 2).unwrap());
+    let mut threads = Vec::new();
+    for (index, &space) in spaces.iter().enumerate() {
+        guests.map(space, CODE_AT, 1, 2 * PAGE, Access::READ_EXECUTE);
+        for thread in 0..runners / 2 {
+            let known = guests.thread_open(space).unwrap();
+            if !guests.enters(known, entrance(index as u64 * (runners / 2) + thread)) {
+                eprintln!("skipped: this processor has too few addresses");
+                for space in spaces {
+                    guests.close(space, false);
+                }
+                return;
+            }
+            threads.push(known);
+        }
+    }
+    // How many threads left the kernel's code, which none does before it is asked to: one that did so with the lock
+    // would have everybody wait without end.
+    let left = AtomicU64::new(0);
+    // Whether this process has the lock now. Not when a thread left, nor when nobody lets go of it.
+    let takes = || {
+        let since = std::time::Instant::now();
+        loop {
+            for _ in 0..1000 {
+                if (lock.compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)).is_ok()
+                {
+                    return true;
+                }
+                std::hint::spin_loop();
+            }
+            if left.load(Ordering::Acquire) != 0 || since.elapsed() > TOO_LONG {
+                return false;
+            }
+            std::thread::yield_now();
+        }
+    };
+    // How many were counted by all and how many are there, for who has the lock. `mine` are this process's.
+    let sums = |mine: u64| {
+        let counted: u64 = totals.iter().map(|it| it[0].load(Ordering::Relaxed)).sum();
+        let there: u64 = (places_here.iter())
+            .map(|it| it.load(Ordering::Relaxed))
+            .sum();
+        (counted + mine, there)
+    };
+    std::thread::scope(|scope| {
+        let (guests, left) = (&guests, &left);
+        let runs: Vec<_> = (threads.iter().enumerate())
+            .map(|(index, &thread)| {
+                scope.spawn(move || {
+                    let mut registers: Registers = [0; REGISTERS];
+                    (registers[IP], registers[FLAGS]) = (CODE_AT, 0x202);
+                    let nothing = AtomicU64::new(0);
+                    let why = guests.run(index + 1, thread, &mut registers, true, &nothing);
+                    left.fetch_add(1, Ordering::Release);
+                    why
+                })
+            })
+            .collect();
+        let began = std::time::Instant::now();
+        let all_run = || totals.iter().all(|it| it[0].load(Ordering::Relaxed) != 0);
+        while !all_run() && began.elapsed() < Duration::from_secs(10) {
+            std::hint::spin_loop();
+        }
+        let ran = all_run();
+        let processes: Vec<u32> = guests.host_ids().into_values().collect();
+        let (mut mine, mut lost) = (0, None);
+        let began = std::time::Instant::now();
+        for round in 0..if ran { ROUNDS } else { 0 } {
+            if round >= ENOUGH && began.elapsed() > LONG {
+                eprintln!("{round} of {ROUNDS} rounds in {LONG:?}, with {runners} threads");
+                break;
+            }
+            let gone = window.give_back(&pool, records, PAGE).unwrap();
+            guests.pieces_gone(&gone);
+            window.commit(records, PAGE).unwrap();
+            for word in 0..PAGE as usize / 8 {
+                // SAFETY: the page is there again, and nobody else has it.
+                unsafe { &*goes.add(word) }.store(u64::from(round), Ordering::Relaxed);
+            }
+            if !takes() {
+                break;
+            }
+            let place = &places_here[(u64::from(round) * STEP % PLACES) as usize];
+            place.store(place.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+            mine += 1;
+            let (counted, there) = if round % 16 == 0 { sums(mine) } else { (0, 0) };
+            lock.store(0, Ordering::Release);
+            if counted != there {
+                lost = Some((round, counted, there));
+                break;
+            }
+            match round % 64 {
+                0 => puts_away(None),
+                20 => puts_away(processes.first().copied()),
+                40 => puts_away(processes.last().copied()),
+                _ => {}
+            }
+        }
+        // Nobody is between a count and its total then.
+        let stayed = takes() && left.load(Ordering::Acquire) == 0;
+        let (counted, there) = sums(mine);
+        let so_far = format!(
+            "after {mine} rounds in {:?} who has the lock is {} (0 nobody, 1 this process, then the threads), {} of \
+             the {runners} threads left, and they counted {totals:?}",
+            began.elapsed(),
+            lock.load(Ordering::Relaxed),
+            left.load(Ordering::Relaxed)
+        );
+        for processor in 1..=threads.len() {
+            guests.interrupt(processor);
+        }
+        // One that does not come out keeps this from ending, and what is known would never be said.
+        let since = std::time::Instant::now();
+        while !runs.iter().all(|run| run.is_finished()) {
+            if since.elapsed() > TOO_LONG {
+                eprintln!("a thread does not leave its compartment: {so_far}");
+                std::process::abort();
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        for run in runs {
+            assert_eq!(run.join().unwrap(), Left::Inside);
+        }
+        assert!(
+            stayed,
+            "a thread left the kernel's code, or nobody let go of the lock: {so_far}"
+        );
+        assert!(ran, "a thread did not run: {totals:?}");
+        assert_eq!(
+            lost, None,
+            "the round, how many were counted and how many are there"
+        );
+        assert_eq!(
+            counted, there,
+            "how many were counted and how many are there"
+        );
+    });
+    for space in spaces {
+        guests.close(space, false);
     }
 }
 

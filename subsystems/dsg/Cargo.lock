@@ -290,9 +290,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "dsg-exe-resources"
+version = "0.1.0"
+dependencies = [
+ "dsx-exe-resources",
+]
+
+[[package]]
 name = "dsg-host-kernel"
 version = "0.1.0"
 dependencies = [
+ "dsg-exe-resources",
  "dsx-process",
 ]
 
@@ -306,6 +314,10 @@ dependencies = [
  "windows-sys 0.61.2",
  "zbus",
 ]
+
+[[package]]
+name = "dsx-exe-resources"
+version = "0.1.0"
 
 [[package]]
 name = "dsx-files"

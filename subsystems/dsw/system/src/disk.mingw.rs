@@ -49,7 +49,7 @@ const MARKS: &str = "written.marks";
 /// What the disk was given beside the files of this computer's system, for each table.
 const GIVEN: &str = "given-";
 /// Raised when the same files are to give another table.
-const VERSION: u32 = 11;
+const VERSION: u32 = 12;
 
 /// Whoever is told what goes on, a line at a time.
 pub type Says<'a> = &'a (dyn Fn(&str) + Sync);

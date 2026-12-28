@@ -3058,7 +3058,9 @@ impl<H: Host> Guests<H> {
     /// of each piece ([`Pool::piece`]), by where it is.
     ///
     /// `false` when there is no such piece, or its process cannot have it. So it is when the thread
-    /// had the very piece and asks again: it would reach for it without end.
+    /// had the very piece and asks again: it would reach for it without end. A piece that went before the
+    /// thread was answered, as each does that the kernel gives a part of back to the host, is no such reason:
+    /// it is given the next.
     fn gives_piece(
         &self,
         space: u64,
@@ -3077,34 +3079,37 @@ impl<H: Host> Guests<H> {
                 .flatten()
                 .map(|(_, made)| made)
         };
-        let (Some(space), Some(piece)) = (self.space(space), made()) else {
+        let Some(space) = self.space(space) else {
             return false;
         };
-        if given.insert(from, piece) == Some(piece) {
-            self.not_found(from);
-            return false;
-        }
-        {
-            let mut space = locked(&space);
-            space.wants(from, true);
-            space.wants_beside(from);
-        }
-        if !follow(&space, false, |_| true, |_| apply()) {
-            return false;
-        }
-        let guest = locked(&space).guest.clone();
-        let has = guest.is_some_and(|it| {
-            let has = it.holds_piece(memory, from);
-            if has {
-                it.piece_kept(from);
+        // Each time round there is another piece, which the kernel put in the place of the one before.
+        while let Some(piece) = made() {
+            if given.insert(from, piece) == Some(piece) {
+                self.not_found(from);
+                return false;
             }
-            has
-        });
-        // One that went meanwhile is no fault of anybody's.
-        if !has && made() == Some(piece) {
-            self.not_found(from);
+            {
+                let mut space = locked(&space);
+                space.wants(from, true);
+                space.wants_beside(from);
+            }
+            if !follow(&space, false, |_| true, |_| apply()) {
+                return false;
+            }
+            let Some(guest) = locked(&space).guest.clone() else {
+                return false;
+            };
+            if guest.holds_piece(memory, from) {
+                guest.piece_kept(from);
+                return true;
+            }
+            // One that went meanwhile is no fault of anybody's, and the thread is given the one there is now.
+            if made() == Some(piece) {
+                self.not_found(from);
+                return false;
+            }
         }
-        has
+        false
     }
 
     /// The kernel's code in a compartment did not find the piece from byte `from`, which is there.
@@ -6340,6 +6345,11 @@ impl<H: Host> Spaces for Guests<H> {
 
     fn end_silent(&self, process: u32) -> bool {
         let found = self.process(process);
+        // What its threads are at is all that says why, and it is gone with them.
+        #[cfg(all(windows, feature = "settle-dump"))]
+        if found.is_some() && crate::crash::fell_silent(process) {
+            return true;
+        }
         if let Some(guest) = &found {
             guest.end("a processor of the kernel waited for it too long");
         }
@@ -7769,6 +7779,9 @@ mod tests {
     /// A process that is given pieces, unless it is to take those before first.
     #[derive(Default)]
     struct Holder {
+        /// What happens once, just before it is looked whether it has a piece that it was given.
+        #[cfg(windows)]
+        looked: Mutex<Option<Looked>>,
         pieces: Mutex<crate::pieces::Pieces>,
         full: Mutex<bool>,
         told: Mutex<u32>,
@@ -7786,6 +7799,9 @@ mod tests {
         /// Whether it applied its changes when it was asked to.
         applies: Mutex<bool>,
     }
+
+    #[cfg(windows)]
+    type Looked = Box<dyn FnOnce(&Holder, u64) + Send>;
 
     /// The file of a [`PieceHost`], and what a [`Holder`] calls it.
     const FILE: u32 = 9;
@@ -7910,6 +7926,13 @@ mod tests {
 
         // It is given pieces, so it does not have the whole pool, as a process has by itself.
         fn holds_piece(&self, _pool: &Pool, piece: u64) -> bool {
+            #[cfg(windows)]
+            if self.has_any_piece(piece) {
+                let looked = locked(&self.looked).take();
+                if let Some(happens) = looked {
+                    happens(self, piece);
+                }
+            }
             self.has_any_piece(piece)
         }
 
@@ -8597,6 +8620,50 @@ mod tests {
         assert_eq!(guests.pieces_not_found(), 1);
         // Its code left the compartment since, and the process has the piece.
         assert!(guests.gives_piece(1, 0, &mut BTreeMap::new(), || true));
+    }
+
+    /// The kernel gives a part of the piece back between the thread's asking and its answer, so the piece has
+    /// another number then and is out of the process. The thread goes on in its compartment all the same.
+    #[test]
+    #[cfg(windows)]
+    fn x_fr33_a_thread_whose_piece_went_before_it_was_answered_is_given_the_next_one() {
+        let guests = Guests::with_host(PieceHost);
+        let (space, guest) = space_with_pieces();
+        let pool = space.memory.clone();
+        pool.commit(VIEW, VIEW).unwrap();
+        let _ = guests.memory.set(pool.clone());
+        (guests.held().spaces).insert(1, Arc::new(Mutex::new(space)));
+        let first = pool.piece(VIEW).unwrap().1;
+        let again = pool.clone();
+        *locked(&guest.looked) = Some(Box::new(move |guest, piece| {
+            again.give_back(piece, VIEW).unwrap();
+            again.commit(piece, VIEW).unwrap();
+            assert!(guest.piece_gone(piece, 7));
+        }));
+        assert!(guests.gives_piece(1, VIEW, &mut BTreeMap::new(), || true));
+        assert_ne!(pool.piece(VIEW).unwrap().1, first, "it was the same piece");
+        assert!(guest.has_any_piece(VIEW));
+        assert_eq!(guests.pieces_not_found(), 0);
+    }
+
+    /// One that went for good is not made again for a thread that reached for it.
+    #[test]
+    #[cfg(windows)]
+    fn x_fr33_a_thread_whose_piece_went_for_good_goes_on_outside() {
+        let guests = Guests::with_host(PieceHost);
+        let (space, guest) = space_with_pieces();
+        let pool = space.memory.clone();
+        pool.commit(VIEW, VIEW).unwrap();
+        let _ = guests.memory.set(pool.clone());
+        (guests.held().spaces).insert(1, Arc::new(Mutex::new(space)));
+        let gone = pool.clone();
+        *locked(&guest.looked) = Some(Box::new(move |guest, piece| {
+            gone.give_back(piece, VIEW).unwrap();
+            assert!(guest.piece_gone(piece, 7));
+        }));
+        assert!(!guests.gives_piece(1, VIEW, &mut BTreeMap::new(), || true));
+        assert_eq!(pool.piece(VIEW), None);
+        assert_eq!(guests.pieces_not_found(), 0);
     }
 
     /// Once its last program is gone the process says of every piece that it has no page of it.

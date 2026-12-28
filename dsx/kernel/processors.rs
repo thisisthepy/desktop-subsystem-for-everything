@@ -37,6 +37,46 @@ pub struct Place {
     pub mask: Mask,
 }
 
+/// How a build that counts places the kernel's threads and the guest's on the host's processors, for whoever
+/// measures it: as the word in the file [`Trial::FILE`] beside the kernel's program says. The product has
+/// none of it.
+#[cfg(all(windows, feature = "counts"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trial {
+    /// As the product does.
+    Now,
+    /// `free`: none of the kernel's threads prefers a processor.
+    Free,
+    /// `fast`: as that, and the host is told that what the user waits for is to run on its fastest
+    /// processors.
+    Fast,
+}
+
+#[cfg(all(windows, feature = "counts"))]
+impl Trial {
+    pub const FILE: &str = "processors-trial.txt";
+
+    fn of(said: Option<&str>) -> Self {
+        match said.map(str::trim) {
+            Some("free") => Trial::Free,
+            Some("fast") => Trial::Fast,
+            _ => Trial::Now,
+        }
+    }
+
+    /// What the file says, as it was when this was asked first.
+    pub fn asked() -> Self {
+        static ASKED: std::sync::OnceLock<Trial> = std::sync::OnceLock::new();
+        *ASKED.get_or_init(|| {
+            let beside = std::env::current_exe().map(|own| own.with_file_name(Self::FILE));
+            let said = beside.and_then(std::fs::read_to_string);
+            let trial = Self::of(said.ok().as_deref());
+            eprintln!("processors: placed as {trial:?} has it");
+            trial
+        })
+    }
+}
+
 /// How many processors the host has, in every group, at least 1.
 pub fn count() -> usize {
     host::count().max(1)

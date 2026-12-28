@@ -257,7 +257,8 @@ struct hosted_host {
 	/*
 	 * The kernel has no use for `length` bytes of its memory from byte `at` now, whole pages
 	 * that no address space has any more. What is in them is lost, and the host uses their
-	 * memory for something else until the kernel touches them again: they are zeroes then.
+	 * memory for something else until the kernel touches them again: they have zeros then, or
+	 * anything they ever had. Those of a part that is free as a whole have zeros.
 	 * A part of 64 KiB that is free as a whole is not ready any more (memory_ready): the host
 	 * has back what it set aside for it too, and every guest process lets go of it.
 	 * Returns 0 when the host kept them.
@@ -883,8 +884,8 @@ struct hosted_host {
 	 * such memory. The kernel calls it once, before it maps anything. No memory is there yet, and the
 	 * host sets nothing aside: kernel_commit has `length` bytes from `address` be there, zeros where
 	 * they were not. What is there stays there. kernel_free gives back the memory of `length` bytes that
-	 * are there, and what is in them with it: they read as zeros then, or as they were, and take memory
-	 * again once they are written. A touch of what was never there works too, with what memory_ready
+	 * are there, and what is in them with it: they read as zeros then, or as anything they ever were, and
+	 * take memory again once they are written. A touch of what was never there works too, with what memory_ready
 	 * says of that. Where memory_ready is NULL all of it is there from kernel_own on. Each returns 0
 	 * when the host could not.
 	 */
@@ -1224,7 +1225,7 @@ struct hosted_host {
 	/*
 	 * What is in the kernel's `length` bytes from byte `at` is lost, whole pages of its own that no
 	 * address space has: the host uses their memory for something else until the kernel touches them
-	 * again, and they are zeroes then. The kernel goes on using the pages, so a part of 64 KiB stays
+	 * again, and they have zeros then, or anything they ever had. The kernel goes on using the pages, so a part of 64 KiB stays
 	 * ready (memory_ready), and no guest process is told. It waits for no process and for no lock of
 	 * one, so that the kernel can call it while it holds a spinlock. 0 when the host kept them.
 	 */
@@ -1448,6 +1449,17 @@ struct hosted_host {
 	 * that is made to be tested knows anything, and any other writes nothing. The calling task may sleep.
 	 */
 	unsigned long (*page_said)(unsigned long space, unsigned long address, unsigned long at, char *text, unsigned long capacity);
+	/*
+	 * 1 where what is in memory that kernel_free takes is undefined (Windows): zeros, what was there, or anything that was
+	 * ever there. The kernel gives back what others may look at in two steps then. kernel_apart has no guest process
+	 * have the `length` bytes from `address` any more, and leaves them and what is in them to the kernel. kernel_empty
+	 * takes their memory, and what is in them, as kernel_free does, and waits for nobody: the kernel calls it under a
+	 * spinlock. A process that took them up in between keeps the host from having the memory back until it lets go of
+	 * them. Each returns 0 when the host could not.
+	 */
+	unsigned long kernel_undefined;
+	unsigned long (*kernel_apart)(unsigned long address, unsigned long length);
+	unsigned long (*kernel_empty)(unsigned long address, unsigned long length);
 };
 
 #endif

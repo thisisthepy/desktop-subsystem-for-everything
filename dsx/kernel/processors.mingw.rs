@@ -80,6 +80,10 @@ pub(super) fn place(place: Place) -> Option<Before> {
     if unsafe { SetThreadGroupAffinity(GetCurrentThread(), &affinity, &mut before) } == 0 {
         return None;
     }
+    #[cfg(feature = "counts")]
+    if super::Trial::asked() != super::Trial::Now {
+        return Some(Before(before));
+    }
     let ideal = PROCESSOR_NUMBER {
         Group: place.group,
         Number: place.number,

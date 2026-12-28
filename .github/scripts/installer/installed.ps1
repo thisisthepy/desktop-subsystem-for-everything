@@ -1,8 +1,13 @@
 # What the installer test asks of a computer with DSL, before, with and without it. Dot-source it:
 #
 #   . .github/scripts/installer/installed.ps1
+#
+# With DSW or DSG behind it, the parts that are the same for every subsystem ask it of that one.
+param([ValidateSet('DSL', 'DSW', 'DSG')][string]$Of = 'DSL')
 
-$script:Programs = "$env:ProgramFiles\DSL"
+$script:Programs = "$env:ProgramFiles\$Of"
+# What Windows lists it as.
+$script:Product = if ($Of -eq 'DSL') { 'Desktop Subsystem for Linux' } else { $Of }
 $script:Key = 'HKLM:\SOFTWARE\thisisthepy\DSL'
 $script:Uninstall = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall',
     'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall'
@@ -18,7 +23,7 @@ function Invoke-Setup([string]$Setup, [string[]]$With, [string]$Log) {
 # Windows does not list (SystemComponent).
 function Get-DslKeys {
     Get-ChildItem $Uninstall -ErrorAction SilentlyContinue | Get-ItemProperty |
-        Where-Object { $_.DisplayName -eq 'Desktop Subsystem for Linux' }
+        Where-Object { $_.DisplayName -eq $Product }
 }
 
 # The entries of DSL that Windows lists among the installed programs.
@@ -32,7 +37,7 @@ function Assert-OneDslEntry {
     $listed = @(Get-DslEntries).Count
     if ($listed -ne 1 -or $keys.Count -ne 2) {
         $keys | Format-List PSPath, DisplayName, DisplayVersion, SystemComponent, UninstallString, QuietUninstallString | Out-Host
-        throw "Windows lists $listed entries of DSL and has $($keys.Count) keys of it, not 1 and 2"
+        throw "Windows lists $listed entries of $Product and has $($keys.Count) keys of it, not 1 and 2"
     }
 }
 
@@ -106,6 +111,8 @@ function Get-Computer {
         Drivers = @(Get-CimInstance Win32_SystemDriver | Where-Object { -not (Test-DefenderDriver $_) } | ForEach-Object Name | Sort-Object -Unique)
         Ends = @(Get-Ends | Where-Object { $_ -notlike 'dsl-process.exe *' })
         ProgramFiles = (Get-Acl $env:ProgramFiles).Sddl
+        # How the computer starts, such as whether it trusts test signatures (a runner of GitHub's does).
+        Start = @(bcdedit.exe /enum '{current}')
         WslConfig = (Get-FileHash "$env:USERPROFILE\.wslconfig").Hash
         WslDistributions = @(Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss' -ErrorAction SilentlyContinue |
             ForEach-Object { $_.GetValue('DistributionName') })
@@ -152,6 +159,35 @@ function Assert-ShutDown([string]$UserFolder) {
     if ($said -match 'dsl-init: .* powered off') { return }
     $said | Out-Host
     throw "Linux of $UserFolder was not shut down"
+}
+
+# Takes the subsystem away as Windows' list of apps does, and sees that nothing of it is left.
+function Remove-Subsystem([string]$Log) {
+    $entry = Get-DslEntries
+    if ($entry.QuietUninstallString -notmatch '^"([^"]+)" (.+)$') { throw "the entry removes with $($entry.QuietUninstallString)" }
+    Invoke-Setup $Matches[1] ($Matches[2] -split ' ') $Log
+    $name = Split-Path $Programs -Leaf
+    $left = @(
+        $Programs | Where-Object { Test-Path $_ }
+        Get-DslKeys | ForEach-Object PSPath
+        Get-DslProcesses | ForEach-Object Name
+        Get-ChildItem "$env:ProgramData\Package Cache" -Recurse -Include "$name-setup-*.exe", "$name-*.msi" -ErrorAction SilentlyContinue | ForEach-Object FullName
+    )
+    if ($left) { throw "the removal of $name left $($left -join ', ')" }
+}
+
+# Runs a program that is on the path with nothing on its input, and gives how it ended and what it said.
+function Invoke-Start([string]$Program, [string]$Log) {
+    Set-Content -LiteralPath empty.txt -Value '' -NoNewline
+    $said = "$PWD\logs\$Log.txt", "$PWD\logs\$Log-errors.txt"
+    $run = Start-Process $Program -PassThru -NoNewWindow -RedirectStandardInput empty.txt -RedirectStandardOutput $said[0] -RedirectStandardError $said[1]
+    $null = $run.Handle
+    $ended = $run.WaitForExit(180000)
+    if (-not $ended) { $run.Kill($true) }
+    $text = (Get-Content $said) -join "`n"
+    $text | Out-Host
+    if (-not $ended) { throw "$Program did not end within three minutes" }
+    [pscustomobject]@{ Code = $run.ExitCode; Said = $text }
 }
 
 # Runs `dsl` as a terminal does, and gives what it said.

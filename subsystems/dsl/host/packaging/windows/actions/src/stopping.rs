@@ -4,37 +4,33 @@
 //! down as `dsl stop --all` shuts it down, with its data on its disk. What takes longer than a shutdown
 //! may is ended only when the user of the setup says so, or when nobody is there to ask.
 
-use std::ffi::{c_void, OsString};
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::path::{Path, PathBuf};
+use std::ffi::c_void;
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 
 use dsx_base::background_process::command_line;
 use dsx_base::user::OwnedHandle;
-use windows_sys::Win32::Foundation::{LocalFree, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+use dsx_setup::running::{running_from, Program, GONE};
+use windows_sys::Win32::Foundation::{LocalFree, HANDLE};
 use windows_sys::Win32::Security::{
     DuplicateTokenEx, SecurityImpersonation, TokenPrimary, TOKEN_ALL_ACCESS, TOKEN_DUPLICATE,
     TOKEN_QUERY,
 };
-use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
-};
 use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows_sys::Win32::System::Threading::{
-    CreateProcessAsUserW, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
-    TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT,
-    PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-    STARTUPINFOW,
+    CreateProcessAsUserW, OpenProcessToken, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT,
+    PROCESS_INFORMATION, STARTUPINFOW,
 };
 use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
+
+pub use dsx_setup::installer::Over;
+pub use dsx_setup::running::is_from;
 
 /// How long a shutdown may take: what DSL's service has on a host whose service manager asks for
 /// a limit. A distribution ends its own slow services after 90 seconds.
 pub const SHUTDOWN: Duration = Duration::from_secs(100);
-
-/// How long a program may take to be gone once its service is, or once it was ended.
-const GONE: Duration = Duration::from_secs(10);
 
 /// The programs that end only once the distributions have.
 const GUEST: [&str; 2] = ["dsl-hostd.exe", "dsl-kernel.exe"];
@@ -43,19 +39,6 @@ const GUEST: [&str; 2] = ["dsl-hostd.exe", "dsl-kernel.exe"];
 pub const QUESTION: &str =
     "DSL is still shutting its distributions down. End them now? What a program in them has not \
      saved is lost. No waits longer, and Cancel leaves DSL as it is.";
-
-/// Why an action ends without having done its work.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Over {
-    Cancelled,
-    Failed(String),
-}
-
-impl From<String> for Over {
-    fn from(why: String) -> Over {
-        Over::Failed(why)
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Answer {
@@ -109,7 +92,7 @@ pub fn stop_within(folder: &Path, asks: &dyn Asks, limit: Duration) -> Result<()
                 continue;
             }
             asked.push(service.id);
-            if let Err(why) = service.ask_to_stop(folder) {
+            if let Err(why) = ask_to_stop(service, folder) {
                 asks.log(&format!("asking a user's DSL to stop: {why}"));
             }
         }
@@ -146,98 +129,71 @@ pub fn stop_within(folder: &Path, asks: &dyn Asks, limit: Duration) -> Result<()
     }
 }
 
-struct Program {
-    id: u32,
-    image: PathBuf,
-    process: OwnedHandle,
-}
-
-impl Program {
-    fn is(&self, names: &[&str]) -> bool {
-        let own = self.image.file_name().unwrap_or_default().to_string_lossy();
-        names.iter().any(|name| own.eq_ignore_ascii_case(name))
-    }
-
-    fn ended_within(&self, limit: Duration) -> bool {
-        // A process handle is signalled by the end of its process.
-        // SAFETY: an open handle with the right to wait on it.
-        let waited = unsafe { WaitForSingleObject(self.process.0, limit.as_millis() as u32) };
-        waited == WAIT_OBJECT_0
-    }
-
-    fn end(&self) -> bool {
-        // SAFETY: an open handle with the right to end it. One that is ending already refuses.
-        unsafe { TerminateProcess(self.process.0, 1) };
-        self.ended_within(GONE)
-    }
-
-    /// Runs `dsl stop --all` for this service, as its user and in its session. The command that is
-    /// installed beside it speaks its language, whatever version it is of.
-    fn ask_to_stop(&self, folder: &Path) -> Result<(), String> {
-        let line = command_line_of(self.process.0)?;
-        let arguments = stop_all(&arguments_of(&line));
-        let command = folder.join("dsl.exe");
-        let failed = |what: &str| format!("{what}: {}", std::io::Error::last_os_error());
-        let (mut own, mut user) = (null_mut(), null_mut());
-        // SAFETY: an open process, and out pointers whose handles are owned below.
-        unsafe {
-            if OpenProcessToken(self.process.0, TOKEN_QUERY | TOKEN_DUPLICATE, &mut own) == 0 {
-                return Err(failed("its user"));
-            }
-            let own = OwnedHandle(own);
-            if DuplicateTokenEx(
-                own.0,
-                TOKEN_ALL_ACCESS,
-                null(),
-                SecurityImpersonation,
-                TokenPrimary,
-                &mut user,
-            ) == 0
-            {
-                return Err(failed("its user's rights"));
-            }
+/// Runs `dsl stop --all` for `service`, as its user and in its session. The command that is
+/// installed beside it speaks its language, whatever version it is of.
+fn ask_to_stop(service: &Program, folder: &Path) -> Result<(), String> {
+    let line = command_line_of(service.process.0)?;
+    let arguments = stop_all(&arguments_of(&line));
+    let command = folder.join("dsl.exe");
+    let failed = |what: &str| format!("{what}: {}", std::io::Error::last_os_error());
+    let (mut own, mut user) = (null_mut(), null_mut());
+    // SAFETY: an open process, and out pointers whose handles are owned below.
+    unsafe {
+        if OpenProcessToken(service.process.0, TOKEN_QUERY | TOKEN_DUPLICATE, &mut own) == 0 {
+            return Err(failed("its user"));
         }
-        let user = OwnedHandle(user);
-        let mut variables: *mut c_void = null_mut();
-        let mut line = wide(&command_line(&command.to_string_lossy(), &arguments));
-        let program = wide_path(&command);
-        let start = STARTUPINFOW {
-            cb: size_of::<STARTUPINFOW>() as u32,
-            ..Default::default()
-        };
-        let mut made = PROCESS_INFORMATION::default();
-        // SAFETY: an open token, NUL-terminated text of which the line may be written to, and the
-        // user's own variables, which are freed once.
-        let started = unsafe {
-            if CreateEnvironmentBlock(&mut variables, user.0, 0) == 0 {
-                return Err(failed("its user's variables"));
-            }
-            let started = CreateProcessAsUserW(
-                user.0,
-                program.as_ptr(),
-                line.as_mut_ptr(),
-                null(),
-                null(),
-                0,
-                CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
-                variables,
-                null(),
-                &start,
-                &mut made,
-            );
-            let why = failed(&command.to_string_lossy());
-            DestroyEnvironmentBlock(variables);
-            if started == 0 {
-                return Err(why);
-            }
-            (OwnedHandle(made.hProcess), OwnedHandle(made.hThread))
-        };
-        // It ends once the service has: the service itself is what is waited for.
-        drop(started);
-        Ok(())
+        let own = OwnedHandle(own);
+        if DuplicateTokenEx(
+            own.0,
+            TOKEN_ALL_ACCESS,
+            null(),
+            SecurityImpersonation,
+            TokenPrimary,
+            &mut user,
+        ) == 0
+        {
+            return Err(failed("its user's rights"));
+        }
     }
+    let user = OwnedHandle(user);
+    let mut variables: *mut c_void = null_mut();
+    let mut line = wide(&command_line(&command.to_string_lossy(), &arguments));
+    let program = wide_path(&command);
+    let start = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    let mut made = PROCESS_INFORMATION::default();
+    // SAFETY: an open token, NUL-terminated text of which the line may be written to, and the
+    // user's own variables, which are freed once.
+    let started = unsafe {
+        if CreateEnvironmentBlock(&mut variables, user.0, 0) == 0 {
+            return Err(failed("its user's variables"));
+        }
+        let started = CreateProcessAsUserW(
+            user.0,
+            program.as_ptr(),
+            line.as_mut_ptr(),
+            null(),
+            null(),
+            0,
+            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+            variables,
+            null(),
+            &start,
+            &mut made,
+        );
+        let why = failed(&command.to_string_lossy());
+        DestroyEnvironmentBlock(variables);
+        if started == 0 {
+            return Err(why);
+        }
+        (OwnedHandle(made.hProcess), OwnedHandle(made.hThread))
+    };
+    // It ends once the service has: the service itself is what is waited for.
+    drop(started);
+    Ok(())
 }
-
 /// The arguments of the `dsl` that shuts down all of the service with these ones. A service that is
 /// told which distribution to start with is of a DSL whose `dsl stop` ends one; before that it
 /// ended all of them, and knew no `--all`.
@@ -255,65 +211,6 @@ pub fn stop_all(service: &[String]) -> Vec<String> {
 pub fn state_named(arguments: &[String]) -> Option<String> {
     let at = arguments.iter().position(|word| word == "--state")?;
     arguments.get(at + 1).cloned()
-}
-
-/// Whether `image` is a program in `folder` or below it, as Windows compares names.
-pub fn is_from(folder: &Path, image: &Path) -> bool {
-    let plain = |path: &Path| {
-        let text = path.to_string_lossy().replace('/', r"\").to_lowercase();
-        text.trim_end_matches('\\').to_owned()
-    };
-    let (folder, image) = (plain(folder), plain(image));
-    !folder.is_empty()
-        && image
-            .strip_prefix(&folder)
-            .is_some_and(|rest| rest.starts_with('\\'))
-}
-
-/// The programs that run from `folder` or below it, whoever started them.
-fn running_from(folder: &Path) -> Result<Vec<Program>, String> {
-    let failed = || {
-        format!(
-            "listing the programs that run: {}",
-            std::io::Error::last_os_error()
-        )
-    };
-    // SAFETY: a snapshot of every process, owned below.
-    let list = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-    if list == INVALID_HANDLE_VALUE {
-        return Err(failed());
-    }
-    let list = OwnedHandle(list);
-    let mut entry = PROCESSENTRY32W {
-        dwSize: size_of::<PROCESSENTRY32W>() as u32,
-        ..Default::default()
-    };
-    let mut found = Vec::new();
-    // SAFETY: the snapshot above, and an entry with its size.
-    let mut more = unsafe { Process32FirstW(list.0, &mut entry) } != 0;
-    while more {
-        let id = entry.th32ProcessID;
-        let rights = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE;
-        // SAFETY: gives a handle of this process's own, or none.
-        let process = unsafe { OpenProcess(rights, 0, id) };
-        if !process.is_null() && id != std::process::id() {
-            let process = OwnedHandle(process);
-            if let Some(image) = image_of(process.0).filter(|image| is_from(folder, image)) {
-                found.push(Program { id, image, process });
-            }
-        }
-        // SAFETY: as above.
-        more = unsafe { Process32NextW(list.0, &mut entry) } != 0;
-    }
-    Ok(found)
-}
-
-fn image_of(process: HANDLE) -> Option<PathBuf> {
-    let mut name = vec![0u16; 32 << 10];
-    let mut length = name.len() as u32;
-    // SAFETY: a live process, and room of the length given.
-    let told = unsafe { QueryFullProcessImageNameW(process, 0, name.as_mut_ptr(), &mut length) };
-    (told != 0).then(|| OsString::from_wide(&name[..length as usize]).into())
 }
 
 // Windows documents the call and what it answers here, and the crate of its other calls has it

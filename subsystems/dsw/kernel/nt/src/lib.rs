@@ -18,6 +18,7 @@
 //! - [`space`]: the guest's memory and the tables of the kernel's addresses.
 //! - [`linked`]: the kernel and its libraries in the guest's memory, each knowing where the others are.
 //! - [`acpi`]: what the computer has, in the tables an NT kernel looks for.
+//! - [`computer`]: what the computer says of itself, which programs look for.
 //! - [`processor`]: what the processor begins with, and its registers that no hypervisor knows.
 //! - [`firmware`]: the services of the firmware that the kernel finds, and its map of memory.
 //! - [`drivers`]: which drivers are there before the kernel can read a disk.
@@ -29,6 +30,7 @@ pub mod acpi;
 pub mod api_sets;
 pub mod bytes;
 pub mod closed;
+pub mod computer;
 pub mod disk;
 pub mod drivers;
 pub mod firmware;

@@ -102,7 +102,8 @@ static unsigned long areas_given __initdata;
  * The kernel has just copied its variables that each processor has its own of into an area for each.
  * Some of them are large and seldom used: the stacks that a trace is put together on are 32 KiB for
  * each processor, and nobody touches them until somebody traces. Pages there that hold nothing but
- * zeroes go back to the host, which has them there again, as zeroes, when they are first touched.
+ * zeroes go back to the host, which has them there again, as zeroes, when they are first touched: that is all
+ * they ever had, and the host leaves nothing else in a page.
  * No other processor runs yet and this one takes no interrupts, so nobody writes to them meanwhile.
  */
 void __init smp_prepare_boot_cpu(void)

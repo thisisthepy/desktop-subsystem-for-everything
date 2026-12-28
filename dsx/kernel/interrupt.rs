@@ -36,13 +36,13 @@ mod host;
 mod processor;
 
 pub(crate) use host::frame;
-pub(crate) use processor::{bring, dsx_kernel_back, resume, Frame};
+pub(crate) use processor::{bring, dsx_kernel_back, resume, Frame, FRAME};
 #[cfg(target_arch = "x86_64")]
 pub(crate) use processor::{
     AX, BP, BX, CX, DI, DX, FLAGS, IP, R10, R11, R12, R13, R14, R15, R8, R9, SI, SP,
 };
 #[cfg(target_arch = "aarch64")]
-pub(crate) use processor::{FRAME, PC, PSTATE, SP, X15};
+pub(crate) use processor::{PC, PSTATE, SP, X15};
 
 /// A kernel stack is this long, and its last words say whether its processor takes interrupts and
 /// which processor that is. The way back into the kernel's code has these numbers in its

@@ -18,13 +18,24 @@ path = "src/main.rs"
 name = "dsw-disk"
 path = "src/disk.rs"
 
+[features]
+# For whoever looks for what a guest needs: `DSW_LEAVE_OUT` names one value that the settings are made without. No build
+# that anybody gets has it.
+leave-out = ["dsw-system/leave-out"]
+
 [dependencies]
 dsw-nt = { path = "../../kernel/nt" }
 dsw-system = { path = "../../system" }
 dsw-volume = { path = "../../volume" }
+# What the kernel's maker gives on the web alone.
+dsx-api = { path = "../../../../dsx/api" }
 dsx-files = { path = "../../../../dsx/files" }
 dsx-memory = { path = "../../../../dsx/memory" }
 dsx-syscall = { path = "../../../../dsx/syscall", features = ["compartment-on-linux"] }
+
+[target.'cfg(windows)'.dependencies]
+# Whether the computer lets a program use its hypervisor.
+dsx-process = { path = "../../../../dsx/process" }
 
 [build-dependencies]
 dsw-exe-resources = { path = "../packaging/windows/resources" }

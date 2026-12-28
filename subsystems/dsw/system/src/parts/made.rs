@@ -15,11 +15,12 @@ use std::time::UNIX_EPOCH;
 use dsw_nt::linked::Files;
 use dsw_nt::made::{add_edition, add_to_software, add_to_system, add_to_user};
 use dsw_nt::release::Release;
-use dsw_nt::settings::{rights, wide, Settings, TEXTS};
+use dsw_nt::settings::{rights, wide, Settings, BYTES, TEXTS};
 
 use super::chosen::{choose, Part};
 use super::packed::{common, text};
 use super::places::{self, Place};
+use super::policy;
 use super::says::{File, Says};
 use super::sockets::Sockets;
 use super::unread::{count, Unread};
@@ -111,6 +112,36 @@ pub fn settings(
     zones::put(&mut new.software, zones::this_year());
     new.drivers = drivers::apart(&mut new.system);
     Ok(new)
+}
+
+/// Adds what `edition` may do, as its file in the system's `folder` says. A system that has no such file has it from the
+/// edition's parts.
+fn add_policy(system: &mut Settings, folder: &Path, edition: &str) -> Result<(), String> {
+    let file = folder.join(policy::file(edition));
+    let failed = |why: String| format!("what the edition {edition} may do: {why}");
+    let told = match fs::read(&file) {
+        Err(why) if why.kind() == io::ErrorKind::NotFound => return Ok(()),
+        told => told.map_err(|why| failed(format!("{}: {why}", file.display())))?,
+    };
+    let kept = text(&[], told).and_then(|told| policy::kept(&told));
+    let product = system.key(r"ControlSet001\Control\ProductOptions");
+    product.set("ProductPolicy", BYTES, kept.map_err(failed)?);
+    Ok(())
+}
+
+/// The value that the settings are to be made without: its key and its name. Only a build that is for looking for what a
+/// guest needs (`is_for_looking`) hears what was `said`.
+fn left_out(is_for_looking: bool, said: Option<String>) -> Option<(String, String)> {
+    let said = said.filter(|_| is_for_looking)?;
+    let (key, name) = said.rsplit_once('\\')?;
+    Some((key.to_owned(), name.to_owned()))
+}
+
+fn left_out_here() -> Option<(String, String)> {
+    left_out(
+        cfg!(feature = "leave-out"),
+        std::env::var("DSW_LEAVE_OUT").ok(),
+    )
 }
 
 /// Gives every key of `new` its rights, where a part has words for them. How many kinds of words are not understood. What
@@ -245,12 +276,15 @@ impl Made {
     /// comes or goes.
     pub fn state(&self) -> io::Result<String> {
         /// Raised when the same files are to give other settings.
-        const FORM: u32 = 16;
+        const FORM: u32 = 20;
         let mut state = format!("{FORM} {} {}", self.release.build, self.edition);
         for told in [Told::Parts, Told::Packages] {
             let changed = fs::metadata(self.installed.folder(told))?.modified()?;
             let changed = changed.duration_since(UNIX_EPOCH).unwrap_or_default();
             state.push_str(&format!(" {}", changed.as_nanos()));
+        }
+        if let Some((key, name)) = left_out_here() {
+            state.push_str(&format!(" without {key}\\{name}"));
         }
         Ok(state)
     }
@@ -283,9 +317,22 @@ impl Made {
         let parts = new.parts;
         add_to_system(&mut new.system);
         add_to_software(&mut new.software, &self.release);
-        add_edition(&mut new.software, &self.edition);
+        match add_edition(&mut new.system, &mut new.software, &self.edition) {
+            true => add_policy(&mut new.system, &self.installed.0, &self.edition)?,
+            false => says(&format!(
+                "the edition {} is what its parts say",
+                self.edition
+            )),
+        }
         add_to_user(&mut new.default);
         add_to_user(&mut new.user);
+        if let Some((key, name)) = left_out_here() {
+            let is_there = new.system.at(&key).is_some() && new.system.key(&key).take(&name);
+            if !is_there {
+                return Err(format!("SYSTEM has no {name} in {key} to leave out"));
+            }
+            says(&format!("made without {name} in {key}"));
+        }
         let left = give_rights(&mut new);
         if left > 0 {
             says(&format!(
@@ -534,7 +581,17 @@ mod tests {
         );
         add_to_system(&mut new.system);
         add_to_software(&mut new.software, &release::SUPPORTED[0]);
-        add_edition(&mut new.software, crate::kept::EDITION);
+        let edition = crate::kept::EDITION;
+        assert!(add_edition(&mut new.system, &mut new.software, edition));
+        // Which product it is, is the same as there.
+        let there = system.read("system").unwrap().unwrap();
+        let there = Hive::read(&there).unwrap();
+        let product = r"ControlSet001\Control\ProductOptions";
+        let there = there.key(product).unwrap();
+        for name in ["OSProductPfn", "OSProductContentId"] {
+            let ours = new.system.at(product).unwrap().value(name).unwrap();
+            assert_eq!(ours.1, wide(&there.text(name).unwrap()), "{name}");
+        }
         let mut made = [
             flat(&new.system.file("SYSTEM")),
             flat(&new.software.file("SOFTWARE")),
@@ -624,7 +681,73 @@ mod tests {
         let about = new.software.key(r"Microsoft\Windows NT\CurrentVersion");
         for name in ["CurrentBuild", "CurrentBuildNumber"] {
             let (_, said) = about.value(name).unwrap();
-            assert_eq!(*said, wide(&windows.build), "{name}");
+            let all = || {
+                // Which parts say one, for a computer that nobody can look at any more.
+                let store = Installed(programs.parent().unwrap().to_owned());
+                let common = common(&store.unpacker().unwrap()).unwrap();
+                let parts = choose(&store, &common, &windows.edition, build, &|_| {}).unwrap();
+                let parts = parts.into_iter().map(|one| one.file);
+                let names = ["versioninfo", "enablement", "ekb"];
+                let of_it = parts.filter(|file| names.iter().any(|name| file.contains(name)));
+                let all = store.names(Told::Parts).unwrap().into_iter();
+                let there = all.filter(|file| file.contains(&format!("_10.{build}.")));
+                (of_it.collect::<Vec<_>>(), there.collect::<Vec<_>>())
+            };
+            assert!(
+                *said == wide(&windows.build),
+                "{name}: {said:?} by {:?}",
+                all()
+            );
+        }
+        // The part says what one of the editions that share it may do, the one with the most rights, and that edition's own
+        // file says the same.
+        const PRODUCT: &str = r"ControlSet001\Control\ProductOptions";
+        let folder = programs.parent().unwrap();
+        let said = |system: &Settings| {
+            let (_, policy) = system.at(PRODUCT)?.value("ProductPolicy")?;
+            Some(policy.clone())
+        };
+        let shared = said(&new.system).unwrap();
+        let editions = fs::read_dir(folder.join("System32/spp/tokens/skus")).unwrap();
+        let editions = editions.map(|one| one.unwrap().file_name().into_string().unwrap());
+        let mut others = Vec::new();
+        for edition in editions {
+            let mut own = Settings::default();
+            // Some only bring what others may use, and say nothing of an edition.
+            if add_policy(&mut own, folder, &edition).is_err() {
+                continue;
+            }
+            let Some(own) = said(&own) else {
+                continue;
+            };
+            let (part, file) = (policy::values(&shared), policy::values(&own));
+            let names: std::collections::BTreeSet<_> = part.keys().chain(file.keys()).collect();
+            let differs = names
+                .into_iter()
+                .filter(|name| part.get(*name) != file.get(*name));
+            let differs = differs.map(|name| (name.clone(), part.get(name), file.get(name)));
+            let differs: Vec<_> = differs.map(|one| format!("{one:?}")).collect();
+            others.push((differs.len(), own == shared, edition, differs));
+        }
+        others.sort();
+        let is_one = others.iter().any(|(_, is_same, ..)| *is_same);
+        // A server's part is not what this says, and nobody makes a guest of one: `source::choose` takes no such system.
+        // What differs there from the nearest edition is told all the same.
+        if !is_one {
+            for (count, _, edition, differs) in others.iter().take(2) {
+                println!("the part's policy and that of {edition} differ in {count}: {differs:#?}");
+            }
+        }
+        assert!(is_one || windows.kind != "Client");
+        add_policy(&mut new.system, folder, &windows.edition).unwrap();
+        // The system has a list of its own of the products that there are.
+        let list = fs::read(programs.join("pkeyhelper.dll")).unwrap();
+        if add_edition(&mut new.system, &mut new.software, &windows.edition) {
+            let product = new.system.at(PRODUCT).unwrap();
+            for name in ["OSProductPfn", "OSProductContentId"] {
+                let (_, said) = product.value(name).unwrap();
+                assert!(list.windows(said.len()).any(|one| one == said), "{name}");
+            }
         }
         // Without these no signature is trusted.
         let trusted = r"Microsoft\SystemCertificates\ROOT\Certificates";
@@ -716,6 +839,19 @@ mod tests {
         assert!(!given.windows(10).any(|part| part == of_an_account));
         let system = Rights::of_key(&of_text("D:P(A;;KA;;;SY)").unwrap()).unwrap();
         assert_eq!(Rights::of_key(&given), Some(system));
+    }
+
+    #[test]
+    fn w_fr4_nothing_is_left_out_of_the_settings_but_in_a_build_for_looking() {
+        let said = || Some(r"ControlSet001\Control\Own\Value".to_owned());
+        assert_eq!(left_out(false, said()), None);
+        assert_eq!(left_out(true, None), None);
+        let expected = (r"ControlSet001\Control\Own".to_owned(), "Value".to_owned());
+        assert_eq!(left_out(true, said()), Some(expected));
+        let mut all = Settings::default();
+        all.key("Own").number("Value", 1);
+        assert!(all.key("Own").take("VALUE") && !all.key("Own").take("Value"));
+        assert!(all.at("Own").unwrap().value("Value").is_none());
     }
 
     #[test]

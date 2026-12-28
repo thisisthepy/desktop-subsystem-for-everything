@@ -6,6 +6,17 @@ use dsw_exe_resources::{embed, names};
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     embed("dsw-kernel", &names::KERNEL);
+    // It starts also where the host has no interface to its hypervisor, so that it can say so.
+    let of = |what: &str| std::env::var(format!("CARGO_CFG_TARGET_{what}")).unwrap_or_default();
+    if of("ENV") == "msvc" && of("ARCH") == "x86_64" {
+        for argument in [
+            "/DELAYLOAD:WinHvPlatform.dll",
+            "delayimp.lib",
+            "/DEPENDENTLOADFLAG:0x800",
+        ] {
+            println!("cargo:rustc-link-arg-bin=dsw-kernel={argument}");
+        }
+    }
 
     println!("cargo:rerun-if-env-changed=DSW_DISK_DRIVER");
     let driver = std::env::var_os("DSW_DISK_DRIVER").filter(|path| !path.is_empty());

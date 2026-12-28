@@ -812,6 +812,24 @@ impl std::fmt::Display for Told<'_> {
             ] {
                 write!(to, " {what} {}x{}", count(called), count(calling) / 1000)?;
             }
+            write!(
+                to,
+                ", by the clock the runs lasted {} us and the calls for registers, states, processors and \
+                 looks {} us, waited for the memory {} times for {} us and to count {} times for {} us",
+                us(Work::LastedRun),
+                us(Work::LastedOthers),
+                count(Work::Stood),
+                us(Work::Standing),
+                count(Work::StoodToLook),
+                us(Work::StandingToLook)
+            )?;
+        }
+        if count(Work::BesideAnother) != 0 {
+            write!(
+                to,
+                ", answered {} times while another thread had the other half of its core",
+                count(Work::BesideAnother)
+            )?;
         }
         if count(Work::LongRuns) != 0 {
             write!(

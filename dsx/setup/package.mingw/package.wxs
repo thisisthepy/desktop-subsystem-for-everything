@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The package (MSI) of a subsystem that has programs, a place on the path and no service, which
+  package.ps1 builds and setup.exe installs.
+
+  It puts the subsystem's files in one folder of Program Files for every user of the computer, and that
+  folder on the system PATH. It changes nothing else of Windows, and a removal takes all of it back.
+  What the programs keep for a user is in that user's profile, and stays.
+
+  Build variables (-d): Version, Name (such as DSX), Comments (what the list of installed apps says),
+  UpgradeCode, SourceDir (the folder with everything the package installs), Command (the program there
+  that the user starts) and Actions (the library with the package's own action, which ..\actions is).
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+    <Package Name="$(Name)"
+             Manufacturer="ThisIsThePy"
+             Version="$(Version)"
+             UpgradeCode="$(UpgradeCode)"
+             Scope="perMachine"
+             InstallerVersion="500"
+             Compressed="yes">
+        <!-- A package of the same version installs over the one already there too, as a repair
+             would, rather than beside it. -->
+        <MajorUpgrade Schedule="afterInstallExecute"
+                      AllowSameVersionUpgrades="yes"
+                      DowngradeErrorMessage="A newer $(Name) is already installed." />
+        <Property Id="ARPCOMMENTS" Value="$(Comments)" />
+        <Property Id="ARPURLINFOABOUT" Value="https://github.com/thisisthepy/desktop-subsystem-for-everything" />
+        <Media Id="1" Cabinet="files.cab" EmbedCab="yes" CompressionLevel="high" />
+
+        <!-- StopPrograms ends the subsystem's programs, so Windows Installer does not look for them itself. -->
+        <Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" />
+        <!-- Every installation, upgrade and repair replaces every file of the package, whatever
+             the versions say: the programs only work with the ones they were built with. -->
+        <Property Id="REINSTALLMODE" Value="amus" />
+        <!-- REINSTALL=ALL for another build of the installed version would ask for features this
+             product does not have yet, and install nothing. -->
+        <SetProperty Id="REINSTALL" Value="[NO_VALUE]" Before="CostFinalize" Sequence="both"
+                     Condition="NOT Installed AND REINSTALL" />
+
+        <!-- The folder keeps the rights that Program Files gives it: only an administrator may
+             change it. It is not to be chosen: elsewhere it would not have them. -->
+        <StandardDirectory Id="ProgramFiles64Folder">
+            <Directory Id="INSTALLFOLDER" Name="$(Name)" />
+        </StandardDirectory>
+
+        <ComponentGroup Id="Programs" Directory="INSTALLFOLDER">
+            <Files Include="$(SourceDir)\**">
+                <Exclude Files="$(SourceDir)\$(Command)" />
+            </Files>
+            <Component Id="Command" Guid="*">
+                <File Id="Command" Source="$(SourceDir)\$(Command)" KeyPath="yes" />
+                <Environment Id="Path" Name="PATH" Value="[INSTALLFOLDER]" Part="last" Action="set" System="yes" Permanent="no" />
+            </Component>
+        </ComponentGroup>
+
+        <Binary Id="Actions" SourceFile="$(Actions)" />
+        <SetProperty Id="StopPrograms" Value="[INSTALLFOLDER]" Sequence="execute" Before="StopPrograms" />
+        <CustomAction Id="StopPrograms" BinaryRef="Actions" DllEntry="StopPrograms" Execute="deferred" Impersonate="no" Return="ignore" />
+        <InstallExecuteSequence>
+            <!-- While a newer version removes this one, that one has done it. -->
+            <Custom Action="StopPrograms" Before="RemoveFiles" Condition="NOT UPGRADINGPRODUCTCODE" />
+        </InstallExecuteSequence>
+
+        <Feature Id="Main" Title="$(Name)" Level="1">
+            <ComponentGroupRef Id="Programs" />
+        </Feature>
+    </Package>
+</Wix>

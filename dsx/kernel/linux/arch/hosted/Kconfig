@@ -192,6 +192,27 @@ config HOSTED_TEST_LOCK_WAIT
 	  one for ever, and says what a lock costs that nobody else wants, beside the generic one.
 	  For a kernel that is made to be tested.
 
+config HOSTED_TEST_PAGES_USED
+	bool "End the kernel where a page that is used is taken for a free one"
+	depends on DEBUG_LIST
+	help
+	  Keeps which pages are allocated beside the allocator's own records, and panics where one of them
+	  is allocated once more, or its memory is about to go to the host. Where a list of pages is wrong,
+	  it says who allocated or freed the pages there last and what was done to the list. It also panics
+	  where a list of free pages is changed without the lock of its zone, and where a change of it is not
+	  there as that lock is let go of. For a kernel that is made to be tested: it takes 32 bytes for each
+	  page that was ever used, 7 MiB for the changes, and time for each page that is allocated.
+
+config HOSTED_TEST_ONE_PROCESSOR
+	bool "End the kernel where two run as one processor"
+	depends on HOSTED_LOCK_WAIT
+	help
+	  A lock says who has it by the number of a processor, and the kernel's code runs as a processor on
+	  the host's thread and in the compartment of the program that the thread waits for. Were both to run
+	  at once, or one after the other had finished its work, a lock would keep neither out. Each lock that
+	  is taken or let go of checks that, and the kernel panics with the names of the two.
+	  For a kernel that is made to be tested: every lock costs more.
+
 config NR_CPUS
 	int "The most processors the kernel runs"
 	range 1 1 if !SMP

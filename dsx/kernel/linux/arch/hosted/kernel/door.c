@@ -448,6 +448,23 @@ static bool is_code(unsigned long ip)
 	return area && (area->flags & VM_FLUSH_RESET_PERMS);
 }
 
+/*
+ * For a kernel that is made to be tested: code that leaves its compartment for a word among the kernel's constants,
+ * which every process has. `why` is what the processor said of the fault.
+ */
+static void tell_constant(unsigned long ip, unsigned long address, unsigned long why)
+{
+	static atomic_t times = ATOMIC_INIT(0);
+	unsigned int count;
+
+	if (address < (unsigned long)__start_rodata || address >= (unsigned long)__end_rodata)
+		return;
+	count = atomic_inc_return(&times);
+	if (is_power_of_2(count))
+		pr_warn("hosted: %u times code left its compartment for one of the kernel's constants: that at vmlinux+%#lx for vmlinux+%#lx, with %#lx\n",
+			count, ip - (unsigned long)_text, address - (unsigned long)_text, why);
+}
+
 bool hosted_went_outside(unsigned long irqs_on)
 {
 	struct thread_struct *thread = &current->thread;
@@ -482,6 +499,8 @@ bool hosted_went_outside(unsigned long irqs_on)
 								     "the first is none of the kernel's code");
 		return false;
 	}
+	if (IS_ENABLED(CONFIG_HOSTED_TEST_PAGES_USED))
+		tell_constant(ip, READ_ONCE(words[HOSTED_DOOR_IP + 2]), READ_ONCE(words[HOSTED_DOOR_IP + 3]));
 	hosted_spent_leaves();
 	/* Of a call of the host's and of hosted_go_outside(), whoever called that. */
 	hosted_spent_left(at_touch(current) ? HOSTED_SPENT_MEMORY :

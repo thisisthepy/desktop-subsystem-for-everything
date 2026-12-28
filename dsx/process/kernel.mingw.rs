@@ -997,6 +997,11 @@ impl crate::guests::Process for Guest {
     }
 
     fn piece_shut(&self, piece: u64) -> Option<bool> {
+        #[cfg(feature = "settle-dump")]
+        if dsx_kernel::pressure::pieces_are_told() {
+            // As one that is not there: the process is waited for until it let go of it.
+            return Some(false);
+        }
         (self.pool_at != 0).then(|| self.peer.take_piece(self.pool_at + piece))
     }
 

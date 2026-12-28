@@ -664,6 +664,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "dsx-setup-actions"
+version = "0.1.0"
+dependencies = [
+ "dsx-setup",
+]
+
+[[package]]
 name = "dsx-shell"
 version = "0.1.0"
 dependencies = [

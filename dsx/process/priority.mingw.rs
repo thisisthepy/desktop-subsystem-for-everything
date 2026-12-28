@@ -6,6 +6,10 @@
 //! of its code. The threads that do that run ahead of their process's class, and at full speed, for as
 //! long as it takes ([`Ahead`]).
 
+#[cfg(feature = "settle-dump")]
+#[path = "fast.mingw.rs"]
+mod fast;
+
 use super::Level;
 use std::io::{Error, Result};
 use std::os::windows::io::{AsRawHandle, BorrowedHandle};
@@ -90,6 +94,8 @@ fn set(process: HANDLE, level: Level) -> Result<()> {
                 ))
             })
     };
+    #[cfg(feature = "settle-dump")]
+    fast::tell(process, level);
     match done {
         // One that ended meanwhile needs none.
         Err(_) if ended(process) => Ok(()),

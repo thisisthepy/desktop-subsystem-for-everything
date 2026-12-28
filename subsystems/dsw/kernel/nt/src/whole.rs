@@ -181,8 +181,9 @@ impl<'a> Looked<'a> {
         for index in 0..usize::from(u16_at(bytes, 2).ok_or_else(cut)?) {
             let place = u32_at(list, index * 4).ok_or_else(cut)?;
             let long = left.min(PART);
-            if self.cell(place, false)?.len() < long {
-                return Err(cut());
+            // The last one as well, whatever is left for it: the kernel removes the value otherwise.
+            if self.cell(place, false)?.len() < PART {
+                return Err("a part of a long value is in a cell that is too short".to_owned());
             }
             if is_text {
                 self.text(place as usize + 4, long, true);
@@ -341,6 +342,33 @@ mod tests {
         own.rights = Some(rights.into());
         own.key("A");
         check(&own.file("TEST")).unwrap();
+    }
+
+    #[test]
+    fn w_fr1_every_part_of_a_long_value_has_a_whole_cell() {
+        for len in [PART + 1, 2 * PART - 1, 2 * PART, 2 * PART + 5000] {
+            let mut all = Settings::default();
+            all.key("Own").set("Long", BYTES, vec![7; len]);
+            let mut file = all.file("TEST");
+            assert_eq!(check(&file), Ok(()), "{len}");
+            // The list of the parts, by the cell that names it.
+            let head = file.windows(4).position(|one| one == [b'd', b'b', 2, 0]);
+            let head = head.or_else(|| file.windows(4).position(|one| one == [b'd', b'b', 3, 0]));
+            let head = head.unwrap();
+            let count = usize::from(u16_at(&file, head + 2).unwrap());
+            let list = CELLS + u32_at(&file, head + 4).unwrap() as usize + 4;
+            let last = u32_at(&file, list + (count - 1) * 4).unwrap() as usize + CELLS;
+            let size = (PART + 8) as i32;
+            assert_eq!(u32_at(&file, last), Some(-size as u32), "{len}");
+            // As short as what is in it, with the rest a cell that nothing uses. The kernel removed those.
+            let used = (len - (count - 1) * PART + 4).next_multiple_of(8) as i32;
+            if used == size {
+                continue;
+            }
+            put(&mut file, last, -used as u32);
+            put(&mut file, last + used as usize, (size - used) as u32);
+            assert!(check(&file).unwrap_err().contains("too short"), "{len}");
+        }
     }
 
     #[test]

@@ -56,6 +56,41 @@ pub(crate) fn processor() -> usize {
     unsafe { windows_sys::Win32::System::Threading::GetCurrentProcessorNumber() as usize }
 }
 
+/// The other processor of the core that `processor` is a half of, where it is one.
+#[cfg(feature = "counts")]
+pub(crate) fn beside(processor: usize) -> Option<usize> {
+    use windows_sys::Win32::System::SystemInformation::{
+        GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION,
+    };
+    static CORES: std::sync::OnceLock<Vec<(usize, u8)>> = std::sync::OnceLock::new();
+    let cores = CORES.get_or_init(|| {
+        let mut sets = vec![SYSTEM_CPU_SET_INFORMATION::default(); 64];
+        let mut length = 0;
+        // SAFETY: the call is told how long the buffer is. No process is named.
+        let read = unsafe {
+            let room = std::mem::size_of_val(&sets[..]) as u32;
+            GetSystemCpuSetInformation(
+                sets.as_mut_ptr(),
+                room,
+                &mut length,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        let one = size_of::<SYSTEM_CPU_SET_INFORMATION>();
+        sets.truncate(if read == 0 { 0 } else { length as usize / one });
+        (sets.iter())
+            // SAFETY: the system knows no other kind of entry, and wrote each.
+            .map(|set| unsafe { set.Anonymous.CpuSet })
+            .map(|set| (usize::from(set.LogicalProcessorIndex), set.CoreIndex))
+            .collect()
+    });
+    let own = cores.iter().find(|one| one.0 == processor)?.1;
+    (cores.iter())
+        .find(|one| one.1 == own && one.0 != processor)
+        .map(|one| one.0)
+}
+
 /// Whether one call of the host's wakes the other side and has this one sleep ([`Shared::hand_over`]).
 /// The host gives the woken thread the processor that the other one leaves, or another at once, and none
 /// of the two waits awake for the other.

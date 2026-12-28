@@ -6,6 +6,7 @@
 //! The program of a guest process is linked as `link_guest_program.rs` says: a subsystem's
 //! build script includes that file (`include!`) and calls it with its binary's name.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 /// What a subsystem calls its kernel's program and the program of a guest process.
@@ -40,6 +41,16 @@ pub fn kernel(program: &Kernel<'_>) -> ! {
 /// [`kernel`], which adds `test_words` to the kernel's command line when it was made to be tested
 /// (the feature `settle-dump`), and to no other: what has the guest say how far its start is.
 pub fn kernel_with(program: &Kernel<'_>, test_words: &str) -> ! {
+    run(program, std::env::args_os().skip(1).collect(), test_words)
+}
+
+/// [`kernel`] with `arguments` in the place of those the program was started with: for a subsystem whose
+/// kernel a user starts by hand, with what is installed beside its program.
+pub fn kernel_given(program: &Kernel<'_>, arguments: Vec<OsString>) -> ! {
+    run(program, arguments, "")
+}
+
+fn run(program: &Kernel<'_>, arguments: Vec<OsString>, test_words: &str) -> ! {
     #[cfg(any(
         all(windows, any(target_arch = "x86_64", target_arch = "aarch64")),
         all(
@@ -48,7 +59,7 @@ pub fn kernel_with(program: &Kernel<'_>, test_words: &str) -> ! {
         ),
         all(target_os = "macos", target_arch = "aarch64")
     ))]
-    crate::ended::end(crate::kernel_main::run(program, test_words));
+    crate::ended::end(crate::kernel_main::run(program, arguments, test_words));
     #[cfg(not(any(
         all(windows, any(target_arch = "x86_64", target_arch = "aarch64")),
         all(
@@ -58,7 +69,7 @@ pub fn kernel_with(program: &Kernel<'_>, test_words: &str) -> ! {
         all(target_os = "macos", target_arch = "aarch64")
     )))]
     {
-        let _ = (program, test_words);
+        let _ = (program, arguments, test_words);
         eprintln!("this host has no compartments to run a guest's processes in yet");
         std::process::exit(crate::exit_code::NOT_RUN.into())
     }

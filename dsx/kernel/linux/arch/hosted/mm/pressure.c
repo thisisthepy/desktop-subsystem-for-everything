@@ -21,6 +21,7 @@
 #include <linux/mm.h>
 #include <linux/poll.h>
 #include <linux/proc_fs.h>
+#include <linux/psi.h>
 #include <linux/seq_file.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
@@ -241,21 +242,27 @@ static const struct proc_ops pressure_ops = {
 	.proc_release	= pressure_release,
 };
 
+/* psi.c makes the folder, where there is PSI and it is not turned off. */
+static bool __init has_folder(void)
+{
+#ifdef CONFIG_PSI
+	return !static_key_enabled(&psi_disabled);
+#else
+	return false;
+#endif
+}
+
 /*
  * After PSI's own files, where this kernel has PSI for its processor and its disks: its memory
  * file is this one instead, since the memory is the host's.
  */
 static int __init pressure_init(void)
 {
-	struct proc_dir_entry *folder;
-
-	remove_proc_subtree("pressure/memory", NULL);
-	if (proc_create("pressure/memory", 0666, NULL, &pressure_ops))
-		return 0;
-	folder = proc_mkdir("pressure", NULL);
-	if (!folder || !proc_create("memory", 0666, folder, &pressure_ops))
+	if (has_folder())
+		remove_proc_subtree("pressure/memory", NULL);
+	else if (!proc_mkdir("pressure", NULL))
 		return -ENOMEM;
-	return 0;
+	return proc_create("pressure/memory", 0666, NULL, &pressure_ops) ? 0 : -ENOMEM;
 }
 late_initcall(pressure_init);
 #endif

@@ -409,6 +409,17 @@ fn nfr5_a_fault_in_the_kernels_code_is_reported_and_the_host_process_goes_on() {
     assert_eq!(fault.kind, FaultKind::Access);
     assert_eq!(fault.at, CODE);
     assert_eq!(fault.address, Some(0x1000));
+    let seen = dsx_kernel::fault::seen().unwrap().to_string();
+    let flags = format!(" {:#x}", fault.flags);
+    assert!(
+        seen.contains("; registers: ") && seen.contains(&flags),
+        "{seen}"
+    );
+    // Windows says that nothing is there: free addresses.
+    if cfg!(windows) {
+        assert!(seen.contains("is 0xc0000005, and it has "), "{seen}");
+        assert!(seen.contains(" at the address, state 0x10000, "), "{seen}");
+    }
 
     // The host's thread is as it was: a kernel that works still runs, and says so.
     let ended = run(&sample(), &options(), &mut output).unwrap();

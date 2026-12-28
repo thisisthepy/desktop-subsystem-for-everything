@@ -15,6 +15,10 @@
 //! moment its stall reaches what it asked for, and only while memory is low. The kernel's own
 //! ([`super::SHORT`]) needs none: it is told in the callback that memory ran low.
 
+#[cfg(feature = "counts")]
+#[path = "pressure_trial.mingw.rs"]
+pub(crate) mod trial;
+
 use super::{Figures, Level, Stall, SHORT};
 use std::ffi::c_void;
 use std::io;
@@ -128,6 +132,9 @@ struct State {
     /// The wait registered now.
     wait: Option<Owned>,
     notifications: Option<Notifications>,
+    /// The shortages that a build which counts is told of besides.
+    #[cfg(feature = "counts")]
+    trial: Option<trial::Shortages>,
 }
 
 struct Shared {
@@ -172,11 +179,21 @@ impl Watches {
                 state: Mutex::new(State {
                     wait: None,
                     notifications: None,
+                    #[cfg(feature = "counts")]
+                    trial: None,
                 }),
                 timer: (timer != 0).then_some(Timer(timer)),
             }
         });
         let watches = Self(shared);
+        #[cfg(feature = "counts")]
+        {
+            let shared = watches.0.clone();
+            let trial = trial::Shortages::start(move || (shared.fired)(SHORT));
+            (watches.0.state.lock())
+                .unwrap_or_else(PoisonError::into_inner)
+                .trial = trial;
+        }
         let started = notifications.and_then(|notifications| {
             let mut state = watches
                 .0
@@ -230,6 +247,15 @@ impl Watches {
 
 impl Drop for Watches {
     fn drop(&mut self) {
+        #[cfg(feature = "counts")]
+        {
+            // Its thread ends with this, and does not wait for the lock.
+            let trial = (self.0.state.lock())
+                .unwrap_or_else(PoisonError::into_inner)
+                .trial
+                .take();
+            drop(trial);
+        }
         let wait = (self.0.state.lock())
             .unwrap_or_else(PoisonError::into_inner)
             .wait

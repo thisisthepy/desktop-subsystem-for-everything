@@ -130,6 +130,11 @@ impl Sums {
         count(self.length())
     }
 
+    /// The sum of each piece, in their order.
+    pub fn each(&self) -> impl Iterator<Item = &[u8]> {
+        self.0[HEAD..].chunks_exact(32)
+    }
+
     /// Whether `bytes` are the piece `piece`.
     pub fn is(&self, piece: u64, bytes: &[u8]) -> bool {
         let at = usize::try_from(piece)

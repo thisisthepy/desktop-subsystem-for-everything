@@ -21,9 +21,15 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
     EXCEPTION_RECORD, LPTOP_LEVEL_EXCEPTION_FILTER,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
+use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadStackLimits};
 
-use super::{going_on, hosts_flags, kernel_code, leaves, note, stack_word, FaultKind, Goes, Last};
+use crate::interrupt::Frame;
+
+use super::{
+    going_on, hosts_flags, kernel_code, leaves, note, stack_word, FaultKind, Goes, Last, Region,
+    Seen,
+};
 
 const CONTINUE_EXECUTION: i32 = -1;
 const CONTINUE_SEARCH: i32 = 0;
@@ -97,13 +103,14 @@ unsafe extern "system" fn taken(exception: *mut EXCEPTION_POINTERS) -> i32 {
             }
             return CONTINUE_EXECUTION;
         }
+        let registers = crate::interrupt::frame(context);
         return leave(
             note(
                 pc(context),
                 sp(context),
                 FaultKind::Stack,
                 touched(),
-                flags(context),
+                || seen(record, registers, touched()),
                 whole,
                 |_, _| None,
             ),
@@ -133,19 +140,48 @@ unsafe extern "system" fn taken(exception: *mut EXCEPTION_POINTERS) -> i32 {
         // call of the host's raises.
         _ => return leave(None, record, context),
     };
+    let registers = crate::interrupt::frame(context);
     leave(
         note(
             pc(context),
             sp(context),
             kind,
             address,
-            flags(context),
+            || seen(record, registers, address),
             whole,
             |entry, address| ask(record, context, entry, address),
         ),
         record,
         context,
     )
+}
+
+/// What there is to say of the fault `record`, on the thread with these `registers`.
+fn seen(record: &EXCEPTION_RECORD, registers: Frame, touched: Option<u64>) -> Seen {
+    // The third word of one that could not read a page is why.
+    let why = record.ExceptionCode == EXCEPTION_IN_PAGE_ERROR && record.NumberParameters >= 3;
+    Seen {
+        registers,
+        code: u64::from(record.ExceptionCode as u32),
+        why: why.then(|| record.ExceptionInformation[2] as u64),
+        region: touched.and_then(region),
+    }
+}
+
+/// What this process has at `at`. Nothing where no address is.
+fn region(at: u64) -> Option<Region> {
+    // SAFETY: a plain structure the call fills.
+    let mut it: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: the call only looks the address up, and the structure is as long as said.
+    let known = unsafe { VirtualQuery(at as _, &mut it, size_of::<MEMORY_BASIC_INFORMATION>()) };
+    (known != 0).then_some(Region {
+        start: it.BaseAddress as u64,
+        len: it.RegionSize as u64,
+        state: it.State,
+        protection: it.Protect,
+        kind: it.Type,
+        allocation: it.AllocationBase as u64,
+    })
 }
 
 /// Says where a thread of this process stopped on a single step, which nothing here asks for:

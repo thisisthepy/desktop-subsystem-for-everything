@@ -1,6 +1,6 @@
 # Publishes a release of DSX: the release v<version> on GitHub, with the installers and packages of
-# DSL for the hosts it runs on, the sources their licences ask for, SHA256SUMS.txt, and notes from
-# the version's section of CHANGELOG.md. DSW and DSG have no installer yet, as neither runs an app.
+# DSL, DSW and DSG for the hosts they start on, the sources their licences ask for, SHA256SUMS.txt, and
+# notes from the version's section of CHANGELOG.md.
 #
 # It runs only by hand, and nothing starts it on a push. What it may publish depends on the branch
 # it runs on (.github/scripts/release/release-branch-channel.sh), which is checked before anything
@@ -113,7 +113,7 @@ jobs:
       - name: Download the installers, the packages and the sources
         uses: actions/download-artifact@v4
         with:
-          pattern: dsl-{windows,linux,macos,kernel-source}-*
+          pattern: ds{l,w,g}-{windows,linux,macos,kernel-source}-*
           path: .scratch/artifacts
 
       - name: Take the files of the release and give them their names

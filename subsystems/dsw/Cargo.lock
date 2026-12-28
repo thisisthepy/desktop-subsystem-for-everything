@@ -430,8 +430,10 @@ dependencies = [
  "dsw-nt",
  "dsw-system",
  "dsw-volume",
+ "dsx-api",
  "dsx-files",
  "dsx-memory",
+ "dsx-process",
  "dsx-syscall",
 ]
 

@@ -69,14 +69,19 @@ artifacts() {
     echo 0.0.1 > "$from/dsl-linux-amd64/desktop-subsystem-for-linux-0.0.1-1.x86_64.rpm"
     echo 0.0.1 > "$from/dsl-linux-arm64/desktop-subsystem-for-linux-0.0.1-1.aarch64.rpm"
     echo 0.0.1 > "$from/dsl-macos-arm64/dsl-0.0.1-macos-arm64.pkg"
-    for arch in x86_64 arm64 arm64-macos; do
-        mkdir -p "$from/dsl-kernel-source-$arch"
-        echo source > "$from/dsl-kernel-source-$arch/kernel-source.tar.gz"
+    for arch in dsl-kernel-source-{x86_64,arm64,arm64-macos} dsg-kernel-source-x86_64; do
+        mkdir -p "$from/$arch"
+        echo source > "$from/$arch/kernel-source.tar.gz"
     done
+    mkdir -p "$from"/{dsw-windows-x64,dsg-windows-x64,dsg-linux-amd64,dsg-linux-amd64-glibc-source}
+    for arch in dsw dsg; do echo 0.0.1 > "$from/$arch-windows-x64/$arch-setup-0.0.1-x64.exe"; done
+    echo 0.0.1 > "$from/dsg-linux-amd64/dsg_0.0.1_amd64.deb"
+    echo 0.0.1 > "$from/dsg-linux-amd64/dsg-0.0.1-1.x86_64.rpm"
+    echo source > "$from/dsg-linux-amd64-glibc-source/glibc_2.39.dsc"
 }
 
 a_release_has_every_file_and_no_other() {
-    local all="windows-x64 windows-arm64 linux-x64 linux-arm64 macos-arm64" hosts out file
+    local all="windows-x64 windows-arm64 linux-x64 linux-arm64 macos-arm64 dsw-windows-x64 dsg-windows-x64 dsg-linux-x64" hosts out file names
     artifacts "$work/artifacts"
     for hosts in "" "$all"; do
         out="$work/out"
@@ -86,6 +91,13 @@ a_release_has_every_file_and_no_other() {
         diff <(bash $scripts/assets.sh names --version 0.0.1 ${hosts:+--hosts "$hosts"} | sort) <(ls "$out" | sort) \
             || fail "the files are not those that were named"
     done
+    # Every subsystem has an installer, for each host that its kernel starts on.
+    names="$(bash $scripts/assets.sh names --version 0.0.1)"
+    for file in DSW-v0.0.1-win-x64-setup.exe DSG-v0.0.1-win-x64-setup.exe DSG-v0.0.1-linux-x64.{deb,rpm} \
+        DSG-v0.0.1-kernel-source-x64.tar.gz DSG-v0.0.1-glibc-source-x64.tar DSL-v0.0.1-win-x64-setup.exe; do
+        grep -qxF "$file" <<< "$names" || fail "a release has no $file"
+    done
+    refused bash $scripts/assets.sh names --version 0.0.1 --hosts dsw-linux-x64
     out="$work/out"
     rm -rf "$out"
     bash $scripts/assets.sh gather --version 0.0.1 "$work/artifacts" "$out"
@@ -97,21 +109,36 @@ a_release_has_every_file_and_no_other() {
 
     echo 0.0.1-dev.7 > "$out/DSL-v0.0.1-win-x64-setup.exe"
     echo 0.0.2 > "$out/DSL-v0.0.1-linux-x64.deb"
+    echo 0.0.2 > "$out/DSW-v0.0.1-win-x64-setup.exe"
     rm "$out/DSL-v0.0.1-kernel-source-arm64.tar.gz"
     : > "$out/DSL-v0.0.1-linux-arm64.rpm"
     echo other > "$out/other.txt"
     refused bash $scripts/assets.sh check --version 0.0.1 "$out"
-    for file in DSL-v0.0.1-win-x64-setup.exe DSL-v0.0.1-linux-x64.deb DSL-v0.0.1-kernel-source-arm64.tar.gz \
+    for file in DSL-v0.0.1-win-x64-setup.exe DSL-v0.0.1-linux-x64.deb DSW-v0.0.1-win-x64-setup.exe DSL-v0.0.1-kernel-source-arm64.tar.gz \
         DSL-v0.0.1-linux-arm64.rpm other.txt; do
         [[ "$said" == *"$file"* ]] || fail "the check does not name $file"
     done
     for file in dsl-linux-arm64-glibc-source/glibc_2.39.dsc dsl-kernel-source-x86_64/kernel-source.tar.gz \
-        dsl-windows-x64/setup-0.0.1-x64.exe; do
+        dsl-windows-x64/setup-0.0.1-x64.exe dsw-windows-x64/dsw-setup-0.0.1-x64.exe \
+        dsg-kernel-source-x86_64/kernel-source.tar.gz dsg-linux-amd64/dsg_0.0.1_amd64.deb; do
         rm "$work/artifacts/$file"
         refused bash $scripts/assets.sh gather --version 0.0.1 "$work/artifacts" "$work/again"
         [[ "$said" == *"${file%%/*}"* ]] || fail "a release without $file does not name its artifact"
         mkdir -p "$work/artifacts/${file%%/*}"
         echo source > "$work/artifacts/$file"
+    done
+}
+
+# The release takes the artifacts that the names are from, and the build makes each of them.
+every_artifact_is_downloaded() {
+    grep -qF 'pattern: ds{l,w,g}-{windows,linux,macos,kernel-source}-*' "$workflow" || fail "the release downloads other artifacts"
+    local name
+    for name in "$work"/artifacts/*; do
+        name="$(basename "$name")"
+        case "$name" in
+            ds[lwg]-windows-* | ds[lwg]-linux-* | ds[lwg]-macos-* | ds[lwg]-kernel-source-*) ;;
+            *) fail "the release does not download $name" ;;
+        esac
     done
 }
 
@@ -132,7 +159,8 @@ the_notes_are_the_changelogs() {
         [[ ! -f "$work/out/$file" || "$notes" == *"$file"* ]] || fail "the notes do not name $file"
     done
     [[ "$notes" != *kernel-source-arm64* ]] || fail "the notes name a file that is not there"
-    for words in "The first." "not signed" "does not update itself" \
+    for words in "The first." "not signed" "does not update itself" "no app runs yet" dsw-kernel dsg-kernel \
+        "Apple Public Source License 2.0" \
         "WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos" "winfsp/tree/v"; do
         [[ "$notes" == *"$words"* ]] || fail "the notes do not say \"$words\""
     done
@@ -159,13 +187,14 @@ l_fr17_a_release_without_a_key_does_not_look_as_if_it_had_one() {
     fi
     grep -q 'names no list of releases' subsystems/dsl/host/core/src/update.rs || fail "the notes quote dsl update wrongly"
     grep -q 'names no list of releases' $scripts/release-notes.sh || fail "the notes do not say what dsl update says"
-    grep -qF "if (\$env:VERSION -match '-dev\\.') {" .github/workflows/build-installers.yml \
+    [[ "$(grep -cF "if (\$env:VERSION -match '-dev\\.') {" .github/workflows/build-installers.yml)" \
+        == "$(grep -c New-SelfSignedCertificate .github/workflows/build-installers.yml)" ]] \
         || fail "a release is signed with the certificate of a test"
 }
 
 readers
 for test in the_branch_decides the_version_follows_the_last_one only_the_official_repository_publishes \
-    a_release_has_every_file_and_no_other the_notes_are_the_changelogs the_changelog_has_a_section \
+    a_release_has_every_file_and_no_other every_artifact_is_downloaded the_notes_are_the_changelogs the_changelog_has_a_section \
     nothing_but_a_hand_starts_a_release l_fr17_a_release_without_a_key_does_not_look_as_if_it_had_one; do
     "$test"
     echo "ok    $test"

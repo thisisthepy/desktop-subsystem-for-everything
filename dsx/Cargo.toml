@@ -23,6 +23,7 @@ members = [
     "protocol/schema",
     "protocol/transport",
     "setup",
+    "setup/actions",
     "syscall",
     "window",
 ]

@@ -26,6 +26,7 @@
 
 #include <asm/host.h>
 #include <asm/own.h>
+#include <asm/records.h>
 #include <asm/report.h>
 
 #include "../../../mm/internal.h"
@@ -159,6 +160,10 @@ static unsigned long close_held(unsigned int count)
 	if (!count)
 		return 0;
 	for (at = 0; at < count; at++) {
+		unsigned long bit;
+
+		for_each_set_bit(bit, &held[at].free, PIECE_PAGES)
+			hosted_used_goes(held[at].pfn + bit, held[at].order[bit], "the pass of whole pieces");
 		asked[at][0] = held[at].pfn << PAGE_SHIFT;
 		asked[at][1] = held[at].away;
 	}
