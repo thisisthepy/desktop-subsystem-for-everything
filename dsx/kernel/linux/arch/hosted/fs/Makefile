@@ -7,6 +7,9 @@ obj-y += places.o
 obj-y += straight.o
 endif
 obj-$(CONFIG_HOSTED_DISK) += disk.o pieces.o room.o
+ifeq ($(CONFIG_HOSTED_DISK)$(CONFIG_HOSTED_TEST_MEMORY),yy)
+obj-y += marks_test.o
+endif
 obj-$(CONFIG_HOSTED_DATA) += checkpoint.o data.o given.o handles.o left.o locked.o order.o plain.o limit.o taken.o
 obj-$(CONFIG_HOSTED_TEST_DATA_CALLS) += calls_test.o
 ifeq ($(CONFIG_HOSTED_DATA)$(CONFIG_HOSTED_TEST_MEMORY),yy)
@@ -26,7 +29,7 @@ endif
 
 # Numbers that only one of the kernel's own files knows, as asm-offsets.h has them.
 ifdef CONFIG_HOSTED_DISK
-$(obj)/disk.o $(obj)/pieces.o: $(obj)/dax-offsets.h
+$(obj)/disk.o $(obj)/pieces.o $(obj)/marks_test.o: $(obj)/dax-offsets.h
 $(obj)/dax-offsets.h: $(obj)/dax-offsets.s FORCE
 	$(call filechk,offsets,__HOSTED_DAX_OFFSETS_H__)
 targets += dax-offsets.s

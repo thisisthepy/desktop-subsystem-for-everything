@@ -75,7 +75,7 @@ pub(super) fn takes_over(process: &Process, place: usize, door: u64) -> Result<b
         return Ok(false);
     }
     // It ran code of the compartment's, so it had no lock of this process.
-    let _memory = process.still();
+    let _memory = spent::stood(|| process.still());
     if !process.pool.has_given(door) {
         // Its calls enter no code of the kernel's.
         return Ok(true);
@@ -226,7 +226,7 @@ impl Inside {
         #[cfg(all(feature = "settle-dump", target_arch = "x86_64"))]
         if let Some((base, state)) = self.door {
             let at = state - base;
-            let _memory = _process.still();
+            let _memory = spent::stood_to_look(|| _process.still());
             if !_process.pool.has_given(at) {
                 return;
             }
@@ -349,7 +349,7 @@ impl Inside {
             process.applies(channel)?;
         }
         // No change takes the piece away meanwhile.
-        let _memory = process.still();
+        let _memory = spent::stood(|| process.still());
         let compartment = &process.compartment;
         if !process.pool.has_given(from) {
             return Ok(false);
@@ -390,7 +390,7 @@ impl Inside {
         }
         self.found = Some(from);
         // No change takes the piece away meanwhile. One that did before this has the thread ask again.
-        let _memory = process.still();
+        let _memory = spent::stood(|| process.still());
         let compartment = &process.compartment;
         if process.pool.has_given(from) && !compartment.has_kernel(from) {
             // SAFETY: the lock is held.
@@ -423,7 +423,7 @@ impl Inside {
         };
         let at = state - base;
         // It is attached, unless a change took it away since the thread entered.
-        let _memory = process.still();
+        let _memory = spent::stood(|| process.still());
         if !process.pool.has_given(at) {
             let from = process.pool.start_of(at);
             self.wanted = Some((from, Some((address, code))));
@@ -454,7 +454,7 @@ impl Inside {
         };
         // No change takes the stack away meanwhile, and the thread asks for it as for any other piece if one does
         // before it is there.
-        let _memory = process.still();
+        let _memory = spent::stood(|| process.still());
         registers::goes_back(thread, frame, |stack, words| {
             let at = stack - base;
             let last = at + (words.len() as u64 - 1) * 8;

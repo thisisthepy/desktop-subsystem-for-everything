@@ -6,7 +6,7 @@
  * mostly stands in the last page of it: below its stack pointer nothing is in use, and nobody reads
  * there. Android has some 850 threads at rest, nearly all asleep, so that is about three quarters of
  * what their stacks hold. The pages stay the stack's own. The host has their memory until the thread
- * goes that deep again, and they are zeroes then.
+ * goes that deep again, and what is in them then is undefined.
  *
  * It is part of the pass of small.c, so it is done when an app ended or the screen went off. A thread
  * that did not run since the last pass has used nothing since, and the host is not asked again.

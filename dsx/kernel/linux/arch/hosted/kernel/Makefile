@@ -13,10 +13,12 @@ obj-$(CONFIG_TTY) += console.o
 obj-$(CONFIG_SMP) += smp.o
 obj-$(CONFIG_HOSTED_LOCK_WAIT) += lock_wait.o
 obj-$(CONFIG_HOSTED_TEST_LOCK_WAIT) += lock_wait_test.o
+obj-$(CONFIG_HOSTED_TEST_ONE_PROCESSOR) += one_processor.o
 # The compile check builds these files in a kernel without their options too.
 CFLAGS_quota.o := -DCONFIG_CFS_BANDWIDTH=1
 CFLAGS_lock_wait.o := -DCONFIG_HOSTED_LOCK_WAIT=1
 CFLAGS_lock_wait_test.o := -DCONFIG_HOSTED_LOCK_WAIT=1
+CFLAGS_one_processor.o := -DCONFIG_HOSTED_LOCK_WAIT=1 -DCONFIG_HOSTED_TEST_ONE_PROCESSOR=1
 CFLAGS_waits.o := -DCONFIG_HOSTED_TEST_SPENT=1
 CFLAGS_answers.o := -DCONFIG_HOSTED_TEST_ANSWERS=1
 obj-$(CONFIG_HOSTED_TEST_COSTS) += costs_test.o

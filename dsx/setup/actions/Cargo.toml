@@ -1,0 +1,17 @@
+[package]
+name = "dsx-setup-actions"
+version = "0.1.0"
+description = "What the package of a subsystem without a service does on Windows besides putting files in place"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# The package carries it and never installs it: Windows Installer calls its functions.
+[lib]
+name = "dsx_setup_actions"
+path = "lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+[target.'cfg(windows)'.dependencies]
+dsx-setup.workspace = true

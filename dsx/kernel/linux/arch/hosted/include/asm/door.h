@@ -117,6 +117,19 @@ void hosted_guest_syscall(struct pt_regs *regs);
 /* Its touch of `address`, which `detail` says as HOSTED_LEFT_MEMORY does (kernel/guest.c). */
 void hosted_guest_memory(struct pt_regs *regs, unsigned long address, unsigned long detail);
 
+struct task_struct;
+#ifdef CONFIG_HOSTED_TEST_ONE_PROCESSOR
+/*
+ * This processor waits in the host for the thread of `task` from here on, which runs the kernel's code in its
+ * compartment in the processor's place, or NULL once it is back (kernel/one_processor.c).
+ */
+void hosted_test_lends(struct task_struct *task);
+#else
+static inline void hosted_test_lends(struct task_struct *task)
+{
+}
+#endif
+
 #ifdef CONFIG_HOSTED_DOOR
 /* As the kernel begins: it reads a copy of the host's table where a compartment has none. */
 void hosted_inside_begins(const struct hosted_host *host);

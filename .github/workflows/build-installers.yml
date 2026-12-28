@@ -1,5 +1,7 @@
 # Builds DSL's installers: setup.exe for Windows (x64 and ARM64), a .deb and an .rpm for Linux
-# (x86_64 and ARM64) and a .pkg for macOS (Apple silicon). Started by hand, by the Installer test,
+# (x86_64 and ARM64) and a .pkg for macOS (Apple silicon); DSW's setup.exe for Windows (x64); and
+# DSG's setup.exe for Windows (x64) and its .deb and .rpm for Linux (x86_64). DSW and DSG are for the
+# hosts that their kernels start on. Started by hand, by the Installer test,
 # which installs what this builds, or by the Release (release.yml), which publishes some of it. It
 # publishes nothing itself: what it made stays as artifacts of the run.
 #
@@ -7,6 +9,11 @@
 #   dsl-linux-amd64, dsl-linux-arm64      the .deb and the .rpm
 #   dsl-macos-arm64                       dsl-<version>-macos-arm64.pkg
 #   dsl-linux-<arch>-glibc-source         the source of the C library inside dsl-process
+#   dsw-windows-x64                       dsw-setup-<version>-x64.exe
+#   dsg-windows-x64                       dsg-setup-<version>-x64.exe
+#   dsg-linux-amd64                       DSG's .deb and .rpm
+#   dsg-linux-amd64-glibc-source          the source of the C library inside dsg-process
+#   dsg-kernel-source-x86_64              with a release's version: the source of DSG's kernel
 #   dsl-kernel-source-<kernel>            with a release's version: the source of the kernel in them
 #
 # Without a version it is a development build, 0.1.0-dev.<number of the run>. Its programs and
@@ -215,16 +222,17 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # The program of a distribution's process has the C library inside it, and needs a newer one
-  # than the computer the packages are made on has (build-guest-process.sh), so it is built apart.
+  # The program of a guest's process has the C library inside it, and needs a newer one than the
+  # computer the packages are made on has (build-guest-process.sh), so it is built apart.
   process-linux:
-    name: Build the guest process program (Linux, ${{ matrix.arch }})
+    name: Build the guest process program (${{ matrix.name }}, Linux, ${{ matrix.arch }})
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { arch: amd64, os: ubuntu-latest }
-          - { arch: arm64, os: ubuntu-24.04-arm }
+          - { name: DSL, of: dsl, arch: amd64, os: ubuntu-latest }
+          - { name: DSL, of: dsl, arch: arm64, os: ubuntu-24.04-arm }
+          - { name: DSG, of: dsg, arch: amd64, os: ubuntu-latest }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -233,8 +241,8 @@ jobs:
       - name: Keep the Rust build between runs
         uses: Swatinem/rust-cache@v2.9.3
         with:
-          workspaces: subsystems/dsl -> target
-          key: dsl-process-${{ matrix.arch }}
+          workspaces: subsystems/${{ matrix.of }} -> target
+          key: ${{ matrix.of }}-process-${{ matrix.arch }}
           save-if: ${{ github.ref == 'refs/heads/develop' }}
 
       # The library is Ubuntu's newest, as the archive keeps the source of no older one.
@@ -246,27 +254,27 @@ jobs:
           mkdir -p .scratch/glibc-source && cd .scratch/glibc-source
           apt-get source --download-only --only-source "glibc=$(dpkg-query -W -f '${source:Version}' libc6-dev)"
 
-      - name: Build dsl-process
+      - name: Build ${{ matrix.of }}-process
         run: |
           for version in $VERSION $NEXT; do
-            bash .github/scripts/installer/build-guest-process.sh "$version" ".scratch/guest-process/$version/dsl-process"
+            bash .github/scripts/installer/build-guest-process.sh "$version" ".scratch/guest-process/$version/${{ matrix.of }}-process" ${{ matrix.of }}
           done
 
-      - name: Upload dsl-process
+      - name: Upload ${{ matrix.of }}-process
         uses: actions/upload-artifact@v4
         with:
-          name: dsl-process-linux-${{ matrix.arch }}
+          name: ${{ matrix.of }}-process-linux-${{ matrix.arch }}
           path: .scratch/guest-process
           if-no-files-found: error
           include-hidden-files: true
           retention-days: 1
 
-      # dsl-process has the library inside it, so whoever offers the packages offers this source
+      # The program has the library inside it, so whoever offers the packages offers this source
       # at the same place, for as long as they do (the LGPL 2.1, section 6d).
       - name: Upload the C library's source
         uses: actions/upload-artifact@v4
         with:
-          name: dsl-linux-${{ matrix.arch }}-glibc-source
+          name: ${{ matrix.of }}-linux-${{ matrix.arch }}-glibc-source
           path: .scratch/glibc-source
           if-no-files-found: error
           include-hidden-files: true
@@ -490,6 +498,194 @@ jobs:
           path: |
             .scratch/packages-${{ env.NEXT }}/*.pkg
             .scratch/packages-${{ env.NEXT }}/program-*
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 1
+          compression-level: 0
+
+  # Only this image of the runners has Windows' whole driver kit.
+  dsw-driver:
+    name: Build the driver of DSW's disk
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and sign it for the guest
+        shell: pwsh
+        run: |
+          ./subsystems/dsw/guest/disk/build.ps1 -Out .scratch/driver
+          $left = Get-ChildItem .scratch/driver | Where-Object Extension -in '.pfx', '.pvk', '.key'
+          if ($left) { throw "a key was left: $($left.Name)" }
+
+      - name: Upload the driver
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsw-disk-driver
+          path: .scratch/driver/dswdisk.sys
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 1
+
+  dsg-kernel:
+    name: Build DSG's kernel
+    uses: ./.github/workflows/test-dsg-kernel.yml
+    with:
+      without_boot: true
+      kernel_source: ${{ inputs.version != '' && !contains(inputs.version, '-dev.') }}
+
+  # The subsystems whose kernel starts and that run no app yet.
+  windows-kernels:
+    name: Build setup.exe (${{ matrix.name }}, Windows, x64)
+    needs: [dsw-driver, dsg-kernel]
+    # What one of them lacks does not keep the other from being built.
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: DSW, of: dsw, part: dsw-disk-driver, with: "-Driver .scratch/part/dswdisk.sys" }
+          - { name: DSG, of: dsg, part: dsg-kernel-x86_64, with: "-Kernel .scratch/part" }
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Keep the Rust build between runs
+        uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: |
+            dsx -> target
+            subsystems/${{ matrix.of }} -> target
+          key: ${{ matrix.of }}-installer-x64
+          save-if: ${{ github.ref == 'refs/heads/develop' }}
+
+      - name: Download what was built on another computer
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.part }}
+          path: .scratch/part
+
+      - name: Install WiX 5
+        run: dotnet tool install --global wix --version 5.0.2
+
+      - name: Build setup.exe
+        run: |
+          $signed = @{}
+          if ($env:VERSION -match '-dev\.') {
+            $signed.Certificate = (New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=DSX test build' `
+              -CertStoreLocation Cert:\CurrentUser\My -KeyExportPolicy NonExportable).Thumbprint
+          }
+          foreach ($version in $env:VERSION, $env:NEXT | Where-Object { $_ }) {
+            subsystems/${{ matrix.of }}/host/packaging/windows/setup.ps1 -Version $version ${{ matrix.with }} @signed
+          }
+
+      # An installer with a part missing has to fail here, not on a user's computer.
+      - name: Check that a missing part fails the build
+        run: |
+          Get-ChildItem .scratch/part -File | ForEach-Object { Move-Item $_.FullName "$($_.FullName).gone" }
+          $ErrorActionPreference = 'Continue'
+          pwsh -NoProfile -Command "subsystems/${{ matrix.of }}/host/packaging/windows/setup.ps1 -Version 0.0.9 ${{ matrix.with }}"
+          if ($LASTEXITCODE -eq 0) { throw 'a setup.exe was built without a part of it' }
+          exit 0
+
+      - name: Upload setup.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.of }}-windows-x64
+          path: subsystems/${{ matrix.of }}/target/installer/${{ matrix.of }}-setup-${{ env.VERSION }}-x64.exe
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+      - name: Upload the next version's setup.exe
+        if: env.NEXT != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.of }}-windows-x64-next
+          path: subsystems/${{ matrix.of }}/target/installer/${{ matrix.of }}-setup-${{ env.NEXT }}-x64.exe
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  dsg-linux:
+    name: Build the packages (DSG, Linux, amd64)
+    needs: [dsg-kernel, process-linux]
+    if: ${{ !cancelled() }}
+    # The oldest Ubuntu GitHub has: the programs start with its C library and every newer one.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the tools
+        run: |
+          bash .github/scripts/ci/apt-update.sh -q
+          sudo apt-get install -y -q rpm
+
+      - name: Keep the Rust build between runs
+        uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: subsystems/dsg -> target
+          key: dsg-packages-amd64
+          save-if: ${{ github.ref == 'refs/heads/develop' }}
+
+      - name: Download the kernel
+        uses: actions/download-artifact@v4
+        with:
+          name: dsg-kernel-x86_64
+          path: .scratch/kernel
+
+      - name: Download dsg-process
+        uses: actions/download-artifact@v4
+        with:
+          name: dsg-process-linux-amd64
+          path: .scratch/guest-process
+
+      - name: Build the packages
+        run: |
+          for version in $VERSION $NEXT; do
+            programs="$PWD/.scratch/programs-$version" licenses=".scratch/licenses-$version"
+            python3 subsystems/dsl/host/packaging/licenses/notices.py "$licenses" --of dsg --version "$version" \
+              --host x86_64-unknown-linux-gnu --kernel .scratch/kernel/licences --glibc ".scratch/guest-process/$version/glibc"
+            bash .github/scripts/installer/build-programs.sh "$version" "$programs" ".scratch/guest-process/$version/dsg-process" dsg
+            bash subsystems/dsg/host/packaging/linux/build-packages.sh --version "$version" --out ".scratch/packages-$version" \
+              --programs "$programs" --kernel .scratch/kernel --licenses "$licenses"
+          done
+
+      # A package with a part missing has to fail here, not on a user's computer.
+      - name: Check that a missing part fails the build
+        run: |
+          rm .scratch/kernel/first-program
+          if bash subsystems/dsg/host/packaging/linux/build-packages.sh --version 0.0.9 --out .scratch/packages-missing \
+              --programs ".scratch/programs-$VERSION" --kernel .scratch/kernel --licenses ".scratch/licenses-$VERSION" 2> why; then
+            echo "a package without its first program was built"; exit 1
+          fi
+          grep -F "would be without the guest's first program" why
+
+      - name: Upload the packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsg-linux-amd64
+          path: |
+            .scratch/packages-${{ env.VERSION }}/*.deb
+            .scratch/packages-${{ env.VERSION }}/*.rpm
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 7
+          compression-level: 0
+
+      - name: Upload the next version's packages
+        if: env.NEXT != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsg-linux-amd64-next
+          path: |
+            .scratch/packages-${{ env.NEXT }}/*.deb
+            .scratch/packages-${{ env.NEXT }}/*.rpm
           if-no-files-found: error
           include-hidden-files: true
           retention-days: 1

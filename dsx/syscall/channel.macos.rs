@@ -35,6 +35,11 @@ pub(crate) fn thread() -> u64 {
 
 /// The host's processor that the calling thread is on.
 #[cfg(feature = "counts")]
+pub(crate) fn beside(_processor: usize) -> Option<usize> {
+    None
+}
+
+#[cfg(feature = "counts")]
 pub(crate) fn processor() -> usize {
     let mut processor = 0;
     // SAFETY: the call writes one number.

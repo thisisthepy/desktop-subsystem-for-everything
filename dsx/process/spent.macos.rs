@@ -15,6 +15,10 @@ pub enum On {
 
 pub fn cycled(_channel: &Channel, _on: On) {}
 
+pub fn stood<T>(wait: impl FnOnce() -> T) -> T {
+    wait()
+}
+
 pub fn reached(_channel: &Channel, _from: u64, _has: bool, _constant: bool, _behind: bool) {}
 
 pub fn attached(channel: &Channel, _from: Option<Instant>) {

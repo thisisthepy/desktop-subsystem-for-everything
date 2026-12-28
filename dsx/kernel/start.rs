@@ -2957,6 +2957,8 @@ fn memory_free(at: u64, len: u64) -> u64 {
         if let Some(spaces) = spaces() {
             spaces.pieces_gone(&gone);
         }
+        #[cfg(feature = "counts")]
+        crate::pressure::trial::memory_given_back(&mapped.memory, at, len);
         1
     }
     #[cfg(target_os = "macos")]
@@ -3122,6 +3124,8 @@ fn kernel_unmap(address: u64, pages: u64) {
 kernel_abi! {
 fn kernel_own(address: u64, length: u64) -> u64 {
     own_memory(address, length, |window, at, len| {
+        #[cfg(all(windows, feature = "counts"))]
+        crate::pressure::trial::records_are(window, at, len);
         note_refusal(window.own(at, len))
     })
 }
@@ -3161,11 +3165,53 @@ fn kernel_free(address: u64, length: u64) -> u64 {
         if let (Some(spaces), false) = (spaces(), gone.is_empty()) {
             spaces.pieces_gone(&gone);
         }
+        #[cfg(all(windows, feature = "counts"))]
+        crate::pressure::trial::given_back(address, length);
         Ok(())
     };
     #[cfg(not(any(windows, target_os = "macos")))]
     let free = Window::discard;
     own_memory(address, length, free)
+}
+}
+
+kernel_abi! {
+fn kernel_apart(address: u64, length: u64) -> u64 {
+    #[cfg(windows)]
+    return own_memory(address, length, |window, at, len| {
+        let (Some(mapped), Some(spaces)) = (mapped(), spaces()) else {
+            return Ok(());
+        };
+        // As in `kernel_free`, with what is in them still there.
+        let gone = window.apart(&mapped.memory, at, len)?;
+        if !gone.is_empty() {
+            spaces.pieces_gone(&gone);
+        }
+        Ok(())
+    });
+    #[cfg(not(windows))]
+    {
+        let _ = (address, length);
+        0
+    }
+}
+}
+
+kernel_abi! {
+/// It is called under a spinlock: nothing here waits for a guest process or takes a lock.
+fn kernel_empty(address: u64, length: u64) -> u64 {
+    #[cfg(windows)]
+    return own_memory(address, length, |window, at, len| {
+        window.empty(at, len)?;
+        #[cfg(feature = "counts")]
+        crate::pressure::trial::given_back(address, length);
+        Ok(())
+    });
+    #[cfg(not(windows))]
+    {
+        let _ = (address, length);
+        0
+    }
 }
 }
 
@@ -4993,6 +5039,7 @@ fn run_from(
         cleared_as_one: dsx_files::folder::CLEARED_AS_ONE,
         memory_tries: crate::fault::reports_are_long().into(),
         empties_for_all: Pool::EMPTIES_FOR_ALL.into(),
+        kernel_undefined: cfg!(windows).into(),
     };
     let pages_of_files = Shown::new(memory.clone());
     SHOWN.store(

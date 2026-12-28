@@ -19,8 +19,8 @@ path = "src/bin/dsg-kernel.rs"
 name = "dsg-process"
 path = "src/bin/dsg-process.rs"
 
-# What Windows starts before a process of the guest is ended from outside. DSG has no installer yet, which is
-# what will have Windows do so (`dsx_setup::endings`).
+# What Windows starts before a process of the guest is ended from outside. The installer has none of that
+# yet: it takes a kernel in a container, which DSG's is not started in (`dsx_process::told_ends`).
 [[bin]]
 name = "dsg-notice"
 path = "src/bin/dsg-notice.rs"
@@ -32,3 +32,6 @@ settle-dump = ["dsx-process/settle-dump"]
 
 [dependencies]
 dsx-process = { path = "../../../../dsx/process" }
+
+[build-dependencies]
+dsg-exe-resources = { path = "../packaging/windows/resources" }

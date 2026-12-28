@@ -213,7 +213,7 @@ pub fn make_ready(
             "the file of symbols is not this kernel's: it was made with {name}"
         ));
     }
-    let tables = acpi::put(&mut space, 1)?;
+    let tables = acpi::put(&mut space, 1, found.disk.map(|disk| disk.id()))?;
     // The processor's own things come first: what the kernel is handed tells of all memory.
     let mut start = processor::start(&mut space, &Area::of(&symbols)?, kernel.entry)?;
     let shared = space.take(PAGE, PAGE, Holds::Data)?;
@@ -1802,7 +1802,6 @@ mod tests {
         #[test]
         #[ignore = "needs a hypervisor of the host's"]
         fn w_fr1_whoever_goes_into_a_function_is_heard_of_and_may_be_the_last() {
-            let memory = Pool::create(64 << 20).unwrap();
             // `mov ecx, 5`, `call` to the byte 32, `mov ecx, 6`, the same again, `ret`; and at 32 `mov eax, ecx`, `ret`.
             let mut code = vec![0xB9, 5, 0, 0, 0, 0xE8, 22, 0, 0, 0];
             code.extend([0xB9, 6, 0, 0, 0, 0xE8, 12, 0, 0, 0, 0xC3]);
@@ -1816,6 +1815,8 @@ mod tests {
             };
             let files = Files([("hal.dll", own.file())].into());
             for (most, expected) in [(u64::MAX, vec![5, 6]), (5, vec![5])] {
+                // Memory is new at each start.
+                let memory = Pool::create(64 << 20).unwrap();
                 let ready = function(&memory, &files, "hal.dll", "Own", &[]).unwrap();
                 let entry = ready.linked.libraries[0].export("Own").unwrap();
                 let mut told = Vec::new();

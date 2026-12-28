@@ -157,6 +157,8 @@ struct thread_struct {
 	bool whole;
 	/* The kernel changed the registers: the thread runs on with exactly them. */
 	bool changed;
+	/* The task compacts memory, and walks the records of pages without the zone's lock (mm/records.c). */
+	bool walks;
 	/* The page the task allocates is for the process alone, and stays out of the kernel's. */
 	bool leaves_page;
 	/*

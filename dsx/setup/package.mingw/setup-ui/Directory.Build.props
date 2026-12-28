@@ -1,0 +1,8 @@
+<Project>
+  <!-- Build outputs go to dsx\target\setup-ui, a folder for each subsystem, and not into this one. (The
+       intermediate folder must be set before the SDK is imported.) -->
+  <PropertyGroup>
+    <BaseIntermediateOutputPath>$(MSBuildThisFileDirectory)..\..\..\target\setup-ui\$(Subsystem)\obj\</BaseIntermediateOutputPath>
+    <BaseOutputPath>$(MSBuildThisFileDirectory)..\..\..\target\setup-ui\$(Subsystem)\bin\</BaseOutputPath>
+  </PropertyGroup>
+</Project>

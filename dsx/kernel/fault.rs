@@ -17,6 +17,12 @@ use std::io;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+use crate::interrupt::Frame;
+#[cfg(target_arch = "aarch64")]
+use crate::interrupt::PSTATE as FLAGS_AT;
+#[cfg(target_arch = "x86_64")]
+use crate::interrupt::{FLAGS as FLAGS_AT, FRAME};
+
 #[cfg_attr(windows, path = "fault.mingw.rs")]
 #[cfg_attr(unix, path = "fault.posix.rs")]
 mod host;
@@ -39,6 +45,80 @@ pub enum FaultKind {
     HostMemory,
     /// Something else the host reports as a fault.
     Other,
+}
+
+/// What the host knew of a fault as it was taken. By the time anybody asks, the thread has other
+/// registers, and something else may be at the address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Seen {
+    /// The thread's registers, in the order of the kernel's own frame of them.
+    registers: Frame,
+    /// The host's number for what happened, and for why it could not read a page if it says that.
+    code: u64,
+    why: Option<u64>,
+    /// What is at the address that was touched, on a host that can be asked there.
+    region: Option<Region>,
+}
+
+/// What a host's process has at an address, in the host's own numbers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Region {
+    start: u64,
+    len: u64,
+    state: u32,
+    protection: u32,
+    kind: u32,
+    /// Where the allocation or the view begins that it is in.
+    allocation: u64,
+}
+
+/// One line for whoever looks for the cause: the registers show a wrong address being made, and the
+/// host whether there is memory at one that is right.
+impl fmt::Display for Seen {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the host's number for the fault is {:#x}", self.code)?;
+        if let Some(why) = self.why {
+            write!(f, " for {why:#x}")?;
+        }
+        if let Some(it) = self.region {
+            write!(
+                f,
+                ", and it has {:#x} bytes from {:#x} at the address, state {:#x}, protection {:#x}, \
+                 type {:#x}, of what begins at {:#x}",
+                it.len, it.start, it.state, it.protection, it.kind, it.allocation
+            )?;
+        }
+        write!(f, "; registers:")?;
+        for (number, value) in self.registers.iter().enumerate() {
+            match register(number) {
+                "" => write!(f, " x{number} {value:#x}")?,
+                name => write!(f, " {name} {value:#x}")?,
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What the register at place `number` of a frame is called.
+#[cfg(target_arch = "x86_64")]
+fn register(number: usize) -> &'static str {
+    const NAMES: [&str; FRAME] = [
+        "r15", "r14", "r13", "r12", "rbp", "rbx", "r11", "r10", "r9", "r8", "rax", "rcx", "rdx",
+        "rsi", "rdi", "call", "rip", "cs", "flags", "rsp", "ss",
+    ];
+    NAMES[number]
+}
+
+/// As on x86-64, but nothing for x0 to x30, which are first and have their numbers.
+#[cfg(target_arch = "aarch64")]
+fn register(number: usize) -> &'static str {
+    use crate::interrupt::{PC, PSTATE, SP};
+    match number {
+        SP => "sp",
+        PC => "pc",
+        PSTATE => "pstate",
+        _ => "",
+    }
 }
 
 /// A fault in the kernel's code.
@@ -109,6 +189,15 @@ static STACK: AtomicU64 = AtomicU64::new(0);
 static TOP: AtomicU64 = AtomicU64::new(0);
 static HAS_TOP: AtomicBool = AtomicBool::new(false);
 static FLAGS: AtomicU64 = AtomicU64::new(0);
+static SEEN: Kept = Kept(UnsafeCell::new(None));
+
+/// What was seen of the first fault.
+struct Kept(UnsafeCell<Option<Seen>>);
+
+// SAFETY: only the thread that claimed the fault writes it, before `KIND` says that the words are
+// whole, and nobody reads it earlier.
+unsafe impl Sync for Kept {}
+
 // The code that may touch memory that is not there, and where it goes on when it did.
 static MAY_START: AtomicU64 = AtomicU64::new(0);
 static MAY_END: AtomicU64 = AtomicU64::new(0);
@@ -211,6 +300,15 @@ pub(crate) fn taken() -> Option<Fault> {
             .then(|| TOP.load(Ordering::Acquire)),
         flags: FLAGS.load(Ordering::Acquire),
     })
+}
+
+/// What the host saw of the fault that [`taken`] says.
+pub fn seen() -> Option<Seen> {
+    if KIND.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    // SAFETY: it was written before the word above, and no other fault is written after that.
+    unsafe { *SEEN.0.get() }
 }
 
 impl Drop for Watch {
@@ -461,7 +559,7 @@ fn tell_followed(at: u64, made: bool) {
 }
 
 /// Called by the host's handler. If `instruction` is the kernel's, the fault is written down
-/// with the processor's `flags`, and the address to continue the thread at is returned. Unless
+/// with what the host has `seen` of it, and the address to continue the thread at is returned. Unless
 /// the stack is `whole`, the host wrote past its end to say so, and the kernel does not go on
 /// with what it lost there.
 ///
@@ -477,7 +575,7 @@ fn note(
     stack: u64,
     mut kind: FaultKind,
     address: Option<u64>,
-    flags: u64,
+    seen: impl FnOnce() -> Seen,
     whole: bool,
     ask: impl FnOnce(u64, u64) -> Option<bool>,
 ) -> Option<Goes> {
@@ -523,7 +621,10 @@ fn note(
     STACK.store(stack, Ordering::Release);
     TOP.store(top.unwrap_or(0), Ordering::Release);
     HAS_TOP.store(top.is_some(), Ordering::Release);
-    FLAGS.store(flags, Ordering::Release);
+    let seen = seen();
+    FLAGS.store(seen.registers[FLAGS_AT], Ordering::Release);
+    // SAFETY: this thread claimed the fault, and nobody reads it until the word below is written.
+    unsafe { *SEEN.0.get() = Some(seen) };
     KIND.store(
         match kind {
             FaultKind::Access => 1,
@@ -567,6 +668,60 @@ mod tests {
             .unwrap_or_else(|held| held.into_inner())
     }
 
+    fn with_flags(flags: u64) -> Seen {
+        let mut registers = [0; crate::interrupt::FRAME];
+        registers[FLAGS_AT] = flags;
+        Seen {
+            registers,
+            code: 0xc000_0005,
+            why: None,
+            region: None,
+        }
+    }
+
+    /// A wrong address is told from memory that went by the registers it was made of.
+    #[test]
+    fn nfr5_a_fault_is_told_with_the_registers_and_what_the_host_has_there() {
+        let _one = alone();
+        let _watch = Watch::new(0x1000..0x2000, 0..0, 0).unwrap();
+        assert_eq!(seen(), None);
+        let mut first = with_flags(0x246);
+        first.registers[0] = 0xabc;
+        first.region = Some(Region {
+            start: 0x7000,
+            len: 0x2000,
+            state: 0x1_0000,
+            protection: 1,
+            kind: 0,
+            allocation: 0x6000,
+        });
+        note(
+            0x1010,
+            0,
+            FaultKind::Access,
+            Some(0x7008),
+            || first,
+            true,
+            |_, _| None,
+        );
+        // One that follows leaves it as it is.
+        let second = || with_flags(0);
+        note(0x1020, 0, FaultKind::Access, None, second, true, |_, _| {
+            None
+        });
+        assert_eq!(seen(), Some(first));
+        let said = seen().unwrap().to_string();
+        for part in [
+            "is 0xc0000005,",
+            "0x2000 bytes from 0x7000 at the address, state 0x10000, protection 0x1,",
+            "begins at 0x6000; registers:",
+            " 0xabc ",
+            " 0x246",
+        ] {
+            assert!(said.contains(part), "{part}: {said}");
+        }
+    }
+
     #[test]
     fn nfr5_a_fault_at_the_highest_address_keeps_its_address() {
         let _one = alone();
@@ -576,7 +731,15 @@ mod tests {
             (FaultKind::HostMemory, Some(8)),
         ] {
             let _watch = Watch::new(0x1000..0x2000, 0..0, 0).unwrap();
-            note(0x1010, 0, kind, address, 0x246, true, |_, _| None);
+            note(
+                0x1010,
+                0,
+                kind,
+                address,
+                || with_flags(0x246),
+                true,
+                |_, _| None,
+            );
             let fault = taken().unwrap();
             assert_eq!((fault.kind, fault.address), (kind, address));
             assert_eq!(fault.flags, 0x246);
@@ -591,9 +754,15 @@ mod tests {
         let _watch = Watch::new(0x1000..0x2000, 0x10_0000..0x20_0000, 0x77).unwrap();
         let touch = |at| {
             let address = Some(0x10_1000);
-            note(at, 0, FaultKind::Access, address, 0x246, true, |_, _| {
-                panic!("the kernel named no entry")
-            })
+            note(
+                at,
+                0,
+                FaultKind::Access,
+                address,
+                || with_flags(0x246),
+                true,
+                |_, _| panic!("the kernel named no entry"),
+            )
         };
         go_on(0x1000, 0x1008, 0x1800);
         assert!(matches!(touch(0x1000), Some(Goes::To(0x1800))));

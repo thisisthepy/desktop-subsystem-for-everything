@@ -246,6 +246,16 @@ impl Tables {
                 return Err(Error::last_os_error());
             }
             let bits = Self::bits(at, len);
+            // The pages read as zeros when they are there again. What the host has in one whose memory it
+            // took is undefined: any contents that the page ever had.
+            for page in (at..at + len).step_by(PAGE as usize) {
+                if piece.promised & !piece.there & Self::bits(page, PAGE) != 0 {
+                    // SAFETY: the page is committed, and nobody looks at it before this returns.
+                    unsafe {
+                        (self.pieces.base.add(page as usize)).write_bytes(0, PAGE as usize);
+                    }
+                }
+            }
             piece.there |= bits;
             piece.promised |= bits;
             piece.left = None;
@@ -256,7 +266,7 @@ impl Tables {
     /// Gives the host back the memory of the `len` bytes from `at`, whole pages, which nobody
     /// touches. Names the pieces that other processes are to let go of, by their places in the table
     /// and with the numbers they had: they have others from now on, as
-    /// [`Section::empty_for_all`] says. Also a piece with no page left stays until
+    /// [`Section::renumber_all`] says. Also a piece with no page left stays until
     /// [`Tables::release`]. If it went now and another came in its place, a process that has yet to
     /// let go of it would read there what the table said before.
     pub(crate) fn let_go(&self, at: u64, len: u64) -> Result<Vec<(u64, u64)>> {
@@ -266,14 +276,8 @@ impl Tables {
             let Some(piece) = pages.get_mut(&part) else {
                 return Ok(());
             };
-            // The host may leave the bytes as they were after it took their memory, and the pages
-            // are to read as zeros when they are there again.
             for page in (at..at + len).step_by(PAGE as usize) {
                 if piece.there & Self::bits(page, PAGE) != 0 {
-                    // SAFETY: the page is there, and nobody else touches it.
-                    unsafe {
-                        (self.pieces.base.add(page as usize)).write_bytes(0, PAGE as usize);
-                    }
                     self.pieces.empty_part(page, PAGE)?;
                 }
             }
@@ -1257,12 +1261,13 @@ impl Section {
     /// went, and with it of the pages that this process gave back, which the host keeps for as long as
     /// anyone has them. Who needs the rest of it is given the piece again.
     ///
-    /// The piece stays also when all of it is given back. This process still reads what was in it, as
-    /// zeros, and nothing says to have it be there first.
-    pub(crate) fn empty_for_all(&self, at: u64, len: u64) -> Result<Vec<(u64, u64)>> {
-        self.empty(at, len)?;
+    /// The piece stays also when all of it is given back. This process may still read there, and finds
+    /// nothing that it can go by ([`Section::empty_part`]). Nothing says to have it be there first.
+    ///
+    /// [`Section::empty`] does the first part.
+    pub(crate) fn renumber_all(&self, at: u64, len: u64) -> Vec<(u64, u64)> {
         let parts = at / PART..(at + len).div_ceil(PART);
-        Ok(parts.filter_map(|part| self.renumber(part)).collect())
+        parts.filter_map(|part| self.renumber(part)).collect()
     }
 
     /// Gives the piece of part `part`, if it has one, another number, and names it by the one it had.
@@ -1285,7 +1290,8 @@ impl Section {
         })
     }
 
-    /// Drops what is in `len` bytes from `at`, inside one committed piece.
+    /// Drops what is in `len` bytes from `at`, inside one committed piece. What is read there before it is
+    /// written again is undefined, as Windows says: zeros, or any contents that the page ever had.
     fn empty_part(&self, at: u64, len: u64) -> Result<()> {
         // A view of a piece is a range of its own, so this costs the same wherever it is.
         // SAFETY: the range is inside one committed view, as the callers checked; the call drops

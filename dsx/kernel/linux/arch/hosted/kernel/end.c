@@ -7,8 +7,12 @@
  * emergency_sync() and emergency_remount() are not called for it, as nothing tells when they are
  * done. They leave that to the workqueue which also waits for the guest's own program for powering
  * off (orderly_poweroff()), and that program may be what hangs. So the same is done here, one step
- * after the other: the sync first, as a file of hosted_data is written through the file system below it,
- * which the second step makes read-only.
+ * after the other: the sync first, and then every file system is made read-only, the one that was mounted last
+ * first. So is hosted_data, which is on no disk of its own and lies over one: while it may be written, what is
+ * written there needs the one below.
+ *
+ * SysRq's U passes hosted_data over, as it looks for file systems on a disk. A program that has the kernel do that
+ * gets this instead (__wrap_emergency_remount()). Android's init does when it could not shut down in time.
  *
  * Also said here, each time the kernel ends by itself: which file systems are still to be written
  * then. The host tells its log from it whether the guest's data was left clean.
@@ -32,7 +36,9 @@
 
 #include <asm/host.h>
 
-/* A file system on a disk that is mounted to be written. */
+#include "../fs/data.h"
+
+/* A file system on a disk, or over one, that is mounted to be written. */
 struct writable {
 	struct list_head list;
 	dev_t dev;
@@ -43,7 +49,7 @@ static void end_note(struct super_block *sb, void *all)
 {
 	struct writable *one;
 
-	if (!sb->s_bdev || sb_rdonly(sb))
+	if ((!sb->s_bdev && !hosted_data_is(sb)) || sb_rdonly(sb))
 		return;
 	one = kmalloc(sizeof(*one), GFP_KERNEL);
 	if (!one) {
@@ -76,21 +82,43 @@ static void end_writing(dev_t dev)
 	if (err)
 		pr_err("hosted: the file system on %s could not be made read-only: %d\n", sb->s_id,
 		       err);
+	else
+		pr_info("hosted: nothing may write to the %s on %s any more\n", sb->s_type->name, sb->s_id);
+	hosted_data_ends(sb);
 	drop_super_exclusive(sb);
 }
 
-static void end_work(struct work_struct *work)
+static void end_all_writing(void)
 {
 	struct writable *one, *next;
 	LIST_HEAD(all);
 
-	pr_warn("hosted: the host has the kernel write what it holds and end\n");
-	ksys_sync();
 	iterate_supers(end_note, &all);
 	list_for_each_entry_safe(one, next, &all, list) {
 		end_writing(one->dev);
 		kfree(one);
 	}
+}
+
+static void remount_work(struct work_struct *work)
+{
+	end_all_writing();
+	pr_info("Emergency Remount complete\n");
+}
+static DECLARE_WORK(remount_all, remount_work);
+
+/* From an interrupt, as the kernel's own (--wrap in the Makefile), which this is in the place of. */
+void __wrap_emergency_remount(void);
+void __wrap_emergency_remount(void)
+{
+	queue_work(system_unbound_wq, &remount_all);
+}
+
+static void end_work(struct work_struct *work)
+{
+	pr_warn("hosted: the host has the kernel write what it holds and end\n");
+	ksys_sync();
+	end_all_writing();
 	kernel_power_off();
 }
 static DECLARE_WORK(end_all, end_work);

@@ -236,6 +236,11 @@ pub(crate) fn thread() -> u64 {
 /// The host's processor that the calling thread is on. It is asked with a call and not from the
 /// C library's memory of the thread, which a guest's thread does not have.
 #[cfg(feature = "counts")]
+pub(crate) fn beside(_processor: usize) -> Option<usize> {
+    None
+}
+
+#[cfg(feature = "counts")]
 pub(crate) fn processor() -> usize {
     let mut processor: libc::c_uint = 0;
     let at = std::ptr::from_mut(&mut processor) as u64;

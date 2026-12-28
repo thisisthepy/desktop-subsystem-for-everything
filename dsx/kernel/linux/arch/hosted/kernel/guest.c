@@ -792,8 +792,10 @@ run:
 		if (hosted_host->inside) {
 			thread->whole = false;
 			thread->changed = false;
+			hosted_test_lends(current);
 		}
 		hosted_host->guest_run(thread->guest, (unsigned long *)regs, how, &left);
+		hosted_test_lends(NULL);
 		not_near();
 		hosted_spent_stopped();
 		hosted_pages_behind();

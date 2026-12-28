@@ -34,18 +34,43 @@ do {										\
 /* The word of a spinlock. */
 #define hosted_lock_word(lock)	((u32 *)&(lock)->val.counter)
 
+#ifdef CONFIG_HOSTED_TEST_ONE_PROCESSOR
+/*
+ * Ends the kernel where a processor's number is used by two at once, or where `word`, if there is one, is let
+ * go of by who does not have it (kernel/one_processor.c).
+ */
+void hosted_test_one(const unsigned int *word);
+#else
+static __always_inline void hosted_test_one(const unsigned int *word)
+{
+}
+#endif
+
+#ifdef CONFIG_HOSTED_TEST_PAGES_USED
+/* Ends the kernel where what was written to the lists of free pages under this lock is not there (mm/used.c). */
+void hosted_test_lists(const u32 *word);
+#else
+static __always_inline void hosted_test_lists(const u32 *word)
+{
+}
+#endif
+
 static __always_inline int arch_spin_trylock(arch_spinlock_t *lock)
 {
+	hosted_test_one(NULL);
 	return hosted_lock_try(hosted_lock_word(lock), hosted_lock_me);
 }
 
 static __always_inline void arch_spin_lock(arch_spinlock_t *lock)
 {
+	hosted_test_one(NULL);
 	hosted_lock_take(hosted_lock_word(lock), hosted_lock_me);
 }
 
 static __always_inline void arch_spin_unlock(arch_spinlock_t *lock)
 {
+	hosted_test_one(hosted_lock_word(lock));
+	hosted_test_lists(hosted_lock_word(lock));
 	hosted_lock_let_go(hosted_lock_word(lock), hosted_lock_me);
 }
 

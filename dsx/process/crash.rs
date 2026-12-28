@@ -323,6 +323,27 @@ pub(crate) fn fall(code: u32, exception: u64, stack: u64) {
     host::wait(code)
 }
 
+/// Has the starter write down what the threads of the guest process `process` are at and end it, which does not
+/// do as it was asked and says nothing itself. `false` without a starter that watches: nothing is done then.
+#[cfg(all(windows, feature = "settle-dump"))]
+pub(crate) fn fell_silent(process: u32) -> bool {
+    let Some(word) = STARTER.get() else {
+        return false;
+    };
+    say(
+        word,
+        &Fallen {
+            kernel: false,
+            process,
+            thread: 0,
+            code: ABORTED,
+            exception: 0,
+            stack: 0,
+        },
+    );
+    true
+}
+
 /// Prints the line of `fallen`, at once and whole.
 fn say(word: &[u8; SPELLED], fallen: &Fallen) {
     let mut line = [0; LINE];

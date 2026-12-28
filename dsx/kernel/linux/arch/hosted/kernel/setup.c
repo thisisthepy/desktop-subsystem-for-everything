@@ -265,6 +265,7 @@ void __init setup_arch(char **command_line)
 		panic("hosted: the host's range for the kernel's mappings is too small");
 
 	/* The records of the pages, before anything looks at one. */
+	hosted_used_start(max_pfn);
 	if (hosted_records_start(max_pfn))
 		panic("hosted: the host has no room for the records of the kernel's pages");
 	sparse_init();

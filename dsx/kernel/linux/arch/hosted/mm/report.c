@@ -145,6 +145,7 @@ static int give_back(struct page_reporting_dev_info *info, struct scatterlist *l
 	hold_first(list, count);
 	/* Pages the host kept are offered again when more are freed. */
 	for_each_sg(list, one, count, at) {
+		hosted_used_goes(page_to_pfn(sg_page(one)), get_order(one->length), "reporting");
 		if (!hosted_host->memory_free(sg_phys(one), one->length))
 			break;
 		hosted_records_give_back(sg_page(one), get_order(one->length));
@@ -190,22 +191,42 @@ void __wrap___putback_isolated_page(struct page *page, unsigned int order, int m
 
 int __wrap___isolate_free_page(struct page *page, unsigned int order)
 {
-	int pages = __real___isolate_free_page(page, order);
+	int pages;
 
-	if (pages && reporting_now())
+	/* Reporting has it from the allocator's lists. Others look at each page of a piece or a block of pages. */
+	if (!reporting_now() && hosted_records_inside(page, order))
+		return 0;
+	/* The allocator goes through the records of a large block as it takes it, and so may others until it is back. */
+	hosted_records_taken(page, order);
+	pages = __real___isolate_free_page(page, order);
+	if (pages && reporting_now()) {
 		atomic_long_add(pages, &held);
-	else if (pages)
+	} else if (pages) {
 		/* Compaction splits the block itself, to move pages into it. */
 		hosted_records_commit(page_to_pfn(page), 1UL << order);
+	}
 	return pages;
 }
 
 void __wrap___putback_isolated_page(struct page *page, unsigned int order, int mt)
 {
+	bool reporting = reporting_now();
+
+	/*
+	 * Reporting puts up to 32 blocks back one after another. Nobody else waits for the lock for more than one of
+	 * them. The block is on no list yet, and its page block may be of another type after.
+	 */
+	if (reporting && hosted_records_go_under_lock(order)) {
+		struct zone *zone = page_zone(page);
+
+		spin_unlock_irq(&zone->lock);
+		spin_lock_irq(&zone->lock);
+		mt = get_pageblock_migratetype(page);
+	}
 	__real___putback_isolated_page(page, order, mt);
-	if (!reporting_now())
+	if (!reporting)
 		return;
-	hosted_records_put_back(page);
+	hosted_records_put_back(page, order);
 	atomic_long_sub(1L << order, &held);
 	/* Whoever sees the block in `returned` sees it gone from `held` (wait_for_reported()). */
 	smp_mb__after_atomic();
@@ -254,10 +275,13 @@ static work_func_t reports;
 /* A round of reports, and what is done once its blocks are back on the allocator's lists. */
 static void round(struct work_struct *work)
 {
+	hosted_records_tell_again();
 	reports(work);
 	hosted_lists_bound();
 	hosted_small_give_back(reporting.order);
 	hosted_lists_give_back();
+	if (hosted_records_stayed())
+		hosted_report_round();
 	/* Also when nothing went: who waited for the round goes on. */
 	hosted_room_came();
 }

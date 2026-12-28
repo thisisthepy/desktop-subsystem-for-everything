@@ -25,8 +25,8 @@ use std::ptr::{null, null_mut};
 use std::sync::{Mutex, PoisonError};
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, DuplicateHandle, LocalFree, DUPLICATE_SAME_ACCESS, ERROR_ALREADY_EXISTS,
-    ERROR_SUCCESS, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0,
+    CloseHandle, DuplicateHandle, LocalFree, DUPLICATE_SAME_ACCESS, ERROR_ACCESS_DENIED,
+    ERROR_ALREADY_EXISTS, ERROR_SUCCESS, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSidToSidW, GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW,
@@ -1084,9 +1084,10 @@ impl Contained {
         // SAFETY: the handle is this value's own and open. Programs it started are tied to it.
         if unsafe { TerminateProcess(self.process.0, 1) } == 0 {
             let refused = Error::last_os_error();
-            // One that has ended already is refused too.
-            // SAFETY: as above.
-            if unsafe { WaitForSingleObject(self.process.0, 0) } != WAIT_OBJECT_0 {
+            // The handle has every right, so this is what Windows says of a process that has begun to end:
+            // it says so before whoever waits for the end is told, which takes until all of the process's
+            // memory is gone.
+            if refused.raw_os_error() != Some(ERROR_ACCESS_DENIED as i32) {
                 return Err(refused);
             }
         }

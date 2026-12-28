@@ -2,10 +2,11 @@
 //! into it, and runs that kernel's own threads in a compartment of its own.
 //!
 //! ```text
-//! dsw-kernel --symbols <file> [--memory <MiB>] [--options <words>] [--for <seconds>]
+//! dsw-kernel [--symbols <file>] [--memory <MiB>] [--options <words>] [--for <seconds>]
 //!            [--show <place>[:<structure>]]... [--trace <depth>] [--mark <place>:<structure>[-<field>,...]]...
 //!            [--reads <place>:<structure>]... [--no-disk] [--threads]
-//!                          starts the guest's system. A line on its input, such as an empty one, has it
+//!                          starts the guest's system. Without `--symbols` the kernel's file of symbols is got
+//!                          from its maker the first time, and kept. A line on its input, such as an empty one, has it
 //!                          say how it stands and go on. With `--for` it says ten times where it stands
 //!                          in that time, then how, and ends. `--show` has it say what is
 //!                          in a structure then, such as `KiInitialThread:_KTHREAD`,
@@ -50,6 +51,7 @@
 
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 mod devices;
+mod got;
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 mod heard;
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
@@ -74,14 +76,13 @@ use std::process::ExitCode;
 
 use dsw_nt::disk::{is_first_start, Disk, Own};
 use dsw_nt::linked::Files;
-use dsw_nt::pe::Image;
-use dsw_nt::start::{function, prepare, Ready, KERNEL_FILE};
+use dsw_nt::start::{function, prepare, Ready};
 use dsx_memory::Pool;
 
 /// How much memory the guest is told it has, in MiB. The host gives what is used of it alone.
 const MEMORY: u64 = 2048;
 
-const USAGE: &str = "usage: dsw-kernel [--system <folder> | --settings <image>] --symbols <file> [--memory <MiB>] \
+const USAGE: &str = "usage: dsw-kernel [--system <folder> | --settings <image>] [--symbols <file>] [--memory <MiB>] \
     [--options <words>] [--for <seconds>] [--show <place>[:<structure>]]... [--trace <depth> [--from <function>[#<time>]]] \
     [--no-disk] [--again] [--threads] [--until <program>[:<time>]] [--until-end <program>] [--inside <program>]... [--names <folder>] [--touches <function>+<begin>~<end>[#<time>]] [--add <place>:<structure>.<field>]... [--word <place>=<value>]... [--mark <place>:<structure>[-<field>,...]]... [--reads <place>:<structure>]... | dsw-kernel [--system <folder>] --call <library> <function> [<number>]... | \
     dsw-kernel [--system <folder>] --about";
@@ -169,16 +170,17 @@ fn read(words: &[String]) -> Option<Asked> {
         }
     }
     let wants = [asked.call.is_some(), asked.symbols.is_some(), asked.about];
-    (wants.iter().filter(|one| **one).count() == 1).then_some(asked)
+    // None of them starts the system too, with the symbols that are got for it.
+    (wants.iter().filter(|one| **one).count() <= 1).then_some(asked)
 }
 
 fn main() -> ExitCode {
     let words: Vec<String> = std::env::args().skip(1).collect();
-    let Some(asked) = read(&words) else {
+    let Some(mut asked) = read(&words) else {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
-    match start(&asked) {
+    match start(&mut asked) {
         Ok(()) => ExitCode::SUCCESS,
         Err(why) => {
             eprintln!("dsw-kernel: {why}");
@@ -189,11 +191,7 @@ fn main() -> ExitCode {
 
 /// Says what the kernel's maker knows its file of symbols by. The file itself is the user's to get.
 fn about(files: &dyn Files) -> Result<(), String> {
-    let kernel = files.file(KERNEL_FILE);
-    let kernel = kernel.ok_or_else(|| format!("the installed system has no {KERNEL_FILE}"))?;
-    let image = Image::read(&kernel)?;
-    let symbols = image.symbols(&image.laid_out());
-    let symbols = symbols.ok_or("the kernel names no file of symbols")?;
+    let symbols = got::wanted(files)?;
     println!("{} {}", symbols.name, symbols.key());
     Ok(())
 }
@@ -247,7 +245,7 @@ impl Disk for NoDisk {
     }
 }
 
-fn start(asked: &Asked) -> Result<(), String> {
+fn start(asked: &mut Asked) -> Result<(), String> {
     let (files, said): (Box<dyn Files>, _) = match (&asked.system, &asked.settings) {
         (Some(path), None) => dsw_system::named(path)?,
         (None, Some(image)) => dsw_system::files_with(image)?,
@@ -258,6 +256,24 @@ fn start(asked: &Asked) -> Result<(), String> {
     if asked.about {
         return about(&*files);
     }
+    // The program starts without the host's interface to its hypervisor, so that it can say what is off.
+    #[cfg(windows)]
+    if dsx_process::hypervisor::usable().is_err() {
+        return Err(dsx_process::hypervisor::explain(
+            &"the guest's kernel needs it",
+        ));
+    }
+    if asked.call.is_none() {
+        if asked.symbols.is_none() {
+            asked.symbols = Some(got::symbols(&*files)?);
+        }
+        if asked.seconds.is_none() {
+            println!(
+                "Enter has it say how it stands, and Ctrl+C ends it. Nothing shows its screen yet."
+            );
+        }
+    }
+    let asked = &*asked;
     let mut begun = std::time::Instant::now();
     let disk = match asked.symbols.is_some() && asked.system.is_none() && !asked.no_disk {
         true => first_disk(asked.settings.as_deref())?,
@@ -429,7 +445,7 @@ fn run(
                         false => Ok(Vec::new()),
                     };
                     for one in all.unwrap_or_default() {
-                        if seen.insert(one.at) {
+                        if seen.insert((one.at, one.number)) {
                             println!("  new: {}, {}", one.name, one.origin());
                         }
                     }
@@ -632,8 +648,11 @@ mod tests {
         assert_eq!(asked.until_end.as_deref(), Some("b.exe"));
         let asked = read(&words("--symbols k.pdb --reads handed:_B")).unwrap();
         assert_eq!(asked.reads, ["handed:_B"]);
+        // Without a file of symbols they are got.
+        assert_eq!(read(&[]), Some(Asked::default()));
+        let asked = read(&words("--system s")).unwrap();
+        assert_eq!((asked.system, asked.symbols), (Some("s".into()), None));
         for wrong in [
-            "--system s",
             "--about --symbols k.pdb",
             "--system s --symbols k.pdb --call a F",
             "--system s --call a",

@@ -9,6 +9,8 @@
 //!    system says in a list.
 //! 3. The edition's own package names others, and they name parts. What a user can turn on counts where the package
 //!    says that it is on in a new system, and what is only for another one of these where that one is on.
+//!    So does the package that turns the system into the release that it is. Nothing names it: whoever brings a release adds
+//!    it, and what is of that release alone belongs to it.
 //! 4. A package that names one of these as the one it belongs to counts as well: languages, and what is
 //!    delivered apart. Some say that they are only there for whichever they belong to. Such a one may be named by the
 //!    edition too, so that its files are at hand, and counts where one that it belongs to is on. What a language says of
@@ -42,7 +44,8 @@ use super::{each, version, Hears, Store, Told, Version};
 pub struct Id {
     pub name: String,
     pub key: String,
-    /// The processor it is for. `wow64` and `x86` are for programs of 32 bits.
+    /// The processor it is for. `wow64`, `x86` and, on a computer with ARM,
+    /// `arm64.x86` are for programs of 32 bits.
     pub processor: String,
     pub language: String,
 }
@@ -101,7 +104,7 @@ pub struct Part {
 impl Part {
     /// Whether it is for programs of 32 bits.
     pub fn is_short(&self) -> bool {
-        matches!(&*self.id.processor, "x86" | "wow64")
+        matches!(&*self.id.processor, "x86" | "wow64" | "arm64.x86")
     }
 }
 
@@ -339,8 +342,8 @@ fn made_of(list: &str, edition: &str) -> Result<String, String> {
     Err(format!("the edition {edition} is made of itself"))
 }
 
-/// The parts that those of `packages` name that a new system of `edition` has.
-fn named_parts(packages: &[Package], edition: &str) -> Result<Vec<Id>, String> {
+/// The parts that those of `packages` name that a new system of `edition` has, in the release whose build is `build`.
+fn named_parts(packages: &[Package], edition: &str, build: u32) -> Result<Vec<Id>, String> {
     let mut alike: HashMap<[String; 3], Vec<usize>> = HashMap::new();
     for (index, one) in packages.iter().enumerate() {
         let like = alike.entry(one.id.without_language()).or_default();
@@ -350,8 +353,13 @@ fn named_parts(packages: &[Package], edition: &str) -> Result<Vec<Id>, String> {
     let first = packages.iter().position(|one| one.id.name == first);
     let first =
         first.ok_or_else(|| format!("the system has no package of the edition {edition}"))?;
-    let mut chosen = HashSet::from([first]);
+    // `Microsoft-Windows-Ge-Client-Server-26300-Version-Enablement-Package`
+    let turns_on = format!("-{build}-version-enablement-package");
+    let release = packages.iter().enumerate();
+    let release = release.filter(|(_, one)| one.id.name.ends_with(&turns_on));
     let mut waiting = vec![first];
+    waiting.extend(release.map(|(index, _)| index));
+    let mut chosen: HashSet<usize> = waiting.iter().copied().collect();
     // Those that are named, and are only there for others.
     let mut held: HashSet<usize> = HashSet::new();
     // What is there whichever the language is, by the package.
@@ -545,7 +553,7 @@ pub fn choose(
         None => Ok(edition.to_owned()),
     });
     let made_of = made_of.map_err(|why| format!("the list of the system's editions: {why}"))?;
-    let named = named_parts(&packages, &made_of)?;
+    let named = named_parts(&packages, &made_of, build)?;
     let mut files = names(Told::Parts)?;
     files.retain(|file| file.ends_with(".manifest"));
     with_what_they_need(files, build, named, &|file| read(Told::Parts, file))
@@ -615,6 +623,14 @@ mod tests {
         }
         let theirs = owner("Base") + &update("l", part("Language"));
         add("Base-Words", "1.0.0.3", "ko-KR", &theirs);
+        // What turns the system into a release is named by nothing. This one is of the release, and the other is not.
+        for build in [BUILD, BUILD + 1] {
+            let release = format!("Microsoft-Windows-{build}-Version-Enablement-Package");
+            add(&release, "1.0.0.3", "", &update("r", String::new()));
+            let owner = owner(&release).replace("<parent>", "<parent integrate='delegate'>");
+            let name = format!("Of-{build}");
+            add(&name, "1.0.0.3", "", &(owner + &update("o", part(&name))));
+        }
         let other = owner("Enterprise") + &update("e", part("Enterprise"));
         add("Enterprise-More", "1.0.0.3", "", &other);
     }
@@ -655,6 +671,8 @@ mod tests {
             "Below",
             "Held",
             "Kept",
+            "Of-100",
+            "Of-101",
         ];
         for name in alone {
             add(name, "1.0.0.1", "neutral", "");
@@ -678,6 +696,36 @@ mod tests {
         "A-Name-That-Is-Longer-One-Than-The-Names-Of-Files-Have-Room-For",
         "A-Name-That-Is-Longer-Two-Than-The-Names-Of-Files-Have-Room-For",
     ];
+
+    #[test]
+    fn w_fr4_what_is_for_programs_of_32_bits_is_known_on_every_computer() {
+        for (processor, is_short) in [
+            ("amd64", false),
+            ("arm64", false),
+            ("msil", false),
+            ("x86", true),
+            ("wow64", true),
+            ("arm64.x86", true),
+        ] {
+            let told = format!(
+                "<assembly><assemblyIdentity name='A' processorArchitecture='{processor}'/>\
+                 <registryKeys><registryKey keyName='HKEY_LOCAL_MACHINE\\SOFTWARE\\A'/></registryKeys></assembly>"
+            );
+            let document = Document::parse(&told).unwrap();
+            let id = ids(document.root_element()).remove(0);
+            let part = part(&told, "a.manifest", &id).unwrap().unwrap();
+            assert_eq!(part.is_short(), is_short, "{processor}");
+            // Those have a place of their own, so that they do not change what the others are told.
+            let mut software = dsw_nt::settings::Settings::default();
+            part.says.into_iter().for_each(|one| one.put(&mut software));
+            assert_eq!(software.at("A").is_none(), is_short, "{processor}");
+            assert_eq!(
+                software.at(r"WOW6432Node\A").is_some(),
+                is_short,
+                "{processor}"
+            );
+        }
+    }
 
     #[test]
     fn w_fr4_a_long_name_is_shortened_as_the_names_of_the_files_are() {
@@ -751,6 +799,7 @@ mod tests {
             "amd64_base_31bf_2.0.0.1_none_1a.manifest",
             "amd64_kept_31bf_1.0.0.1_none_1a.manifest",
             "amd64_language_31bf_1.0.0.1_none_1a.manifest",
+            "amd64_of-100_31bf_1.0.0.1_none_1a.manifest",
             "amd64_on_31bf_1.0.0.1_none_1a.manifest",
             "amd64_on_31bf_1.100.0.1_none_1a.manifest",
             "amd64_on_31bf_1.90.0.1_none_1a.manifest",

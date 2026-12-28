@@ -179,6 +179,9 @@ pub fn hand(space: &mut Space<'_>, symbols: &Symbols, given: &Given<'_>) -> Resu
 
     let mut extension = Filled::new(&more);
     extension.number("Size", more.len as u32)?;
+    if extension.has("SMBiosEPSHeader") {
+        extension.word("SMBiosEPSHeader", given.tables.computer)?;
+    }
     if extension.has("BootEntropyResult") {
         // The kernel's random numbers begin with the host's.
         let entropy = symbols.layout("_BOOT_ENTROPY_LDR_RESULT")?;

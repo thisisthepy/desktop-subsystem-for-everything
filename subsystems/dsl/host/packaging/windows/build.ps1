@@ -29,73 +29,8 @@ param(
 )
 $ErrorActionPreference = "Stop"
 
-function Assert-Success([string]$what) {
-    if ($LASTEXITCODE -ne 0) { throw "$what failed with exit code $LASTEXITCODE" }
-}
-
-# Runs WiX. What it warns of is a package that is not what this script asked for, so a warning
-# fails the build as an error does.
-function Invoke-Wix([string]$what, [string[]]$with) {
-    wix @with 2>&1 | ForEach-Object { "$_" } | Tee-Object -Variable said | Out-Host
-    Assert-Success $what
-    $warnings = @($said | Where-Object { $_ -match 'warning\s+WIX\d+' })
-    if ($warnings) { throw "$what gave $($warnings.Count) warning(s): $($warnings -join '; ')" }
-}
-
-# The files the package $msi installs, by their paths in its folder INSTALLFOLDER, with their sizes.
-function Get-PackagedFiles([string]$msi) {
-    $call = { param($of, $name, $how, $with) $of.GetType().InvokeMember($name, $how, $null, $of, $with) }
-    # The package's file is held until the last of these is let go.
-    $free = { param($of) $null = [Runtime.InteropServices.Marshal]::FinalReleaseComObject($of) }
-    $installer = New-Object -ComObject WindowsInstaller.Installer
-    $database = & $call $installer OpenDatabase InvokeMethod @($msi, 0)
-    $read = {
-        param($query, $columns)
-        $view = & $call $database OpenView InvokeMethod @($query)
-        $null = & $call $view Execute InvokeMethod $null
-        while ($row = & $call $view Fetch InvokeMethod $null) {
-            , @(foreach ($column in 1..$columns) { & $call $row StringData GetProperty @([int]$column) })
-            & $free $row
-        }
-        $null = & $call $view Close InvokeMethod $null
-        & $free $view
-    }
-    try {
-        $above = @{}; $named = @{}
-        foreach ($row in & $read 'SELECT `Directory`, `Directory_Parent`, `DefaultDir` FROM `Directory`' 3) {
-            $above[$row[0]] = $row[1]
-            # "<short>|<long>", and after a colon the name in the source.
-            $named[$row[0]] = (($row[2] -split ':')[0] -split '\|')[-1]
-        }
-        foreach ($row in & $read 'SELECT `File`.`FileName`, `File`.`FileSize`, `Component`.`Directory_` FROM `File`, `Component` WHERE `File`.`Component_` = `Component`.`Component`' 3) {
-            $path = ($row[0] -split '\|')[-1]
-            for ($at = $row[2]; $at -ne 'INSTALLFOLDER'; $at = $above[$at]) {
-                if (-not $at) { throw "$msi installs $path outside DSL's folder" }
-                $path = "$($named[$at])\$path"
-            }
-            "$path $($row[1])"
-        }
-    } finally {
-        & $free $database
-        & $free $installer
-    }
-}
-
-# A development build is newer than the release before the one it leads to, and older than that
-# one: its number is the fourth of the version, after the release before.
-if ($Version -match '^(\d+)\.(\d+)\.(\d+)-dev\.(\d+)$') {
-    $major = [int]$Matches[1]; $minor = [int]$Matches[2]; $patch = [int]$Matches[3]; $build = [int]$Matches[4]
-    if ($build -gt 65535) { throw "the development build number $build is above 65535, which a package's version cannot hold" }
-    if ($patch -gt 0) { $patch -= 1 }
-    elseif ($minor -gt 0) { $minor -= 1; $patch = 65534 }
-    elseif ($major -gt 0) { $major -= 1; $minor = 255; $patch = 65534 }
-    else { throw "$Version leads to no release" }
-    $packageVersion = "$major.$minor.$patch.$build"
-} elseif ($Version -match '^\d+\.\d+\.\d+$') {
-    $packageVersion = $Version
-} else {
-    throw "$Version is neither a release's version (0.1.0) nor a development build's (0.1.0-dev.7)"
-}
+. (Join-Path $PSScriptRoot '..\..\..\..\..\dsx\setup\package.mingw\package.ps1')
+$packageVersion = Get-PackageVersion $Version
 
 $dsl = (Resolve-Path (Join-Path $PSScriptRoot "..\..\..")).Path
 $root = (Resolve-Path (Join-Path $dsl "..\..")).Path
@@ -176,27 +111,7 @@ $header = [byte[]]::new(20)
 $stream = [System.IO.File]::OpenRead("$stage\vmlinux")
 try { $stream.ReadExactly($header, 0, 20) } finally { $stream.Dispose() }
 if ([System.BitConverter]::ToUInt16($header, 18) -ne $machine) { throw "$Kernel is not a kernel for $Arch" }
-foreach ($program in Get-ChildItem $stage -Filter *.exe) {
-    $bytes = [System.Text.Encoding]::Latin1.GetString([System.IO.File]::ReadAllBytes($program.FullName))
-    if ($bytes -match "VCRUNTIME140") { throw "$($program.Name) needs the Visual C++ runtime, which Windows does not come with" }
-}
-
-# --- What Windows shows of a program: every one has a name, DSL's product, its version and an icon.
-Add-Type -Namespace Dsl -Name Icons -MemberDefinition @'
-[DllImport("shell32.dll", CharSet = CharSet.Unicode)]
-public static extern uint ExtractIconEx(string file, int index, IntPtr large, IntPtr small, uint count);
-'@
-foreach ($program in Get-ChildItem $stage -Recurse -Filter *.exe) {
-    $says = $program.VersionInfo
-    $lacks = @(
-        if (-not $says.FileDescription -or $says.FileDescription -match '\.exe$') { "a name" }
-        if (-not $says.ProductName) { "a product" }
-        if ($says.CompanyName -ne "ThisIsThePy") { "its publisher" }
-        if ($says.ProductVersion -ne $Version) { "the version $Version (it says '$($says.ProductVersion)')" }
-        if ([Dsl.Icons]::ExtractIconEx($program.FullName, -1, [IntPtr]::Zero, [IntPtr]::Zero, 0) -eq 0) { "an icon" }
-    )
-    if ($lacks) { throw "$($program.Name) does not carry $($lacks -join ', '): give it dsl-exe-resources in its build script" }
-}
+Assert-Programs $stage $Version 'dsl-exe-resources'
 
 # --- The setup screens.
 $screens = Join-Path $out "setup-ui"
@@ -204,18 +119,8 @@ dotnet build "$PSScriptRoot\setup-ui\DslSetup.csproj" -c Release -o $screens "-p
 Assert-Success "building the setup screens"
 
 # --- WiX's extensions and WinFsp's package, downloaded once.
-function Get-Extension([string]$package, [string]$library) {
-    $folder = Join-Path $out "downloads\$package-5.0.2"
-    $file = Join-Path $folder "wixext5\$library"
-    if (-not (Test-Path $file)) {
-        New-Item -ItemType Directory -Force $folder | Out-Null
-        Invoke-WebRequest "https://api.nuget.org/v3-flatcontainer/$package/5.0.2/$package.5.0.2.nupkg" -OutFile "$folder\package.zip"
-        Expand-Archive "$folder\package.zip" $folder -Force
-    }
-    $file
-}
-$bal = Get-Extension "wixtoolset.bal.wixext" "WixToolset.BootstrapperApplications.wixext.dll"
-$util = Get-Extension "wixtoolset.util.wixext" "WixToolset.Util.wixext.dll"
+$bal = Get-WixExtension "wixtoolset.bal.wixext" "WixToolset.BootstrapperApplications.wixext.dll" "$out\downloads"
+$util = Get-WixExtension "wixtoolset.util.wixext" "WixToolset.Util.wixext.dll" "$out\downloads"
 $pin = Get-Content -Raw "$PSScriptRoot\winfsp.json" | ConvertFrom-Json
 $winfsp = Join-Path $out "downloads\winfsp-$($pin.version).msi"
 if (-not (Test-Path $winfsp)) { Invoke-WebRequest $pin.url -OutFile $winfsp }
@@ -226,17 +131,8 @@ if ($sum -ne $pin.sha256) {
 }
 
 # --- Signing.
-function Set-Signature([string[]]$files) {
-    if (-not $Certificate) { return }
-    $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.*\x64\signtool.exe" |
-        Sort-Object { [version]$_.Directory.Parent.Name } | Select-Object -Last 1
-    if (-not $signtool) { throw "signing needs signtool.exe of the Windows SDK" }
-    $place = if (Test-Path "Cert:\LocalMachine\My\$Certificate") { @("/sm") } else { @() }
-    $time = if ($Timestamp) { @("/tr", $Timestamp, "/td", "sha256") } else { @() }
-    & $signtool.FullName sign /q /fd sha256 /sha1 $Certificate @place @time /d "Desktop Subsystem for Linux" @files
-    Assert-Success "signing $($files -join ', ')"
-}
-Set-Signature (@(Get-ChildItem $stage -Recurse -Include *.exe, *.dll | ForEach-Object FullName) + $actions + "$screens\DslSetup.exe")
+$signing = @{ Certificate = $Certificate; Timestamp = $Timestamp; Name = "Desktop Subsystem for Linux" }
+Set-Signature @signing (@(Get-ChildItem $stage -Recurse -Include *.exe, *.dll | ForEach-Object FullName) + $actions + "$screens\DslSetup.exe")
 
 # --- The package and setup.exe.
 $msi = Join-Path $out "dsl-$Version-$Arch.msi"
@@ -249,25 +145,10 @@ try {
     $ends = if ($Certificate -or $Version -match '-dev\.') { 1 } else { 0 }
     Invoke-Wix "building the package" (@("build") + $common + @("-ext", $util, "-d", "SourceDir=$stage", "-d", "Actions=$actions") +
         $app + @("-d", "Ends=$ends", "dsl.wxs", "-o", $msi))
-    # What is in the package itself, not in the folder it was made from.
-    $wanted = @(Get-ChildItem $stage -Recurse -File | ForEach-Object { "$([IO.Path]::GetRelativePath($stage, $_.FullName)) $($_.Length)" })
-    $packaged = @(Get-PackagedFiles $msi)
-    $differ = @(Compare-Object $wanted $packaged | ForEach-Object {
-        "$($_.InputObject) $(if ($_.SideIndicator -eq '=>') { 'only in the package' } else { 'missing from it' })"
-    })
-    if ($differ) { throw "the package's files are not those of the stage: $($differ -join ', ')" }
-    Write-Host "the package has $($packaged.Count) files, all of the stage's"
-    Set-Signature $msi
+    Assert-Packaged $msi $stage
+    Set-Signature @signing $msi
     Invoke-Wix "building setup.exe" (@("build") + $common + @("-ext", $bal, "-ext", $util, "-d", "MsiPath=$msi", "-d", "SetupUiDir=$screens",
         "-d", "WinFspMsi=$winfsp", "-d", "WinFspVersion=$($pin.version)", "bundle.wxs", "-o", $setup))
-    if ($Certificate) {
-        # The engine inside setup.exe runs by itself too, as the installed entry that repairs and
-        # removes, so it has a signature of its own.
-        $engine = Join-Path $out "engine.exe"
-        Invoke-Wix "taking the engine out" @("burn", "detach", $setup, "-engine", $engine)
-        Set-Signature $engine
-        Invoke-Wix "putting the engine back" @("burn", "reattach", $setup, "-engine", $engine, "-o", $setup)
-        Set-Signature $setup
-    }
+    Set-SetupSignature @signing $setup (Join-Path $out "engine.exe")
 } finally { Pop-Location }
 Write-Host "built $msi and $setup"

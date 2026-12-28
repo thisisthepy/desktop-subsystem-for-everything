@@ -25,15 +25,7 @@ pub mod registry;
 pub mod stopping;
 pub mod virtualization;
 
-use std::path::PathBuf;
-
-use installer::{act, Installer};
-
-/// The folder DSL is installed in, which setup names with a backslash at its end.
-fn folder(installer: &Installer) -> PathBuf {
-    let named = installer.property("CustomActionData");
-    PathBuf::from(named.trim_end_matches(['\\', '/']))
-}
+use installer::act;
 
 /// # Safety
 ///
@@ -42,7 +34,7 @@ fn folder(installer: &Installer) -> PathBuf {
 pub unsafe extern "system" fn StopDsl(install: u32) -> u32 {
     act(install, |installer| {
         machine::hold()?;
-        stopping::stop(&folder(installer), installer)
+        stopping::stop(&installer.folder(), installer)
     })
 }
 
@@ -70,7 +62,7 @@ pub unsafe extern "system" fn ForgetDsl(install: u32) -> u32 {
 #[no_mangle]
 pub unsafe extern "system" fn SetFirewallRules(install: u32) -> u32 {
     act(install, |installer| {
-        let made = firewall::make(&folder(installer))?;
+        let made = firewall::make(&installer.folder())?;
         installer.log(&format!("the firewall's rules: {made:?}"));
         Ok(())
     })
@@ -81,7 +73,9 @@ pub unsafe extern "system" fn SetFirewallRules(install: u32) -> u32 {
 /// As [`StopDsl`].
 #[no_mangle]
 pub unsafe extern "system" fn UndoFirewallRules(install: u32) -> u32 {
-    act(install, |installer| Ok(firewall::undo(&folder(installer))?))
+    act(install, |installer| {
+        Ok(firewall::undo(&installer.folder())?)
+    })
 }
 
 /// # Safety
@@ -90,7 +84,7 @@ pub unsafe extern "system" fn UndoFirewallRules(install: u32) -> u32 {
 #[no_mangle]
 pub unsafe extern "system" fn RemoveFirewallRules(install: u32) -> u32 {
     act(install, |installer| {
-        Ok(firewall::remove(&folder(installer))?)
+        Ok(firewall::remove(&installer.folder())?)
     })
 }
 
@@ -131,7 +125,7 @@ pub unsafe extern "system" fn RestoreEnds(install: u32) -> u32 {
 #[no_mangle]
 pub unsafe extern "system" fn RemoveEnds(install: u32) -> u32 {
     act(install, |installer| {
-        Ok(endings::remove(&folder(installer))?)
+        Ok(endings::remove(&installer.folder())?)
     })
 }
 

@@ -582,6 +582,7 @@ void arch_alloc_page(struct page *page, int order)
 	unsigned long part;
 	bool left;
 
+	hosted_used(page, order, true);
 	hosted_records_ready(page, order);
 	left = left_alone(page, order, at, length);
 	taken(at, length, left);
@@ -831,6 +832,7 @@ void arch_free_page(struct page *page, int order)
 	unsigned long part = 1UL << hosted_host->page_owners_shift;
 	unsigned long page_at;
 
+	hosted_used(page, order, false);
 	/* A page given from a piece of a process's is freed alone, as it was given. */
 	if (!order)
 		own_page_freed(page_to_pfn(page));

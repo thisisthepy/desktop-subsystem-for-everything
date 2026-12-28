@@ -35,6 +35,10 @@ namespace Dsx.Setup
         /// once, before anything is detected, planned or changed.</summary>
         internal virtual Refusal Refuses() => null;
 
+        /// <summary>Whether setup asks to turn on what keeps the computer's hypervisor off. Its package
+        /// then has to do it.</summary>
+        internal virtual bool OffersVirtualization => true;
+
         /// <summary>A chip between the version and the architecture, or null.</summary>
         internal virtual UIElement OwnChip(MainWindow window) => null;
 

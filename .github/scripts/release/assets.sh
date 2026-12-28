@@ -13,7 +13,12 @@
 #             DSL-v<v>-kernel-source-<arch>.tar.gz         the source of the guest's kernel in them
 #             DSL-v<v>-glibc-source-<arch>.tar             the source of the C library inside the
 #                                                          dsl-process of the packages for Linux
-#           The two licences ask for the sources (NOTICE.txt in every package), so a release
+#             DSW-v<v>-win-x64-setup.exe                   dsw-windows-x64
+#             DSG-v<v>-win-x64-setup.exe                   dsg-windows-x64
+#             DSG-v<v>-linux-x64.deb and .rpm              dsg-linux-x64
+#             DSG-v<v>-kernel-source-x64.tar.gz            the source of XNU as DSG's kernel has it
+#             DSG-v<v>-glibc-source-x64.tar                as DSL's, for dsg-process
+#           The three licences ask for the sources (NOTICE.txt in every package), so a release
 #           without one of them is not published.
 # gather    takes them out of the artifacts of the Installer build (build-installers.yml), each
 #           in the folder of its artifact's name, into <folder>.
@@ -21,11 +26,12 @@
 #           an installer or a package that says another version than <v> of itself.
 # sums      checks nothing, and writes SHA256SUMS.txt beside them.
 #
-# The hosts are all that an installer is built for. On windows-arm64 and macos-arm64 no one has seen
+# The hosts are all that an installer is built for, DSL's without a name before them. DSW and DSG are for
+# the hosts that their kernels start on. On windows-arm64 and macos-arm64 no one has seen
 # a distribution start yet, which CHANGELOG.md says.
 set -euo pipefail
 
-hosts="windows-x64 windows-arm64 linux-x64 linux-arm64 macos-arm64"
+hosts="windows-x64 windows-arm64 linux-x64 linux-arm64 macos-arm64 dsw-windows-x64 dsg-windows-x64 dsg-linux-x64"
 # GitHub refuses a release's file of 2 GiB or more.
 most=$((2 * 1024 * 1024 * 1024))
 
@@ -58,7 +64,7 @@ listed() {
     local host arch guest
     local begin="DSL-v$version"
     for host in $hosts; do
-        arch="${host#*-}"
+        arch="${host##*-}"
         guest="$arch"
         [[ "$arch" != x64 ]] || guest=x86_64
         case "$host" in
@@ -76,6 +82,19 @@ listed() {
             macos-arm64)
                 echo "$begin-macos-$arch.pkg dsl-macos-$arch dsl-$version-macos-$arch.pkg"
                 echo "$begin-kernel-source-macos-$arch.tar.gz dsl-kernel-source-$guest-macos kernel-source.tar.gz"
+                ;;
+            dsw-windows-x64)
+                echo "DSW-v$version-win-$arch-setup.exe dsw-windows-$arch dsw-setup-$version-$arch.exe"
+                ;;
+            dsg-windows-x64)
+                echo "DSG-v$version-win-$arch-setup.exe dsg-windows-$arch dsg-setup-$version-$arch.exe"
+                echo "DSG-v$version-kernel-source-$arch.tar.gz dsg-kernel-source-$guest kernel-source.tar.gz"
+                ;;
+            dsg-linux-x64)
+                echo "DSG-v$version-linux-$arch.deb dsg-linux-amd64 dsg_${version}_amd64.deb"
+                echo "DSG-v$version-linux-$arch.rpm dsg-linux-amd64 dsg-$version-1.$guest.rpm"
+                echo "DSG-v$version-kernel-source-$arch.tar.gz dsg-kernel-source-$guest kernel-source.tar.gz"
+                echo "DSG-v$version-glibc-source-$arch.tar dsg-linux-amd64-glibc-source *"
                 ;;
             *) die "there is no installer for $host" ;;
         esac

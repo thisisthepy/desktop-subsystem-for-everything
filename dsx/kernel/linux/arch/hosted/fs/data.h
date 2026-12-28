@@ -26,7 +26,26 @@ long hosted_data_open_shown(struct file *file, loff_t length, const char **why);
  * read past the host's cache.
  */
 int hosted_data_lent(struct file *file, unsigned long *open, bool *past);
+
+/* Whether `sb` is a hosted_data, which lies over the file system of a disk. */
+bool hosted_data_is(const struct super_block *sb);
+
+/*
+ * The kernel is about to end, and `sb` may not be written any more. The ext4 below is next. If it is a hosted_data,
+ * nothing changes the ext4 for it once this returned: what it would still let go of there waits until it is
+ * unmounted or may be written again, and the ext4 knows those files as deleted ones when it is mounted next.
+ */
+void hosted_data_ends(struct super_block *sb);
 #else
+static inline bool hosted_data_is(const struct super_block *sb)
+{
+	return false;
+}
+
+static inline void hosted_data_ends(struct super_block *sb)
+{
+}
+
 static inline int hosted_data_lent(struct file *file, unsigned long *open, bool *past)
 {
 	return -EOPNOTSUPP;

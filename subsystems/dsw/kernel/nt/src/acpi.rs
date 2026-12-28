@@ -25,7 +25,7 @@ const FLAGS: u32 = 1 | 1 << 4 | 1 << 5 | 1 << 20;
 const NONE_OF_OLD: u16 = 1 << 2 | 1 << 5;
 
 /// The bytes add up to 0 with this one.
-fn sum(bytes: &[u8]) -> u8 {
+pub(crate) fn sum(bytes: &[u8]) -> u8 {
     bytes.iter().fold(0u8, |sum, byte| sum.wrapping_sub(*byte))
 }
 
@@ -92,10 +92,12 @@ pub struct Tables {
     pub at: u64,
     /// The one that lists the others, by its place in memory too.
     pub list: u64,
+    /// What the computer says of itself, in the same page, by the kernel's address.
+    pub computer: u64,
 }
 
-/// Puts the tables for `processors` into `space`.
-pub fn put(space: &mut Space<'_>, processors: u8) -> Result<Tables> {
+/// Puts the tables for `processors` into `space`. `id` is what no other guest has, if anything is.
+pub fn put(space: &mut Space<'_>, processors: u8, id: Option<[u8; 16]>) -> Result<Tables> {
     let unit = space.take(PAGE, PAGE, Holds::Firmware)?;
     space.put(unit + WINDOW as u64, &UNIT.to_le_bytes())?;
     let unit = u32::try_from(unit).map_err(|_| "the interrupt unit is too far up in memory")?;
@@ -111,9 +113,19 @@ pub fn put(space: &mut Space<'_>, processors: u8) -> Result<Tables> {
     let devices = add(table(b"DSDT", 2, &[]));
     let listed = [add(facts(devices)), add(controllers(processors, unit))];
     let list = add(table(b"XSDT", 1, &listed.map(u64::to_le_bytes).concat()));
+    let computer = at + bytes.len() as u64;
+    let memory = space.memory().len();
+    bytes.extend(crate::computer::told(computer, processors, memory, id));
+    if bytes.len() as u64 > PAGE {
+        return Err("what the computer has does not fit into one page".to_owned());
+    }
     space.put(at, &bytes)?;
     space.map(KERNEL + at, at, PAGE, dsx_memory::Access::READ_WRITE)?;
-    Ok(Tables { at, list })
+    Ok(Tables {
+        at,
+        list,
+        computer: KERNEL + computer,
+    })
 }
 
 #[cfg(test)]
@@ -126,7 +138,7 @@ mod tests {
     fn w_fr1_the_tables_say_what_the_computer_has_and_that_it_has_nothing_of_old() {
         let memory = Pool::create(16 << 20).unwrap();
         let mut space = Space::new(&memory).unwrap();
-        let tables = put(&mut space, 2).unwrap();
+        let tables = put(&mut space, 2, None).unwrap();
         let read = |at: u64, len: usize| {
             let mut bytes = vec![0; len];
             memory.read(at, &mut bytes).unwrap();
@@ -141,6 +153,12 @@ mod tests {
         let all = table(tables.list);
         assert!((tables.at..tables.at + PAGE).contains(&tables.list));
         assert_eq!((&all[..4], all.len()), (&b"XSDT"[..], HEADER + 16));
+        // What it says of itself is there as well, and in the same page.
+        let computer = tables.computer - KERNEL;
+        assert_eq!(read(computer, 5), b"_SM3_");
+        let told = u64_at(&read(computer, 24), 16).unwrap();
+        assert!((computer..tables.at + PAGE).contains(&told));
+        assert_eq!(read(told, 2), [0, 26]);
         let facts = table(u64_at(&all, HEADER).unwrap());
         assert_eq!((&facts[..4], facts.len()), (&b"FACP"[..], FACTS));
         assert_eq!(place(&facts, 112).unwrap() as u32, FLAGS);

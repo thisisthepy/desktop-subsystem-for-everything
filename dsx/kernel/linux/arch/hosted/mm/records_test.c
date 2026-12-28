@@ -10,6 +10,9 @@
  * While every processor takes and frees blocks of every size and type, the records of each block
  * of the largest size are all there, unless it is one free block, and a free block can be taken off
  * the allocator's lists and put back, which looks at every record of it.
+ *
+ * What an earlier use of a page left in its record is gone as the page is allocated again, also inside a
+ * larger block: the host may leave any contents there that the record ever had.
  */
 
 #include <linux/completion.h>
@@ -33,6 +36,9 @@
 #include <asm/records.h>
 
 #include "../../../mm/internal.h"
+
+/* What the allocator asks of each half as it splits a block (records.c). */
+bool __wrap___set_page_guard(struct zone *zone, struct page *page, unsigned int order);
 
 /*
  * Looks at every record of every page block that a walk of memory is let into, as the kernel's own
@@ -114,6 +120,101 @@ static void __init isolate_some(unsigned int largest)
 			}
 		}
 	}
+}
+
+/*
+ * Has the records from `from` on inside the block of `count` pages at `page` say what they may once have said: that their pages
+ * are the first of small free blocks, or are used. The lists are of themselves alone.
+ */
+static void __init older(struct page *page, unsigned long from, unsigned long count)
+{
+	unsigned long i;
+
+	for (i = from; i < count; i++) {
+		page[i].flags.f = BIT(PG_locked) | BIT(PG_lru);
+		INIT_LIST_HEAD(&page[i].buddy_list);
+		set_page_private(page + i, 3);
+		page[i].page_type = PGTY_buddy << 24;
+		atomic_set(&page[i]._refcount, 1);
+	}
+}
+
+/*
+ * Whether nobody gets a part of the free block of 2^`order` pages at `page` whose record says that a smaller block
+ * is free there. False too when the block is not free as a whole any more.
+ */
+static bool __init stays_whole(struct page *page, unsigned int order)
+{
+	struct zone *zone = page_zone(page);
+	unsigned long i;
+	bool whole;
+
+	spin_lock_irq(&zone->lock);
+	whole = PageBuddy(page) && buddy_order(page) == order;
+	if (whole) {
+		older(page, 1, 1UL << order);
+		whole = !__isolate_free_page(page + 16, 3);
+		for (i = 1; i < 1UL << order; i++) {
+			memset(page + i, 0, sizeof(*page));
+			atomic_set(&page[i]._mapcount, -1);
+		}
+	}
+	spin_unlock_irq(&zone->lock);
+	return whole;
+}
+
+/* Whether the record of `page` says that nobody uses it. */
+static bool __init new_record(const struct page *page)
+{
+	return atomic_read(&page->_mapcount) == -1 && !page_ref_count(page) && !page->flags.f &&
+	       !page->mapping && !page_private(page);
+}
+
+/*
+ * How many records of the free block of 2^`order` pages at `page` say something of another time once the block is off
+ * the allocator's lists. The allocator goes through all of them as it takes the block, and would move every page to
+ * its lists that a record says is the first of a free block. Then the same for who walks a part of the block without
+ * the lock.
+ */
+static unsigned long __init old_ones(struct page *page, unsigned int order)
+{
+	/* The page of records that the first one is in never goes back. */
+	unsigned long first = (PAGE_ALIGN((unsigned long)(page + 1)) - (unsigned long)page) / sizeof(*page);
+	unsigned long count = 1UL << order, i, at, isolated = 0, walked = 0;
+	struct zone *zone = page_zone(page);
+
+	spin_lock_irq(&zone->lock);
+	if (!PageBuddy(page) || buddy_order(page) != order)
+		goto out;
+	older(page, first, count);
+	if (!__isolate_free_page(page, order)) {
+		hosted_records_taken(page, order);
+		goto out;
+	}
+	for (i = 1; i < count; i++)
+		if (!new_record(page + i))
+			isolated++;
+	__putback_isolated_page(page, order, get_pageblock_migratetype(page));
+	if (!PageBuddy(page) || buddy_order(page) != order)
+		goto out;
+	older(page, first, count);
+	spin_unlock_irq(&zone->lock);
+	for (i = pageblock_nr_pages; i < count; i += pageblock_nr_pages) {
+		if (!hosted_records_test_walk(page + i))
+			continue;
+		for (at = 0; at < pageblock_nr_pages; at++)
+			if (!new_record(page + i + at))
+				walked++;
+	}
+	spin_lock_irq(&zone->lock);
+	/* The rest of them, and all on a host that leaves no such thing. Somebody may have the block meanwhile. */
+	if (PageBuddy(page) && buddy_order(page) == order)
+		hosted_records_taken(page, order);
+	else
+		walked = 0;
+out:
+	spin_unlock_irq(&zone->lock);
+	return isolated + walked;
 }
 
 static atomic_t at_work = ATOMIC_INIT(0);
@@ -276,20 +377,56 @@ static int __init records_test(void)
 		if (PageBuddy(page + i) || PageLRU(page + i) || PageReserved(page + i) ||
 		    PageCompound(page + i) || page_ref_count(page + i))
 			wrong++;
-	/* What the host may have left in them: zeros. */
+	/* What the host may have left in them: zeros, */
 	memset(page + 1, 0, (count - 1) * sizeof(struct page));
 	hosted_records_ready(page, order);
 	if (open_blocks(page, order) != count / pageblock_nr_pages)
 		failed = true;
 	for (i = 1; i < count; i++)
-		if (atomic_read(&page[i]._mapcount) != -1 || page_ref_count(page + i) ||
-		    page[i].flags.f || page[i].mapping)
+		if (!new_record(page + i))
 			wrong++;
+	/* or what they said long before. They are made anew as its pages are used, and as it is split. */
+	older(page, 1, count);
+	hosted_records_ready(page, order);
+	for (i = 1; i < count; i++)
+		if (!new_record(page + i))
+			wrong++;
+	older(page, 1, count);
+	__wrap___set_page_guard(page_zone(page), page + count / 2, order - 1);
+	if (!new_record(page + count / 2))
+		wrong++;
+	hosted_records_ready(page, order);
 	if (wrong)
 		failed = true;
 	if (!owners_come_and_go(page, order))
 		failed = true;
 	__free_pages(page, order);
+	/* Those of a part of a page block go too: whole pages of them, behind the one of the first. */
+	page = alloc_pages(GFP_KERNEL | __GFP_NOWARN, 8);
+	if (page) {
+		unsigned long end = (unsigned long)(page + 256) & PAGE_MASK;
+
+		if (pageblock_order > 8 && hosted_records_give_back(page, 8) !=
+		    (end - PAGE_ALIGN((unsigned long)(page + 1))) >> PAGE_SHIFT) {
+			pr_info("hosted_memory: the records of 256 pages did not go back\n");
+			failed = true;
+		}
+		hosted_records_ready(page, 8);
+		__free_pages(page, 8);
+	}
+	page = alloc_pages(GFP_KERNEL | __GFP_NOWARN, order);
+	if (!page)
+		return 0;
+	__free_pages(page, order);
+	if (!stays_whole(page, order)) {
+		pr_info("hosted_memory: a part of a free block was taken for a free one\n");
+		failed = true;
+	}
+	i = old_ones(page, order);
+	if (i) {
+		pr_info("hosted_memory: %lu records of a block say what they did long before\n", i);
+		failed = true;
+	}
 	/* Most of the memory was never used, and a walk is kept from its records. */
 	kept = walk();
 	if (kept < max_pfn / pageblock_nr_pages / 2)

@@ -248,11 +248,12 @@ namespace Dsx.Setup
         /// <summary>Starts reading the computer's virtualization on a worker thread when the full
         /// screens may ask about it: WMI (Win32_OptionalFeature above all) can take seconds, and
         /// on the window's thread it froze the window after Install. Nothing is read for quiet,
-        /// passive, layout and help runs, or when the command line already says yes.</summary>
+        /// passive, layout and help runs, for a subsystem that does not ask, or when the command line
+        /// already says yes.</summary>
         private void StartReadingVirtualization()
         {
             var action = this.command.Action;
-            if (this.command.Display != Display.Full || action == LaunchAction.Layout || action == LaunchAction.Help
+            if (!this.Subsystem.OffersVirtualization || this.command.Display != Display.Full || action == LaunchAction.Layout || action == LaunchAction.Help
                 || VirtualizationOffer.IsYes(this.ReadVariable(VirtualizationOffer.Variable)))
             {
                 return;

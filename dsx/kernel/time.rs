@@ -921,7 +921,9 @@ mod tests {
             shared.pending[0].store(2, Ordering::Release);
             set_processor(1);
             let raises = scope.spawn(|| {
-                while shared.asked().idle != 2 {
+                // By then it has said that the guest rests, or not. The first one may have gone on by itself:
+                // the timer's thread wakes whoever sleeps with an interrupt, whenever it looks.
+                while !shared.asked().sleeps[1] {
                     std::thread::yield_now();
                 }
                 shared.raise(1, 1);

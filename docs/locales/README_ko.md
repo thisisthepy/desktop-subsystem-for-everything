@@ -22,7 +22,8 @@ DSX는 다른 운영체제의 앱을 앱마다 호스트 창 하나로 데스크
 있습니다. 가상 머신이 아니고, Wine처럼 게스트를 다시 구현하지도 않습니다.
 
 DSX는 첫 사전 릴리스인 [v0.0.1](https://github.com/thisisthepy/desktop-subsystem-for-everything/releases/tag/v0.0.1)이 나왔습니다.
-DSL은 Linux 앱을 돌립니다. DSW와 DSG는 아직 앱을 돌리지 못합니다.
+DSL은 Linux 앱을 돌립니다. DSW와 DSG는 아직 앱을 돌리지 못합니다. 살펴볼 수 있도록 설치 파일은 있고,
+터미널에서 `dsw-kernel`과 `dsg-kernel`로 각자의 커널을 켭니다.
 
 ## 게스트
 

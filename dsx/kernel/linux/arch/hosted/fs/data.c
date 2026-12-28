@@ -231,7 +231,7 @@ void data_copy_attr(struct inode *inode)
 
 static int data_test(struct inode *inode, void *lower)
 {
-	return DI(inode)->lower == lower;
+	return data_is_over(inode, lower);
 }
 
 static int data_set(struct inode *inode, void *lower)
@@ -4899,6 +4899,10 @@ static void data_release_work(struct work_struct *work)
 	spin_lock(&fs->lock);
 	closing = fs->closing;
 	now |= closing;
+	if (fs->ended && !closing) {
+		spin_unlock(&fs->lock);
+		return;
+	}
 	spin_unlock(&fs->lock);
 	data_releases_take(fs, &list, false);
 	if (!list_empty(&fs->held) && (closing || !checkpoint_lasts(fs->checkpoint)))
@@ -5377,6 +5381,12 @@ static int data_reconfigure(struct fs_context *fc)
 		if (err)
 			return err;
 	}
+	if (fc->sb_flags_mask & SB_RDONLY && !(fc->sb_flags & SB_RDONLY) && fs->ended) {
+		spin_lock(&fs->lock);
+		fs->ended = false;
+		spin_unlock(&fs->lock);
+		queue_work(system_unbound_wq, &fs->release_work);
+	}
 	if (!asked->commits)
 		return 0;
 	err = checkpoint_commit(fs->checkpoint);
@@ -5443,6 +5453,25 @@ static struct file_system_type data_type = {
 	.parameters		= data_parameters,
 	.kill_sb		= data_kill_sb,
 };
+
+bool hosted_data_is(const struct super_block *sb)
+{
+	return sb->s_type == &data_type;
+}
+
+void hosted_data_ends(struct super_block *sb)
+{
+	struct data_fs *fs;
+
+	if (!hosted_data_is(sb))
+		return;
+	fs = FS(sb);
+	spin_lock(&fs->lock);
+	fs->ended = true;
+	spin_unlock(&fs->lock);
+	/* One that began before that may be at an inode of the ext4's now. */
+	flush_work(&fs->release_work);
+}
 
 static void data_inode_once(void *object)
 {

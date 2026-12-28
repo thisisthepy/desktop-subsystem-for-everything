@@ -171,6 +171,9 @@ fn x_fr33_a_table_behind_the_window_takes_what_is_in_use_of_it() {
     table.release(&gone).unwrap();
     give(&pool, &there, place);
     assert_eq!(read(place + 5 * PAGE), 8);
+    // The host may have left there what the page had at any time before.
+    // SAFETY: the page's memory went, and the page is still promised, so it can be written.
+    unsafe { at(first).write_volatile(7) };
     table.have(first * page, page).unwrap();
     assert_eq!(read(place), 0);
     // A page that came keeps its promise until its piece goes.

@@ -917,12 +917,12 @@ fn take_orders(guests: &'static crate::guests::Guests) {
 }
 
 /// The whole life of the kernel's process that `program` names: the code it is to end with.
-pub fn run(program: &Kernel<'_>, test_words: &str) -> u32 {
+/// `given` is what the program was started with, without its own name.
+pub fn run(program: &Kernel<'_>, given: Vec<OsString>, test_words: &str) -> u32 {
     use crate::guests::Guests;
     use dsx_kernel::start::{host_refused, run_image, Ended, Options, StartError};
     use std::io::Write;
 
-    let given: Vec<OsString> = std::env::args_os().skip(1).collect();
     // The video decoders and the cameras may ask a child of this program what this computer has.
     if let Some(answer) = host::child_answer(&given) {
         print!("{answer}");
@@ -1106,7 +1106,7 @@ pub fn run(program: &Kernel<'_>, test_words: &str) -> u32 {
         first_files,
         // Its other processors may wait for ever for the one that is gone.
         on_fault: Some(|fault| {
-            eprintln!("{fault}");
+            tell(&fault);
             let ended = fault_code(&fault).into();
             crate::crash::fall(ended, 0, fault.stack);
             crate::ended::end(ended)
@@ -1215,7 +1215,7 @@ pub fn run(program: &Kernel<'_>, test_words: &str) -> u32 {
     match run_image(&file, options, &mut show, guests) {
         Ok(Ended::Halted(code)) => halt_code(code as u32, host_refused()),
         Ok(Ended::Faulted(fault)) => {
-            eprintln!("{fault}");
+            tell(&fault);
             fault_code(&fault).into()
         }
         Err(why) => {
@@ -1233,6 +1233,14 @@ pub fn run(program: &Kernel<'_>, test_words: &str) -> u32 {
 fn say_what_the_host_holds() {
     let held = dsx_memory::host_facts::host::held_for_this_process();
     eprintln!("memory: the host holds for the kernel's process: {held}");
+}
+
+/// Says what the kernel's fault was, and in a line of its own what else the host saw of it.
+fn tell(fault: &Fault) {
+    eprintln!("{fault}");
+    if let Some(seen) = dsx_kernel::fault::seen() {
+        eprintln!("{seen}");
+    }
 }
 
 /// What the program ends with when the kernel halted with `halted`; `host_refused` says that the

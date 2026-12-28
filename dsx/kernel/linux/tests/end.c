@@ -7,8 +7,8 @@
  * thirty-ninth check has it: an ext4, and hosted_data over it, whose files hold their bytes in files of
  * the host. .github/scripts/kernel/clean-end.sh runs it three times on one disk:
  *
- *  1. It writes a file, syncs nothing, says so and waits for ever, as a guest that hangs. The host has
- *     the kernel end.
+ *  1. It writes a file, makes others and removes them, syncs nothing, says so and waits for ever, as a guest that
+ *     hangs. The host has the kernel end.
  *  2. It finds the file as it was written. Given the word "mounted" it powers off with /data as it is.
  *  3. It finds the file again, unmounts /data and powers off, as a guest does that shuts itself down.
  *
@@ -27,11 +27,14 @@ typedef unsigned long word;
 #define DATA_DISK 0x10302	/* 259:2 */
 #define KEPT "/data/never-synced"
 #define LENGTH 10000
+/* What of the files that go is let go of only once the ext4's disk has that they went. */
+#define GONE "/data/gone"
+#define TIMES 64
 
 #if defined(__x86_64__)
 
 enum { READ = 0, WRITE = 1, CLOSE = 3, NANOSLEEP = 35, MOUNT = 165, UMOUNT = 166, REBOOT = 169,
-       EXIT_ALL = 231, OPENAT = 257, MKDIRAT = 258, MKNODAT = 259 };
+       EXIT_ALL = 231, OPENAT = 257, MKDIRAT = 258, MKNODAT = 259, UNLINKAT = 263 };
 
 static long call(long number, long a, long b, long c, long d, long e)
 {
@@ -56,7 +59,7 @@ __asm__(
 
 #elif defined(__aarch64__)
 
-enum { MKNODAT = 33, MKDIRAT = 34, UMOUNT = 39, MOUNT = 40, OPENAT = 56, CLOSE = 57, READ = 63,
+enum { MKNODAT = 33, MKDIRAT = 34, UNLINKAT = 35, UMOUNT = 39, MOUNT = 40, OPENAT = 56, CLOSE = 57, READ = 63,
        WRITE = 64, EXIT_ALL = 94, NANOSLEEP = 101, REBOOT = 142 };
 
 static long call(long number, long a, long b, long c, long d, long e)
@@ -149,6 +152,14 @@ void begin(word *start)
 		for (at = 0; at < LENGTH; at++)
 			bytes[at] = written(at);
 		must(call(WRITE, file, (long)bytes, LENGTH, 0, 0) == LENGTH ? 0 : -1, "the write");
+		for (at = 0; at < TIMES; at++) {
+			long gone = must(call(OPENAT, AT_CWD, (long)GONE, READ_WRITE | MADE, 0600, 0),
+					 "a file that goes");
+
+			must(call(WRITE, gone, (long)bytes, LENGTH, 0, 0) == LENGTH ? 0 : -1, "its write");
+			must(call(UNLINKAT, AT_CWD, (long)GONE, 0, 0, 0), "its end");
+			call(CLOSE, gone, 0, 0, 0, 0);
+		}
 		say("end: a file of /data was written and never synced\n");
 		for (;;) {
 			word hour[2] = { 3600, 0 };

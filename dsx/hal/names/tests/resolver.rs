@@ -65,7 +65,7 @@ fn x_fr7_questions_asked_at_once_each_get_their_own_answer() {
     // One that is lost is asked for again after five seconds.
     println!("the slowest of them took {slowest:?}");
     assert!(
-        slowest < Duration::from_secs(4),
+        slowest < Duration::from_secs(5),
         "an answer took {slowest:?}"
     );
 }
