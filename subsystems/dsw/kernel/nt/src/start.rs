@@ -341,7 +341,14 @@ pub struct Watch<'a> {
     /// The stretches of memory that are looked at, and who hears of every touch of their pages. Not together
     /// with `from`.
     pub looks: Option<Looks<'a>>,
+    /// The addresses of functions that the code is told of as it goes into them, whichever program it does so for, and who
+    /// hears how it stands there and says whether it goes on.
+    pub heard: Option<Heard<'a>>,
 }
+
+/// Addresses of functions, and who hears of whoever goes into one.
+#[cfg(target_arch = "x86_64")]
+pub type Heard<'a> = (Vec<u64>, &'a mut dyn FnMut(&Standing) -> bool);
 
 /// Stretches of memory, each its first byte and its length, and who hears of every touch of their pages.
 #[cfg(target_arch = "x86_64")]
@@ -520,6 +527,10 @@ pub fn run_from(
         // Whoever goes into the function touches its page. The kernel's code is as far from its address as the
         // start put it.
         if let Some(place) = watch.from.and_then(|from| from.checked_sub(KERNEL)) {
+            bare.look_at(&[(place, 1)]).map_err(failed)?;
+        }
+        let heard = watch.heard.iter().flat_map(|(heard, _)| heard);
+        for place in heard.filter_map(|at| at.checked_sub(KERNEL)) {
             bare.look_at(&[(place, 1)]).map_err(failed)?;
         }
         (watch.begins)(bare.stopper().ok());
@@ -815,6 +826,19 @@ pub fn run_from(
                 }
             }
             Left::Touch {
+                from, runs: true, ..
+            } if (watch.as_ref())
+                .and_then(|it| it.heard.as_ref())
+                .is_some_and(|(heard, _)| heard.contains(&from)) =>
+            {
+                let standing = bare.standing().map_err(failed)?;
+                let heard = watch.as_mut().and_then(|watch| watch.heard.as_mut());
+                if heard.is_some_and(|(_, hears)| !hears(&standing)) {
+                    let why = "it was asked to".to_owned();
+                    return Ok(ran(&bare, Ended::Stopped(why, standing), &asked, &faults));
+                }
+            }
+            Left::Touch {
                 at, write, from, ..
             } => {
                 let mut had = [0; 8];
@@ -944,6 +968,7 @@ mod tests {
                     before: 0,
                     within: None,
                     looks: None,
+                    heard: None,
                 }),
             );
             let Ended::Stopped(_, standing) = ran.unwrap().ended else {
@@ -1563,6 +1588,7 @@ mod tests {
                 looks: Some((vec![(data - KERNEL, 8)], &mut |touch| {
                     told.push((touch.had, touch.write))
                 })),
+                heard: None,
             };
             let ended = run(&memory, &ready.start, Some(watch)).unwrap().ended;
             assert_eq!(ended, Ended::Returned(40));
@@ -1638,6 +1664,7 @@ mod tests {
                     before: 0,
                     within: None,
                     looks: None,
+                    heard: None,
                 };
                 let ran = run(&memory, &ready.start, Some(watch)).unwrap();
                 drop(done);
@@ -1674,6 +1701,7 @@ mod tests {
                 before: 0,
                 within: None,
                 looks: None,
+                heard: None,
             };
             let ended = run(&memory, &ready.start, Some(watch)).unwrap().ended;
             assert_eq!(ended, Ended::Returned(7));
@@ -1717,6 +1745,7 @@ mod tests {
                 before: 0,
                 within: Some((entry + 10, &mut touched)),
                 looks: None,
+                heard: None,
             };
             let ended = run(&memory, &ready.start, Some(watch)).unwrap().ended;
             assert_eq!(ended, Ended::Returned(7));
@@ -1758,6 +1787,7 @@ mod tests {
                 before: 0,
                 within: Some((entry + 7, &mut touched)),
                 looks: None,
+                heard: None,
             };
             let ended = run(&memory, &ready.start, Some(watch)).unwrap().ended;
             assert_eq!(ended, Ended::Returned(7));
@@ -1766,6 +1796,48 @@ mod tests {
                 told,
                 [(0, stack, true), (5, stack, true), (6, stack, false)]
             );
+        }
+
+        #[cfg(windows)]
+        #[test]
+        #[ignore = "needs a hypervisor of the host's"]
+        fn w_fr1_whoever_goes_into_a_function_is_heard_of_and_may_be_the_last() {
+            let memory = Pool::create(64 << 20).unwrap();
+            // `mov ecx, 5`, `call` to the byte 32, `mov ecx, 6`, the same again, `ret`; and at 32 `mov eax, ecx`, `ret`.
+            let mut code = vec![0xB9, 5, 0, 0, 0, 0xE8, 22, 0, 0, 0];
+            code.extend([0xB9, 6, 0, 0, 0, 0xE8, 12, 0, 0, 0, 0xC3]);
+            code.resize(32, 0xCC);
+            code.extend([0x89, 0xC8, 0xC3]);
+            let own = Program {
+                base: 0x1_8000_0000,
+                code,
+                exports: vec![("Own", Gives::At(CODE))],
+                ..Program::default()
+            };
+            let files = Files([("hal.dll", own.file())].into());
+            for (most, expected) in [(u64::MAX, vec![5, 6]), (5, vec![5])] {
+                let ready = function(&memory, &files, "hal.dll", "Own", &[]).unwrap();
+                let entry = ready.linked.libraries[0].export("Own").unwrap();
+                let mut told = Vec::new();
+                let mut hears = |standing: &Standing| {
+                    assert_eq!(standing.at, entry + 32);
+                    told.push(standing.given[0] & 0xFFFF_FFFF);
+                    standing.given[0] & 0xFFFF_FFFF != most
+                };
+                let watch = Watch {
+                    begins: &mut |_| {},
+                    stands: &mut |_| true,
+                    steps: None,
+                    from: None,
+                    before: 0,
+                    within: None,
+                    looks: None,
+                    heard: Some((vec![entry + 32], &mut hears)),
+                };
+                let ended = run(&memory, &ready.start, Some(watch)).unwrap().ended;
+                assert_eq!(matches!(ended, Ended::Returned(6)), most == u64::MAX);
+                assert_eq!(told, expected);
+            }
         }
 
         /// The interrupt of the next test's code.
@@ -1860,6 +1932,7 @@ mod tests {
                     before: 0,
                     within: Some((begins_at + 19, &mut touched)),
                     looks: None,
+                    heard: None,
                 };
                 let ran = run(&memory, &ready.start, Some(watch)).unwrap();
                 drop(done);
@@ -1924,6 +1997,7 @@ mod tests {
                 before: 1,
                 within: None,
                 looks: None,
+                heard: None,
             };
             let ended = run(&memory, &ready.start, Some(watch)).unwrap().ended;
             assert_eq!(ended, Ended::Returned(7));
@@ -1946,6 +2020,7 @@ mod tests {
                 before: 0,
                 within: None,
                 looks: None,
+                heard: None,
             };
             let ended = run(&memory, &ready.start, Some(watch)).unwrap().ended;
             assert_eq!(ended, Ended::Returned(42));
@@ -2084,6 +2159,7 @@ mod tests {
                 before: 0,
                 within: None,
                 looks: None,
+                heard: None,
             };
             let ran = run(&memory, &ready.start, Some(watch)).unwrap();
             assert_eq!(ran.ended, Ended::Returned(3));
@@ -2110,6 +2186,7 @@ mod tests {
                     before: 0,
                     within: None,
                     looks: None,
+                    heard: None,
                 }),
             )
             .unwrap();

@@ -154,6 +154,22 @@ fn is(way: &str) -> Is {
     }
 }
 
+/// What the setting `one` of a schema says of where it is kept, where nothing here knows that: it was once taken for read
+/// that a program's own settings are declared there, and no program that has any began.
+fn unknown_place(one: Node) -> Option<String> {
+    const KNOWN: [&str; 3] = ["regkey", "winsxs", "null"];
+    if one.tag_name().name() != "element" {
+        return None;
+    }
+    let said = |name: &str| one.attributes().find(|it| it.name() == name);
+    match said("handler").map(|it| it.value().trim()) {
+        Some(how) if KNOWN.iter().any(|known| how.starts_with(known)) => None,
+        Some(how) => Some(how.split('(').next().unwrap_or_default().to_owned()),
+        // Without a value it says nothing of a new system.
+        None => said("default").map(|_| "nowhere".to_owned()),
+    }
+}
+
 /// How many parts say something, and how often.
 pub type Unread = BTreeMap<String, (usize, usize)>;
 
@@ -166,6 +182,9 @@ pub fn count(told: &str, into: &mut Unread) -> Result<(), String> {
                 "" => name.to_owned(),
                 above => format!("{above}/{name}"),
             };
+            if let Some(how) = unknown_place(one) {
+                *found.entry(format!("{way}, kept by {how}")).or_default() += 1;
+            }
             if is(&way) == Is::Unread {
                 *found.entry(way).or_default() += 1;
             } else {
@@ -193,11 +212,22 @@ mod tests {
             <file name="b"><hash><x/></hash><lodctr/><lodctr/></file>
             <registryKeys><registryKey keyName="e"><registryValue/><overridable/></registryKey></registryKeys>
             <instrumentation><counters><provider/></counters></instrumentation>
+            <configuration><configurationSchema><schema><element handler="regkey('a')" default="1"/><element
+                handler="winsxs()"/><element handler="regtree('b')"/><element name="c"/><element
+                default="d"/></schema></configurationSchema></configuration>
             <taskScheduler><Task><Actions/></Task></taskScheduler></assembly>"#;
         let mut all = Unread::new();
         count(told, &mut all).unwrap();
         count(told, &mut all).unwrap();
         let expected = [
+            (
+                "configuration/configurationSchema/schema/element, kept by nowhere",
+                (2, 2),
+            ),
+            (
+                "configuration/configurationSchema/schema/element, kept by regtree",
+                (2, 2),
+            ),
             ("file/lodctr", (2, 4)),
             ("instrumentation/counters", (2, 2)),
             ("taskScheduler", (2, 2)),

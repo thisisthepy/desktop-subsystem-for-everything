@@ -175,6 +175,17 @@ pub fn for_a_start(file: &[u8]) -> Result<Vec<u8>, String> {
     settings::with(file, &more)
 }
 
+/// The settings `file` of a new system's programs, for a guest whose memory is the host's: the host compresses what is not
+/// in use, and the guest would only do so once more. These are what Windows writes down when it is told to stop with it.
+pub fn programs_for_a_start(file: &[u8]) -> Result<Vec<u8>, String> {
+    const COMPRESSES: u32 = 0x200;
+    let mut more = Settings::default();
+    let key = more.key(r"Microsoft\Windows NT\CurrentVersion\Superfetch");
+    key.number("AdminEnable", 0);
+    key.number("AdminDisable", COMPRESSES);
+    settings::with(file, &more)
+}
+
 /// Has the network know the computer by the name that it has. An installer writes it down for both.
 fn named(hive: &Hive<'_>, more: &mut Settings, set: &str) {
     let name = hive.key(&format!(r"{set}\Control\ComputerName\ComputerName"));
@@ -548,6 +559,17 @@ mod tests {
         assert_eq!(versions("controls"), ["", "6.0.0.2"]);
         assert_eq!(versions("x"), ["", "1.0.0.1"]);
         assert_eq!(versions("y"), ["", "1.0.0.1"]);
+    }
+
+    #[test]
+    fn w_fr9_the_guest_does_not_compress_the_memory_that_the_host_does() {
+        let file = programs_for_a_start(&Settings::default().file("SOFTWARE")).unwrap();
+        whole::check(&file).unwrap();
+        let hive = Hive::read(&file).unwrap();
+        let key = hive.key(r"Microsoft\Windows NT\CurrentVersion\Superfetch");
+        let key = key.unwrap();
+        assert_eq!(key.number("AdminEnable"), Some(0));
+        assert_eq!(key.number("AdminDisable"), Some(0x200));
     }
 
     #[test]

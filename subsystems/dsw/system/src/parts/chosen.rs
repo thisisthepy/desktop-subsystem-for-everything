@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use roxmltree::{Document, Node};
 
 use super::apps::{apps, App};
-use super::beside::winner;
+use super::beside::{winner, words};
 use super::doors::doors;
 use super::events::{publishers, Publisher};
 use super::network::{components, Component};
@@ -49,7 +49,7 @@ pub struct Id {
 pub(super) const NEUTRAL: &str = "neutral";
 
 impl Id {
-    fn of(node: Node) -> Option<Id> {
+    pub(super) fn of(node: Node) -> Option<Id> {
         let read = |name: &str| node.attribute(name).unwrap_or_default().to_lowercase();
         let name = read("name");
         let language = match read("language") {
@@ -275,6 +275,7 @@ fn part(told: &str, file: &str, wanted: &Id) -> Result<Option<Part>, String> {
     let named = below(root, NAMED).next();
     let winner = named.and_then(|named| winner(&part.id, named));
     part.says.extend(winner);
+    part.says.extend(words(&part.id, root));
     // These are the system's, and a part for programs of 32 bits has none of its own.
     if !part.is_short() {
         let (doors, left) = doors(root);
