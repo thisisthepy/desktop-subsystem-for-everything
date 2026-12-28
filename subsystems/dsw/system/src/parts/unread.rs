@@ -157,7 +157,7 @@ fn is(way: &str) -> Is {
 /// What the setting `one` of a schema says of where it is kept, where nothing here knows that: it was once taken for read
 /// that a program's own settings are declared there, and no program that has any began.
 fn unknown_place(one: Node) -> Option<String> {
-    const KNOWN: [&str; 3] = ["regkey", "winsxs", "null"];
+    const KNOWN: [&str; 4] = ["regkey", "regtree", "winsxs", "null"];
     if one.tag_name().name() != "element" {
         return None;
     }
@@ -166,8 +166,29 @@ fn unknown_place(one: Node) -> Option<String> {
         Some(how) if KNOWN.iter().any(|known| how.starts_with(known)) => None,
         Some(how) => Some(how.split('(').next().unwrap_or_default().to_owned()),
         // Without a value it says nothing of a new system.
+        None if is_in_a_key(one) => None,
         None => said("default").map(|_| "nowhere".to_owned()),
     }
+}
+
+/// Whether `one` is in a type of which something is that is kept in a key: it is a value there.
+fn is_in_a_key(one: Node) -> bool {
+    let is_key = |one: Node| {
+        let how = one.attributes().find(|it| it.name() == "handler");
+        how.is_some_and(|how| how.value().trim().starts_with("regkey"))
+    };
+    let kind = |one: &Node| one.tag_name().name() == "complexType";
+    let Some(kind) = one.ancestors().find(kind) else {
+        return false;
+    };
+    let Some(name) = kind.attribute("name") else {
+        return kind.parent().is_some_and(is_key);
+    };
+    let mut all = one.document().descendants();
+    all.any(|one| {
+        let of = one.attribute("type").unwrap_or_default();
+        of.rsplit(':').next() == Some(name) && is_key(one)
+    })
 }
 
 /// How many parts say something, and how often.
@@ -214,7 +235,8 @@ mod tests {
             <instrumentation><counters><provider/></counters></instrumentation>
             <configuration><configurationSchema><schema><element handler="regkey('a')" default="1"/><element
                 handler="winsxs()"/><element handler="regtree('b')"/><element name="c"/><element
-                default="d"/></schema></configurationSchema></configuration>
+                default="d"/><complexType name="t"><element default="e"/></complexType><element
+                type="a:t" handler="regkey('f')"/><element handler="other('g')"/></schema></configurationSchema></configuration>
             <taskScheduler><Task><Actions/></Task></taskScheduler></assembly>"#;
         let mut all = Unread::new();
         count(told, &mut all).unwrap();
@@ -225,7 +247,7 @@ mod tests {
                 (2, 2),
             ),
             (
-                "configuration/configurationSchema/schema/element, kept by regtree",
+                "configuration/configurationSchema/schema/element, kept by other",
                 (2, 2),
             ),
             ("file/lodctr", (2, 4)),

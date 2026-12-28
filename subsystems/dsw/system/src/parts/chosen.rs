@@ -2,7 +2,9 @@
 //!
 //! The files tell of every version that is still there, and of what is only there to be turned on. So:
 //!
-//! 1. Of the versions of one part or package, the newest is the one that is used.
+//! 1. Of the versions of one part or package, the newest is the one that is used. Some parts have the build of a release
+//!    as the second number of their version, one for each release that the same files can be. Those of a later release
+//!    than the system is are only there to be turned on one day.
 //! 2. An edition may be another one with other rights and nothing of its own (`Enterprise` is `Professional`), which the
 //!    system says in a list.
 //! 3. The edition's own package names others, and they name parts. What a user can turn on counts where the package
@@ -130,8 +132,9 @@ pub(super) fn shortened(text: &str, most: usize) -> String {
 pub(super) const MOST_OF_A_NAME: usize = 40;
 pub(super) const MOST_OF_A_LANGUAGE: usize = 8;
 
-/// The files by the name, the key and the processor that their names say.
-fn by_names(files: Vec<String>) -> HashMap<[String; 3], Vec<Alike>> {
+/// The files by the name, the key and the processor that their names say, but for those of a later release than the one
+/// whose build is `build`.
+fn by_names(files: Vec<String>, build: u32) -> HashMap<[String; 3], Vec<Alike>> {
     let mut all: HashMap<[String; 3], HashMap<_, Versions>> = HashMap::new();
     for file in files {
         // `amd64_a-name_31bf3856ad364e35_10.0.26100.1_none_7b547ea3515807e4.manifest`
@@ -146,6 +149,9 @@ fn by_names(files: Vec<String>) -> HashMap<[String; 3], Vec<Alike>> {
         let Some((part, language, number)) = { said }() else {
             continue;
         };
+        if number[1] > build {
+            continue;
+        }
         // Two that differ in the first two numbers of their version are there side by side.
         let beside = (language, [number[0], number[1]]);
         let versions = all.entry(part).or_default().entry(beside).or_default();
@@ -436,14 +442,15 @@ fn lists_like(files: &HashMap<[String; 3], Vec<Alike>>, before: &str, id: &Id) -
     named.collect()
 }
 
-/// The newest version of each part that is in `named` or that one of those needs, in the order of their names.
-/// `read` gives the text of a file.
+/// The newest version of each part that is in `named` or that one of those needs, in the order of their names, for the
+/// release whose build is `build`. `read` gives the text of a file.
 fn with_what_they_need(
     files: Vec<String>,
+    build: u32,
     named: Vec<Id>,
     read: &(dyn Fn(&str) -> Result<String, String> + Sync),
 ) -> Result<Vec<Part>, String> {
-    let files = by_names(files);
+    let files = by_names(files, build);
     let mut asked: HashSet<Id> = HashSet::new();
     let mut looked_for: HashSet<(*const Alike, String)> = HashSet::new();
     let mut parts: Vec<Part> = Vec::new();
@@ -504,12 +511,13 @@ fn with_what_they_need(
     Ok(parts)
 }
 
-/// The parts of a new system of `edition`, which `store` tells of. `common` is what its files are like. `hears` is
-/// told how many files were read so far, now and then.
+/// The parts of a new system of `edition`, which `store` tells of, in the release whose build is `build`. `common` is what
+/// its files are like. `hears` is told how many files were read so far, now and then.
 pub fn choose(
     store: &dyn Store,
     common: &[u8],
     edition: &str,
+    build: u32,
     hears: Hears<'_>,
 ) -> Result<Vec<Part>, String> {
     const NOW_AND_THEN: usize = 2000;
@@ -540,7 +548,7 @@ pub fn choose(
     let named = named_parts(&packages, &made_of)?;
     let mut files = names(Told::Parts)?;
     files.retain(|file| file.ends_with(".manifest"));
-    with_what_they_need(files, named, &|file| read(Told::Parts, file))
+    with_what_they_need(files, build, named, &|file| read(Told::Parts, file))
 }
 
 #[cfg(test)]
@@ -560,6 +568,7 @@ mod tests {
     }
 
     const EDITION: &str = "Microsoft-Windows-ProfessionalEdition";
+    const BUILD: u32 = 100;
 
     fn packages(files: &mut Files) {
         let mut add = |name: &str, version: &str, language: &str, inside: &str| {
@@ -656,6 +665,10 @@ mod tests {
         add("Words", "1.0.0.10", "ko-KR", "Base");
         // Side by side with the other.
         add("Base", "2.0.0.1", "neutral", "");
+        // One for each release that the same files can be. The last one is not out yet.
+        for version in ["1.90.0.1", "1.100.0.1", "1.101.0.1"] {
+            add("On", version, "neutral", "");
+        }
         // Two whose names are shortened to the same: the wanted one is the older.
         add(LONG[0], "1.0.0.1", "neutral", "");
         add(LONG[1], "1.0.0.2", "neutral", "");
@@ -714,7 +727,7 @@ mod tests {
         };
         let names = files.keys().cloned().collect();
         let read = |file: &str| Ok(files[file].clone());
-        let parts = with_what_they_need(names, vec![named], &read).unwrap();
+        let parts = with_what_they_need(names, BUILD, vec![named], &read).unwrap();
         let parts = parts.iter().map(|one| &*one.id.name);
         let parts: Vec<_> = parts.filter(|name| !name.contains("deployment")).collect();
         assert_eq!(parts, ["csrss", "fresh", "smss"]);
@@ -725,7 +738,7 @@ mod tests {
         let mut store = Files::default();
         packages(&mut store);
         parts(&mut store);
-        let parts = choose(&store, b"", "Professional", &|_| {}).unwrap();
+        let parts = choose(&store, b"", "Professional", BUILD, &|_| {}).unwrap();
         let mut files: Vec<_> = parts.iter().map(|one| &*one.file).collect();
         files.sort_unstable();
         let long = format!(
@@ -739,6 +752,8 @@ mod tests {
             "amd64_kept_31bf_1.0.0.1_none_1a.manifest",
             "amd64_language_31bf_1.0.0.1_none_1a.manifest",
             "amd64_on_31bf_1.0.0.1_none_1a.manifest",
+            "amd64_on_31bf_1.100.0.1_none_1a.manifest",
+            "amd64_on_31bf_1.90.0.1_none_1a.manifest",
             "amd64_with_31bf_1.0.0.1_none_1a.manifest",
             "amd64_words_31bf_1.0.0.10_en-US_1a.manifest",
             "amd64_words_31bf_1.0.0.10_ko-KR_1a.manifest",
@@ -748,9 +763,9 @@ mod tests {
         let list = "<WindowsEditions><Edition virtual='true'><Name>Enterprise</Name>\
                     <ParentEdition>Professional</ParentEdition></Edition>\
                     <Edition><Name>Professional</Name></Edition></WindowsEditions>";
-        assert!(choose(&store, b"", "Enterprise", &|_| {}).is_err());
+        assert!(choose(&store, b"", "Enterprise", BUILD, &|_| {}).is_err());
         store.editions = Some(list.as_bytes().to_vec());
-        let same = choose(&store, b"", "Enterprise", &|_| {}).unwrap();
+        let same = choose(&store, b"", "Enterprise", BUILD, &|_| {}).unwrap();
         assert_eq!(same.len(), parts.len());
         let round = list.replace(
             "<Name>Professional</Name>",
@@ -758,13 +773,13 @@ mod tests {
                     <ParentEdition>Enterprise</ParentEdition>",
         );
         assert!(made_of(&round, "Enterprise").is_err());
-        let why = choose(&store, b"", "Home", &|_| {}).unwrap_err();
+        let why = choose(&store, b"", "Home", BUILD, &|_| {}).unwrap_err();
         assert!(why.contains("Home"), "{why}");
         // One that nobody asks for is not opened, and one that is asked for is to be whole.
         for (name, is_asked) in [("off", false), ("on", true)] {
             let file = format!("amd64_{name}_31bf_1.0.0.1_none_1a.manifest");
             store.parts.insert(file.clone(), b"<a".to_vec());
-            let said = choose(&store, b"", "Professional", &|_| {}).err();
+            let said = choose(&store, b"", "Professional", BUILD, &|_| {}).err();
             assert_eq!(said.is_some_and(|why| why.starts_with(&file)), is_asked);
         }
     }

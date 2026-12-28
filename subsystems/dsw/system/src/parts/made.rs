@@ -13,7 +13,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::UNIX_EPOCH;
 
 use dsw_nt::linked::Files;
-use dsw_nt::made::{add_to_software, add_to_system, add_to_user};
+use dsw_nt::made::{add_edition, add_to_software, add_to_system, add_to_user};
 use dsw_nt::release::Release;
 use dsw_nt::settings::{rights, wide, Settings, TEXTS};
 
@@ -55,12 +55,18 @@ impl New {
     }
 }
 
-/// The settings of a new system of `edition` that has the parts that `store` tells of.
-pub fn settings(store: &dyn Store, edition: &str, hears: Hears<'_>) -> Result<New, String> {
+/// The settings of a new system of `edition` that has the parts that `store` tells of, and is the release whose build is
+/// `build`.
+pub fn settings(
+    store: &dyn Store,
+    edition: &str,
+    build: u32,
+    hears: Hears<'_>,
+) -> Result<New, String> {
     let unpacker = store.unpacker();
     let unpacker = unpacker.map_err(|why| format!("the library that unpacks its files: {why}"))?;
     let common = common(&unpacker)?;
-    let parts = choose(store, &common, edition, hears)?;
+    let parts = choose(store, &common, edition, build, hears)?;
     let mut new = New {
         parts: parts.len(),
         ..New::default()
@@ -169,19 +175,26 @@ impl Given {
             said => said.flatten(),
         };
         let given = from.and_then(|from| from.below_key(own.as_deref()));
+        // This computer reads the words, and takes its own guest and administrator where they mean the system's.
+        let given = given.map(Rights::without_accounts);
         let given = given.map_or(above.clone(), |given| given.bytes().into());
         self.known.insert(both, given.clone());
         given
     }
 }
 
-/// What the parts of a new system of `edition` say that is not read here.
-pub fn unread(store: &dyn Store, edition: &str, hears: Hears<'_>) -> Result<Unread, String> {
+/// What the parts of a new system of `edition` say that is not read here, in the release whose build is `build`.
+pub fn unread(
+    store: &dyn Store,
+    edition: &str,
+    build: u32,
+    hears: Hears<'_>,
+) -> Result<Unread, String> {
     let unpacker = store.unpacker();
     let unpacker = unpacker.map_err(|why| format!("the library that unpacks its files: {why}"))?;
     let common = common(&unpacker)?;
     let mut all = Unread::new();
-    for part in choose(store, &common, edition, hears)? {
+    for part in choose(store, &common, edition, build, hears)? {
         let failed = |why: String| format!("{}: {why}", part.file);
         let read = store.read(Told::Parts, &part.file);
         let read = read.map_err(|why| failed(why.to_string()))?;
@@ -232,7 +245,7 @@ impl Made {
     /// comes or goes.
     pub fn state(&self) -> io::Result<String> {
         /// Raised when the same files are to give other settings.
-        const FORM: u32 = 15;
+        const FORM: u32 = 16;
         let mut state = format!("{FORM} {} {}", self.release.build, self.edition);
         for told in [Told::Parts, Told::Packages] {
             let changed = fs::metadata(self.installed.folder(told))?.modified()?;
@@ -266,10 +279,11 @@ impl Made {
         says("making the settings of a new system of what this computer's parts say");
         let hears = |read: usize| says(&format!("{read} files read"));
         let said = self.folder.join(STATE);
-        let mut new = settings(&self.installed, &self.edition, &hears)?;
+        let mut new = settings(&self.installed, &self.edition, self.release.build, &hears)?;
         let parts = new.parts;
         add_to_system(&mut new.system);
         add_to_software(&mut new.software, &self.release);
+        add_edition(&mut new.software, &self.edition);
         add_to_user(&mut new.default);
         add_to_user(&mut new.user);
         let left = give_rights(&mut new);
@@ -505,7 +519,13 @@ mod tests {
         let store = store(&system);
         println!("the image's parts were read in {:?}", begun.elapsed());
         let begun = std::time::Instant::now();
-        let mut new = settings(&store, crate::kept::EDITION, &|_| {}).unwrap();
+        let mut new = settings(
+            &store,
+            crate::kept::EDITION,
+            release::SUPPORTED[0].build,
+            &|_| {},
+        )
+        .unwrap();
         println!(
             "{} parts, {} values not understood, in {:?}",
             new.parts,
@@ -514,6 +534,7 @@ mod tests {
         );
         add_to_system(&mut new.system);
         add_to_software(&mut new.software, &release::SUPPORTED[0]);
+        add_edition(&mut new.software, crate::kept::EDITION);
         let mut made = [
             flat(&new.system.file("SYSTEM")),
             flat(&new.software.file("SOFTWARE")),
@@ -596,7 +617,21 @@ mod tests {
         use crate::parts::beside;
         use dsw_nt::closed;
         let programs = windows.folder.join("System32");
-        let mut new = settings(&Installed(windows.folder), &windows.edition, &|_| {}).unwrap();
+        let build: u32 = windows.build.parse().unwrap();
+        let mut new =
+            settings(&Installed(windows.folder), &windows.edition, build, &|_| {}).unwrap();
+        // Parts of later releases are there as well, and one of each says another number.
+        let about = new.software.key(r"Microsoft\Windows NT\CurrentVersion");
+        for name in ["CurrentBuild", "CurrentBuildNumber"] {
+            let (_, said) = about.value(name).unwrap();
+            assert_eq!(*said, wide(&windows.build), "{name}");
+        }
+        // Without these no signature is trusted.
+        let trusted = r"Microsoft\SystemCertificates\ROOT\Certificates";
+        let trusted = new.software.at(trusted).unwrap();
+        assert!(!trusted.keys.is_empty());
+        let has_it = |one: &Settings| one.value("Blob").is_some_and(|(_, it)| !it.is_empty());
+        assert!(trusted.keys.values().all(has_it));
         println!("{} kinds of rights not understood", give_rights(&mut new));
         let made = begun.elapsed();
         let len = new.system.file("SYSTEM").len() + new.software.file("SOFTWARE").len();
@@ -666,6 +701,21 @@ mod tests {
         drop(first);
         second.join().unwrap().unwrap();
         fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn w_fr8_no_account_of_this_computer_is_in_the_rights_of_a_key() {
+        let mut new = New::default();
+        // The rules are for the guest account and for the system.
+        let key = new.software.key("A");
+        key.rights = Some(b"D:P(D;;KA;;;LG)(A;;KA;;;SY)"[..].into());
+        assert_eq!(give_rights(&mut new), 0);
+        let given = new.software.at("A").unwrap().rights.clone().unwrap();
+        let of_an_account = [0, 0, 0, 0, 0, 5, 21, 0, 0, 0];
+        assert!(!given.windows(10).any(|part| part == of_an_account));
+        let system = Rights::of_key(&of_text("D:P(A;;KA;;;SY)").unwrap()).unwrap();
+        assert_eq!(Rights::of_key(&given), Some(system));
     }
 
     #[test]

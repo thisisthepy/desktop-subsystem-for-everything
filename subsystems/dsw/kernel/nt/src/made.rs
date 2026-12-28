@@ -125,6 +125,13 @@ pub fn add_to_user(all: &mut Settings) {
     }
 }
 
+/// Adds which edition the system says it is. Editions share one part for this, which names the one with the most rights,
+/// and an installer writes the edition's own name over it. The system looks for its licence by that name.
+pub fn add_edition(all: &mut Settings, edition: &str) {
+    let about = all.key(r"Microsoft\Windows NT\CurrentVersion");
+    about.text("EditionID", edition);
+}
+
 /// Adds which release the system says it is.
 pub fn add_to_software(all: &mut Settings, release: &Release) {
     let about = all.key(r"Microsoft\Windows NT\CurrentVersion");
