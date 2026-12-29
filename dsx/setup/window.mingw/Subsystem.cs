@@ -49,6 +49,10 @@ namespace Dsx.Setup
         /// uninstalling) is done.</summary>
         internal abstract string SuccessText(LaunchAction action);
 
+        /// <summary>The settings app setup opens after a first installation, or null when the
+        /// subsystem has none.</summary>
+        internal abstract string SettingsProgram { get; }
+
         /// <summary>The installation is done and the last screen comes next (never for a quiet or
         /// passive one).</summary>
         internal virtual void Installed()
