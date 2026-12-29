@@ -250,7 +250,7 @@ mod tests {
             "~",
         );
         let plist = settings_plist(&p);
-        assert!(plist.contains("<string>DSL (Ubuntu)</string>"));
+        assert!(plist.contains("<string>Ubuntu (DSL)</string>"));
         assert!(plist.contains("exec '/Applications/DSL.app/Contents/MacOS/dsl' 'shell'"));
     }
 }
