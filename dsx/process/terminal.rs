@@ -145,19 +145,14 @@ pub struct TerminalProfile {
     pub starting_folder: String,
 }
 
-/// What a profile's name begins with; the other of the two follows in parentheses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NameBegins {
-    /// `product (label)`, for a label that starts with a trademark that may not lead a name.
-    Product,
-    /// `label (product)`, for a label that is itself the name people look for.
-    Label,
-}
-
-/// A profile named by `product` and `label` as `begins` says, or `product` alone for an empty
-/// label.
+/// A profile named by the guest's operating system with its version (`label`) and then the
+/// subsystem (`product`) in brackets, or `product` alone for an empty label.
+///
+/// The fragment gives a profile no identifier of its own, so the terminal derives one from the
+/// product and the name: a profile of another name is another profile. A terminal keeps the name
+/// of a profile in the user's settings, over the fragment's, so an identifier that stayed the
+/// same would leave the old version's name on screen.
 pub fn profile(
-    begins: NameBegins,
     product: &str,
     label: &str,
     command: Vec<String>,
@@ -165,10 +160,10 @@ pub fn profile(
     starting_folder: &str,
 ) -> TerminalProfile {
     TerminalProfile {
-        name: match begins {
-            _ if label.is_empty() => product.to_string(),
-            NameBegins::Product => format!("{product} ({label})"),
-            NameBegins::Label => format!("{label} ({product})"),
+        name: if label.is_empty() {
+            product.to_string()
+        } else {
+            format!("{label} ({product})")
         },
         command,
         icon: icon.to_string(),
@@ -487,33 +482,16 @@ mod tests {
     }
 
     #[test]
-    fn fr46_a_profile_names_the_product_first() {
-        let name = |begins, product, label| profile(begins, product, label, vec![], "i", "~").name;
-        assert_eq!(
-            name(NameBegins::Product, "DSA", "Android 17"),
-            "DSA (Android 17)"
-        );
-        assert_eq!(name(NameBegins::Product, "DSL", ""), "DSL");
-        assert_eq!(name(NameBegins::Label, "DSL", ""), "DSL");
-    }
-
-    #[test]
-    fn fr46_a_profile_names_the_label_first_when_the_subsystem_says_so() {
-        let p = profile(
-            NameBegins::Label,
-            "DSL",
-            "Ubuntu 24.04 LTS",
-            vec![],
-            "i",
-            "~",
-        );
-        assert_eq!(p.name, "Ubuntu 24.04 LTS (DSL)");
+    fn fr46_a_profile_names_the_system_and_then_the_subsystem() {
+        let name = |product, label| profile(product, label, vec![], "i", "~").name;
+        assert_eq!(name("DSA", "Android 17"), "Android 17 (DSA)");
+        assert_eq!(name("DSL", "Ubuntu 26.04 LTS"), "Ubuntu 26.04 LTS (DSL)");
+        assert_eq!(name("DSL", ""), "DSL");
     }
 
     #[test]
     fn fr46_the_fragment_names_the_profile_and_its_quoted_command() {
         let p = profile(
-            NameBegins::Product,
             "DSA",
             "Android 17",
             vec![
@@ -526,7 +504,7 @@ mod tests {
             "%USERPROFILE%",
         );
         let text = fragment_json(&[p]);
-        assert!(text.contains(r#""name": "DSA (Android 17)""#));
+        assert!(text.contains(r#""name": "Android 17 (DSA)""#));
         assert!(text.contains(
             r#""commandline": "\"C:\\Program Files\\DSA\\dsa.exe\" shell --android 17""#
         ));

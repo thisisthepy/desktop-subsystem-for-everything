@@ -187,21 +187,12 @@ pub fn remove_in(folder: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::terminal::{profile, NameBegins};
+    use crate::terminal::profile;
 
     #[test]
     fn fr46_the_profiles_written_are_the_ones_a_menu_offers() {
         let folder = std::env::temp_dir().join(format!("dsx-terminal-{}", std::process::id()));
-        let of = |label: &str| {
-            profile(
-                NameBegins::Product,
-                "DSL",
-                label,
-                vec!["dsl".into()],
-                "",
-                "~",
-            )
-        };
+        let of = |label: &str| profile("DSL", label, vec!["dsl".into()], "", "~");
         write_in(&folder, &[of("Ubuntu 24"), of("Ubuntu 26")]).unwrap();
         let names = |folder: &Path| -> Vec<String> {
             written_in(folder)
@@ -209,10 +200,10 @@ mod tests {
                 .map(|(name, _)| name)
                 .collect()
         };
-        assert_eq!(names(&folder), ["DSL (Ubuntu 26)", "DSL (Ubuntu 24)"]);
+        assert_eq!(names(&folder), ["Ubuntu 26 (DSL)", "Ubuntu 24 (DSL)"]);
         // A version that is offered no longer goes from the folder, and so from the menu.
         write_in(&folder, &[of("Ubuntu 26")]).unwrap();
-        assert_eq!(names(&folder), ["DSL (Ubuntu 26)"]);
+        assert_eq!(names(&folder), ["Ubuntu 26 (DSL)"]);
         remove_in(&folder).unwrap();
         assert!(!folder.exists() && names(&folder).is_empty());
     }
@@ -220,24 +211,15 @@ mod tests {
     #[test]
     fn fr46_terminal_is_given_a_profile_once_and_opens_a_window_each_time() {
         let folder = std::env::temp_dir().join(format!("dsx-terminal-once-{}", std::process::id()));
-        let of = |label: &str| {
-            profile(
-                NameBegins::Product,
-                "DSL",
-                label,
-                vec!["dsl".into(), "shell".into()],
-                "",
-                "~",
-            )
-        };
+        let of = |label: &str| profile("DSL", label, vec!["dsl".into(), "shell".into()], "", "~");
         let ubuntu = of("Ubuntu 26");
         let files = write_in(&folder, std::slice::from_ref(&ubuntu)).unwrap();
         let settings = |name: &str| format!("<dict>\n<key>{name}</key>\n<dict/>\n</dict>");
         // Another profile of Terminal's changes nothing.
         assert_eq!(to_open(&files[0], &settings("Basic")), files[0]);
         // One that Terminal has, from an earlier installation too.
-        let script = folder.join("DSL (Ubuntu 26).command");
-        assert_eq!(to_open(&files[0], &settings("DSL (Ubuntu 26)")), script);
+        let script = folder.join("Ubuntu 26 (DSL).command");
+        assert_eq!(to_open(&files[0], &settings("Ubuntu 26 (DSL)")), script);
         let runs = std::fs::read_to_string(&script).unwrap();
         assert_eq!(runs, format!("#!/bin/sh\n{}\n", window_command(&ubuntu)));
         assert_eq!(
@@ -258,7 +240,6 @@ mod tests {
     #[test]
     fn fr46_a_terminal_profile_runs_the_shell_command() {
         let p = profile(
-            NameBegins::Product,
             "DSL",
             "Ubuntu",
             vec![
