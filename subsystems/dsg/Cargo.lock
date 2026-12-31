@@ -305,6 +305,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "dsg-host-layers"
+version = "0.1.0"
+
+[[package]]
 name = "dsx-base"
 version = "0.1.0"
 dependencies = [

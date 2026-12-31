@@ -3,6 +3,7 @@
 resolver = "2"
 members = [
     "host/kernel",
+    "host/layers",
     "host/packaging/windows/resources",
 ]
 

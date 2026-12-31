@@ -1,0 +1,11 @@
+[package]
+name = "dsg-host-layers"
+version = "0.1.0"
+description = "Whose each layer of DSG's system is, Galapagos's or Apple's own, and Apple's files that the user brought"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Nothing outside the standard library, so that this builds and its tests run on any computer.
+[dependencies]
