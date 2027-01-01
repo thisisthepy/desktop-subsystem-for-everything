@@ -10,6 +10,7 @@ members = [
     "base/exe-resources",
     "files",
     "hal",
+    "hal/graphics/program",
     "hal/graphics/renderer/sys",
     "hal/graphics/webgpu",
     "hal/names",
@@ -17,9 +18,12 @@ members = [
     "kernel",
     "memory",
     "process",
+    "process/apps",
     "process/shell",
     "protocol",
+    "protocol/admin",
     "protocol/codegen",
+    "protocol/guest_windows",
     "protocol/schema",
     "protocol/transport",
     "setup",
@@ -36,9 +40,12 @@ publish = false
 
 [workspace.dependencies]
 dsx-base = { path = "base" }
+dsx-admin-protocol = { path = "protocol/admin" }
+dsx-apps = { path = "process/apps" }
 dsx-exe-resources = { path = "base/exe-resources" }
 dsx-files = { path = "files" }
 dsx-hal = { path = "hal" }
+dsx-gfx-sys = { path = "hal/graphics/renderer/sys" }
 dsx-gfx-webgpu = { path = "hal/graphics/webgpu" }
 dsx-kernel = { path = "kernel" }
 dsx-memory = { path = "memory" }
@@ -47,6 +54,7 @@ dsx-proxy = { path = "hal/proxy" }
 dsx-process = { path = "process" }
 dsx-protocol = { path = "protocol" }
 dsx-protocol-schema = { path = "protocol/schema" }
+dsx-renderer = { path = "hal/graphics/program" }
 dsx-setup = { path = "setup" }
 dsx-syscall = { path = "syscall" }
 dsx-transport = { path = "protocol/transport" }

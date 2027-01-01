@@ -1,0 +1,195 @@
+diff --git a/src/gfxstream/guest/connection-manager/GfxStreamConnectionManager.cpp b/src/gfxstream/guest/connection-manager/GfxStreamConnectionManager.cpp
+index 405aef7..d1a7c06 100644
+--- a/src/gfxstream/guest/connection-manager/GfxStreamConnectionManager.cpp
++++ b/src/gfxstream/guest/connection-manager/GfxStreamConnectionManager.cpp
+@@ -5,6 +5,9 @@
+ 
+ #include "GfxStreamConnectionManager.h"
+ 
++#include <limits.h>
++#include <pthread.h>
++
+ #include <cerrno>
+ 
+ #include "GoldfishAddressSpaceStream.h"
+@@ -20,15 +23,77 @@
+ struct ThreadInfo {
+     std::unique_ptr<GfxStreamConnectionManager> mgr;
+     std::unique_ptr<GfxStreamConnectionManager> withoutStream;
++    // The thread has closed its connection, and makes no other.
++    bool closed = false;
++    // How often the end of the thread has asked for it to be closed.
++    int asked = 0;
+ };
+ 
+-static thread_local ThreadInfo sThreadInfo;
++// A thread's connection closes when the thread ends, after everything else of the thread. What
++// another library keeps for the thread may call Vulkan as it goes, and such a call needs the
++// connection the thread had: one made then would never close. A thread_local would go before
++// the values of pthread keys do, so this is such a value itself, and it lets the others go
++// first: a value that is set again while the thread ends is asked again, as often as the limit
++// says, and it closes the connection the last time.
++static char sClosed;  // the value of a thread that has closed its connection
++
++static void closeAtThreadEnd(void* value);
++
++static pthread_key_t threadInfoKey() {
++    static const pthread_key_t key = [] {
++        pthread_key_t made;
++        if (pthread_key_create(&made, closeAtThreadEnd) != 0) {
++            mesa_loge("No key for the threads' connections to the host renderer\n");
++            abort();
++        }
++        return made;
++    }();
++    return key;
++}
++
++static void closeAtThreadEnd(void* value) {
++    if (value == &sClosed) {
++        return;
++    }
++    auto* info = static_cast<ThreadInfo*>(value);
++    if (++info->asked < PTHREAD_DESTRUCTOR_ITERATIONS) {
++        pthread_setspecific(threadInfoKey(), info);
++        return;
++    }
++    pthread_setspecific(threadInfoKey(), &sClosed);
++    delete info;
++}
++
++static ThreadInfo& threadInfo() {
++    void* value = pthread_getspecific(threadInfoKey());
++    if (value && value != &sClosed) {
++        return *static_cast<ThreadInfo*>(value);
++    }
++    auto* info = new ThreadInfo;
++    // Something called after the last time: it gets no connection.
++    info->closed = value == &sClosed;
++    pthread_setspecific(threadInfoKey(), info);
++    return *info;
++}
+ 
+ GfxStreamConnectionManager::GfxStreamConnectionManager(GfxStreamTransportType type,
+                                                        VirtGpuCapset capset)
+     : mTransportType(type), mCapset(capset) {}
+ 
+-GfxStreamConnectionManager::~GfxStreamConnectionManager() {}
++GfxStreamConnectionManager::~GfxStreamConnectionManager() {
++    // The encoders go first: they use the stream.
++    mConnections.clear();
++    if (!mStream) {
++        return;
++    }
++    // A call that waits for no answer may still be in the stream's buffer. It has its sequence
++    // number, which the renderer waits for before it runs any later call of the process. One of
++    // a generation that is over goes nowhere.
++    if (mGeneration == dsx::StreamGenerations::current()) {
++        mStream->flush();
++    }
++    mStream->decRef();
++}
+ 
+ bool GfxStreamConnectionManager::initialize() {
+     switch (mTransportType) {
+@@ -82,16 +147,12 @@ bool GfxStreamConnectionManager::initialize() {
+             break;
+         }
+         case GFXSTREAM_TRANSPORT_HYPERV_SOCKET: {
+-            auto stream = new HvSocketStream(STREAM_BUFFER_SIZE, 5566);
+-            if (!stream) {
+-                mesa_loge("Failed to create Hyper-V socket stream for host connection\n");
+-                return false;
+-            }
+-            if (stream->connect() < 0) {
++            // The manager's from here on, so that it goes with it when it does not connect.
++            mStream = new HvSocketStream(STREAM_BUFFER_SIZE, 5566);
++            if (mStream->connect() < 0) {
+                 mesa_loge("Failed to connect to host (HvSocketStream)\n");
+                 return false;
+             }
+-            mStream = stream;
+             break;
+         }
+         default:
+@@ -108,27 +169,29 @@ bool GfxStreamConnectionManager::initialize() {
+ 
+ GfxStreamConnectionManager* GfxStreamConnectionManager::getThreadLocalInstance(
+     GfxStreamTransportType type, VirtGpuCapset capset) {
+-    if (sThreadInfo.mgr == nullptr) {
+-        sThreadInfo.mgr = std::make_unique<GfxStreamConnectionManager>(type, capset);
+-        if (!sThreadInfo.mgr->initialize()) {
+-            sThreadInfo.mgr = nullptr;
++    ThreadInfo& info = threadInfo();
++    if (!info.mgr && !info.closed) {
++        auto mgr = std::make_unique<GfxStreamConnectionManager>(type, capset);
++        if (!mgr->initialize()) {
+             return nullptr;
+         }
++        info.mgr = std::move(mgr);
+     }
+ 
+-    return sThreadInfo.mgr.get();
++    return info.mgr.get();
+ }
+ 
+ GfxStreamConnectionManager* GfxStreamConnectionManager::threadLocalInstance() {
+-    return sThreadInfo.mgr.get();
++    return threadInfo().mgr.get();
+ }
+ 
+ GfxStreamConnectionManager* GfxStreamConnectionManager::threadLocalWithoutStream(
+     GfxStreamTransportType type, VirtGpuCapset capset) {
+-    if (!sThreadInfo.withoutStream) {
+-        sThreadInfo.withoutStream = std::make_unique<GfxStreamConnectionManager>(type, capset);
++    ThreadInfo& info = threadInfo();
++    if (!info.withoutStream) {
++        info.withoutStream = std::make_unique<GfxStreamConnectionManager>(type, capset);
+     }
+-    return sThreadInfo.withoutStream.get();
++    return info.withoutStream.get();
+ }
+ 
+ GfxStreamConnectionManager* GfxStreamConnectionManager::replaceThreadLocalInstance(
+@@ -137,23 +200,13 @@ GfxStreamConnectionManager* GfxStreamConnectionManager::replaceThreadLocalInstan
+     if (!fresh->initialize()) {
+         return nullptr;
+     }
+-    gfxstream::guest::IOStream* oldStream = sThreadInfo.mgr ? sThreadInfo.mgr->mStream : nullptr;
+-    // The old connections go first: their encoders hold references to the old stream.
+-    sThreadInfo.mgr = std::move(fresh);
+-    if (oldStream) {
+-        // The manager's own reference, which closes the dead socket once nothing else holds it.
+-        oldStream->decRef();
+-    }
+-    return sThreadInfo.mgr.get();
++    // The old manager goes, and closes the dead socket.
++    ThreadInfo& info = threadInfo();
++    info.mgr = std::move(fresh);
++    return info.mgr.get();
+ }
+ 
+-void GfxStreamConnectionManager::threadLocalExit() {
+-    if (sThreadInfo.mgr == nullptr) {
+-        return;
+-    }
+-
+-    sThreadInfo.mgr.reset();
+-}
++void GfxStreamConnectionManager::threadLocalExit() { threadInfo().mgr.reset(); }
+ 
+ int32_t GfxStreamConnectionManager::addConnection(GfxStreamConnectionType type,
+                                                   std::unique_ptr<GfxStreamConnection> connection) {
+diff --git a/src/gfxstream/guest/connection-manager/GfxStreamConnectionManager.h b/src/gfxstream/guest/connection-manager/GfxStreamConnectionManager.h
+index 1b41ec3..7fdc99a 100644
+--- a/src/gfxstream/guest/connection-manager/GfxStreamConnectionManager.h
++++ b/src/gfxstream/guest/connection-manager/GfxStreamConnectionManager.h
+@@ -34,6 +34,8 @@ class GfxStreamConnectionManager {
+     GfxStreamConnectionManager(GfxStreamTransportType type, VirtGpuCapset capset);
+     ~GfxStreamConnectionManager();
+ 
++    // This thread's connection, made at its first call and closed when the thread ends; nullptr
++    // when the renderer cannot be reached, or when the thread has closed it already.
+     static GfxStreamConnectionManager* getThreadLocalInstance(GfxStreamTransportType type,
+                                                               VirtGpuCapset capset);
+     // This thread's connection, or nullptr when it has none. It never makes one.

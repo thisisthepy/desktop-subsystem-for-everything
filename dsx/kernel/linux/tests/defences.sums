@@ -1,0 +1,9 @@
+# What dsx/syscall/defences_*.rs, the ways into the kernel and arch/hosted/lib/branches_x86_64.S were
+# written for: tests/defences.sh says what each is, and what to do when one changes.
+6db43feebe3b6b26b07a809cd835efab351ae1a4ccf08005a9288ccfeecc982f  arch/x86/kernel/cpu/bugs.c
+e6c6460bcfbc55ccd0dbb2b6f4d96d7cfb7556ae22288806370bdb76f11c3c09  arch/x86/lib/retpoline.S
+ee49f9dcd31665031dde10d8c9a52cd26aceb814ecec517f859b14c1c4e89b1b  arch/x86/kernel/cpu/common.c: cpu_vuln_whitelist
+f886192a4064f8e68fe65bdd9649ad5e16674a9ea051f7fa0a88a43ef8ee2232  arch/x86/kernel/cpu/common.c: cpu_vuln_blacklist
+a50ba2dd8b3ec97c666d2a7fd84884045af87ead000ebb32ecebfa10cbd26590  arch/x86/kernel/cpu/common.c: cpu_set_bug_bits
+ee690f9a2b24e75691c9fe998abf0e44f0b32581709553ae7564a9fb2d57d4c4  arch/x86/entry/entry_64.S: clear_bhb_loop
+e6caf0bd4f63c52e570b28f089ec551eebccaf124087980a0d5d6ed156389c06  arch/arm64/kernel/proton-pack.c

@@ -1,0 +1,28 @@
+Subject: Make a buffer of each format the compositor takes
+
+DSL's compositor takes three formats beside the 8-bit ones of four channels, and a swapchain of them was
+refused as its memory was made.
+
+diff --git a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+index 51a60b1..3af5d87 100644
+--- a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
++++ b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+@@ -3969,6 +3973,18 @@ static uint32_t getVirglFormat(VkFormat vkFormat) {
+         case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+             virglFormat = VIRGL_FORMAT_R10G10B10A2_UNORM;
+             break;
++#if defined(DSX_HOSTED_GUEST)
++        // The rest of the formats that DSL's compositor takes.
++        case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
++            virglFormat = VIRGL_FORMAT_R10G10B10A2_UNORM;
++            break;
++        case VK_FORMAT_R16G16B16A16_SFLOAT:
++            virglFormat = VIRGL_FORMAT_R16G16B16A16_FLOAT;
++            break;
++        case VK_FORMAT_R5G6B5_UNORM_PACK16:
++            virglFormat = VIRGL_FORMAT_B5G6R5_UNORM;
++            break;
++#endif
+         default:
+             break;
+     }

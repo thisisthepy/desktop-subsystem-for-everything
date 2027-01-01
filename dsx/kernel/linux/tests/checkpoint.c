@@ -3748,6 +3748,65 @@ static void run_vectors(void)
 	say("init: the vector registers are the program's own\n");
 }
 
+#define DRAINED "/data/cp-drained"
+
+/*
+ * nfr4_the_end_of_a_mapping_waits_for_no_other_processor
+ *
+ * A program maps a file, reads some of it on one processor and the rest on another, and lets go of it, as
+ * each program that runs from a file of /data does with that. No page of it stays in the kernel's cache,
+ * and no processor had to be woken to let go of one.
+ */
+static void run_drained(void)
+{
+	static const char *const drained[] = { "0: ", "faults:", " drained ", 0 };
+	static const char *const read[] = { "0: ", "faults:", " wanted ", 0 };
+	const word length = 64 * PAGE;
+	long calls = open_calls(), file = MUST(open_file(DRAINED, READ_WRITE | MADE | EMPTIED)), mask = 2;
+	word at, times, before, reads;
+
+	if (call(SETAFFINITY, 0, sizeof(mask), (long)&mask, 0, 0, 0) < 0) {
+		say("init: a mapping of a file of /data has no second processor to end on\n");
+		close_file(calls);
+		done_with(file);
+		MUST(remove(DRAINED));
+		return;
+	}
+	CHECK(write_most(file, length) == length);
+	MUST(call(FSYNC, file, 0, 0, 0, 0, 0));
+	tell_calls(calls, "0");
+	before = counted(calls, drained);
+	reads = counted(calls, read);
+	for (times = 0; times < 8; times++) {
+		volatile char *pages;
+
+		tell_calls(calls, "0");
+		pages = (volatile char *)MUST(call(MMAP, 0, (long)length, 1, 2, file, 0));
+		for (at = 0; at < length; at += PAGE) {
+			if (at % (length / 4) == 0) {
+				mask ^= 3;
+				MUST(call(SETAFFINITY, 0, sizeof(mask), (long)&mask, 0, 0, 0));
+			}
+			CHECK(pages[at] == CHANGED);
+		}
+		MUST(call(MUNMAP, (long)pages, (long)length, 0, 0, 0, 0));
+		tell_calls(calls, "-");
+	}
+	/* Each time they were read again: none stayed. */
+	reads = counted(calls, read) - reads;
+	say_number("init: a mapping of a file of /data was read in parts: ", reads);
+	say_number(", and at its end every processor was asked for its list, times: ", counted(calls, drained) - before);
+	say("\n");
+	CHECK(reads >= 8 * (length / PAGE / 16));
+	CHECK(counted(calls, drained) == before);
+	mask = -1;
+	MUST(call(SETAFFINITY, 0, sizeof(mask), (long)&mask, 0, 0, 0));
+	close_file(calls);
+	done_with(file);
+	MUST(remove(DRAINED));
+	say("init: a mapping of a file of /data ended with no other processor\n");
+}
+
 /* -------- what the kernel still had as the host ended it -------- */
 
 /*
@@ -4028,6 +4087,7 @@ void begin(word *start)
 	say("init: two programs that map a file of /data have the same bytes\n");
 	run_cipher();
 	run_vectors();
+	run_drained();
 	MUST(call(MKNODAT, AT_CWD, (long)"/cp-disk", DISK, DATA_DISK, 0, 0));
 	MUST(call(MKNODAT, AT_CWD, (long)"/cp-control", DEVICE, DM_CONTROL, 0, 0));
 	MUST(call(MKDIRAT, AT_CWD, (long)"/cp-sys", 0755, 0, 0, 0));

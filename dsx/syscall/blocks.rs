@@ -81,11 +81,20 @@ impl Blocks {
     /// The first `count` blocks of the memory at `base` are not there any more: where those that
     /// were are, and the length of each, for the caller to detach.
     pub fn release(&mut self, base: usize, count: u64) -> Vec<(u64, u64)> {
-        let released: Vec<(u64, u64)> = (0..count)
+        // The memory may be as long as the kernel's, with a few blocks there.
+        let there: Vec<u64> = (self.places.range((base, 0)..(base, count)))
+            .map(|(&(_, index), _)| index)
+            .collect();
+        let released: Vec<(u64, u64)> = (there.into_iter())
             .filter_map(|index| self.places.remove(&(base, index)))
             .collect();
         self.left.extend(&released);
         released
+    }
+
+    /// How many blocks of the memory at `base` are there.
+    pub fn count(&self, base: usize) -> usize {
+        self.places.range((base, 0)..=(base, u64::MAX)).count()
     }
 
     /// No processor remembers the way to what was released before.

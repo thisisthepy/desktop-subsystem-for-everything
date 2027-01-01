@@ -116,3 +116,6 @@ pub(crate) const ASKED_TOUCH: u64 = 2;
 /// and no other thread's code runs, so the thread does it itself before its own code goes on.
 pub(crate) const ASKED_CHANGES: u64 = said(KERNELS_DOOR, "HOSTED_ASKED_CHANGES");
 const _: () = assert!(ASKED_CHANGES & (ASKED_STOP | ASKED_TOUCH) == 0);
+/// The number that the kernel's code rings with ([`crate::Exit::Rings`]) to have the process apply what is
+/// queued for it, in place of a processor's.
+pub const RINGS_CHANGES: u64 = said(KERNELS_DOOR, "HOSTED_RINGS_CHANGES");

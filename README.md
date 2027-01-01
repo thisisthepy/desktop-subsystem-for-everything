@@ -31,16 +31,19 @@ DSL runs Linux apps. DSW and DSG run no app yet: their installers are there to l
 
 <table>
   <tr>
-    <td align="center"><img src=".github/assets/dsl-logo.svg" width="80" height="80" alt="DSL logo"><br><b>DSL</b><br>Desktop Subsystem for Linux<br><sub>Linux&nbsp;distributions,&nbsp;Ubuntu&nbsp;Server&nbsp;by&nbsp;default</sub></td>
+    <td align="center"><img src=".github/assets/dsl-logo.svg" width="80" height="80" alt="DSL logo"><br><b>DSL</b><br>Desktop Subsystem for Linux<br><sub>Linux&nbsp;distributions,&nbsp;Ubuntu&nbsp;by&nbsp;default</sub></td>
     <td align="center"><img src=".github/assets/dsw-logo.svg" width="80" height="80" alt="DSW logo"><br><b>DSW</b><br>Windmill<br><sub>runs&nbsp;apps&nbsp;built&nbsp;for&nbsp;Microsoft&nbsp;Windows</sub></td>
     <td align="center"><img src=".github/assets/dsg-logo.svg" width="80" height="80" alt="DSG logo"><br><b>DSG</b><br>Galápagos<br><sub>runs&nbsp;apps&nbsp;built&nbsp;for&nbsp;macOS&nbsp;and&nbsp;iOS</sub></td>
   </tr>
   <tr>
+    <td align="center"><sub>hosts:&nbsp;Windows,&nbsp;macOS,&nbsp;Linux,&nbsp;Android,&nbsp;WASM</sub></td>
     <td align="center"><sub>hosts:&nbsp;Windows,&nbsp;macOS,&nbsp;Linux,&nbsp;Android</sub></td>
-    <td align="center"><sub>hosts:&nbsp;Windows,&nbsp;macOS,&nbsp;Linux</sub></td>
-    <td align="center"><sub>hosts:&nbsp;Windows,&nbsp;macOS,&nbsp;Linux</sub></td>
+    <td align="center"><sub>hosts:&nbsp;Windows,&nbsp;macOS,&nbsp;Linux,&nbsp;Android,&nbsp;WASM</sub></td>
   </tr>
 </table>
+
+Today's builds are for Windows, macOS and Linux. Android and WASM (a web browser) are planned
+hosts, and no build for them exists yet.
 
 - **Windmill**: a windmill's sails are shaped like window frames, and they turn: Windows
   apps running on another system.
@@ -84,11 +87,17 @@ carry ` (Sandbox)` after their names.
 ### DSL
 
 DSL ships its own kernel and runs a distribution's user space on it. The default
-distribution, Ubuntu Server, is supported from 24.04 LTS on; an LTS leaves the list when
-Canonical ends its standard support.
+distribution, Ubuntu, is supported from 24.04 LTS on, and Debian and Fedora can be added. A
+version leaves the list when its publisher ends its standard support. A distribution that comes as
+a `.wsl` file is installed with `dsl install --from-file <file>`.
+
+Each installed distribution runs on a kernel process of its own. Desktops are added to a
+distribution and share its kernel: `dsl desktop <distribution>` lists them. GNOME and KDE
+Plasma are packages of the distribution, so your programs stay available. Zorin OS Core and Wild OS (a
+beta) are for x86_64 and have a file system of their own, so programs are installed there again.
 
 <p align="center">
-  <img src=".github/assets/dsl-support.svg" alt="DSL supports Ubuntu Server 24.04 LTS and 26.04 LTS" width="860">
+  <img src=".github/assets/dsl-support.svg" alt="DSL supports Ubuntu 24.04 LTS and 26.04 LTS, Debian 13 and Fedora Linux 45" width="860">
 </p>
 
 ### DSW

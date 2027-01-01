@@ -45,9 +45,10 @@ const FIRST: [&str; 9] = [
     "final.target",
     "poweroff.target",
 ];
+/// Where systemd looks for generators, the first place first.
 const GENERATORS: [&str; 4] = [
-    "etc/systemd",
     "run/systemd",
+    "etc/systemd",
     "usr/local/lib/systemd",
     "usr/lib/systemd",
 ];
@@ -158,16 +159,20 @@ fn roots(root: &Path, not_these: &[OsString]) -> BTreeSet<PathBuf> {
     for name in OWN {
         add(&own.join(name));
     }
-    for place in GENERATORS {
-        for kind in [
-            "system-generators",
-            "system-environment-generators",
-            "user-generators",
-            "user-environment-generators",
-        ] {
+    for kind in [
+        "system-generators",
+        "system-environment-generators",
+        "user-generators",
+        "user-environment-generators",
+    ] {
+        // systemd runs the first of a name, and none where that leads to `/dev/null`.
+        let mut seen = BTreeSet::new();
+        for place in GENERATORS {
             let folder = Path::new("/").join(place).join(kind);
             for name in names(&below(root, &folder)) {
-                add(&folder.join(name));
+                if seen.insert(name.clone()) {
+                    add(&folder.join(name));
+                }
             }
         }
     }
@@ -568,6 +573,34 @@ mod tests {
                 "/usr/sbin/getty",
             ]
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn x_fr37_a_generator_that_systemd_passes_over_does_not_come() {
+        let of = |place: &str, name: &str| format!("{place}/systemd/system-generators/{name}");
+        let files = [
+            of("usr/lib", "left-out"),
+            of("usr/lib", "the-users"),
+            of("etc", "the-users"),
+            of("usr/lib", "runs"),
+            // The same name in another folder is another program.
+            "usr/lib/systemd/user-generators/left-out".to_owned(),
+        ];
+        let root = system(
+            "generators",
+            &files.each_ref().map(|path| (path.as_str(), "g")),
+        );
+        let mask = root.join(of("run", "left-out"));
+        std::fs::create_dir_all(mask.parent().unwrap()).unwrap();
+        symlink("/dev/null", mask).unwrap();
+        let found: Vec<_> = roots(&root, &[]).into_iter().collect();
+        let wanted = [
+            "/etc/systemd/system-generators/the-users",
+            "/usr/lib/systemd/system-generators/runs",
+            "/usr/lib/systemd/user-generators/left-out",
+        ];
+        assert_eq!(found, wanted.map(PathBuf::from));
         std::fs::remove_dir_all(root).unwrap();
     }
 

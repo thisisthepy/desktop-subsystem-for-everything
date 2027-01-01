@@ -182,7 +182,7 @@ impl ShownAs {
     pub fn new(name: &str) -> Result<ShownAs, String> {
         let fits = (1..=64).contains(&name.len())
             && !name.starts_with('.')
-            && (name.bytes()).all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte));
+            && (name.bytes()).all(|byte| byte.is_ascii_alphanumeric() || b"-_.+".contains(&byte));
         if fits {
             Ok(ShownAs(name.to_string()))
         } else {
@@ -1162,6 +1162,9 @@ mod tests {
         let shown = ShownAs::new("ubuntu-26.04").unwrap();
         assert_eq!(shown.location(), r"\\dsx\ubuntu-26.04");
         assert_eq!(shown.prefix(), r"\dsx\ubuntu-26.04");
+        // A system that shares the kernel of another is named after both.
+        let shown = ShownAs::new("ubuntu-26.04+zorin-18-core").unwrap();
+        assert_eq!(shown.location(), r"\\dsx\ubuntu-26.04+zorin-18-core");
         assert_eq!(ShownAs::first().location(), LOCATION);
         for name in ["", "..", ".x", r"a\b", "a/b", "a b"] {
             assert!(ShownAs::new(name).is_err(), "{name}");

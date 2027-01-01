@@ -2,7 +2,7 @@
 #![cfg(any(windows, target_os = "linux", target_os = "macos"))]
 
 use dsx_files::errno;
-use dsx_files::folder::{Folders, DIRECT, END, FILE, FOLDER, OWN, READ, WRITE};
+use dsx_files::folder::{Folders, DIRECT, END, FILE, FOLDER, LINK, OWN, READ, WRITE};
 use std::io::IoSliceMut;
 use std::path::{Path, PathBuf};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -1297,4 +1297,234 @@ fn x_nfr7_one_read_fills_several_places() {
     );
     folders.close(read);
     folders.close(open);
+}
+
+/// The shared folder of `scratch` as a guest of Linux has it, with links and every name.
+fn with_links(scratch: &Scratch) -> Folders {
+    let folders = scratch.folders();
+    folders.show_links(0, b"/mnt").unwrap();
+    folders
+}
+
+#[test]
+fn x_fr21_a_link_is_one_for_the_guest_and_its_text_stays() {
+    let scratch = Scratch::new("links");
+    let folders = with_links(&scratch);
+    // To a file, to a folder, up and down again, through another link, to what is not there, to a place of
+    // the guest's alone, and to texts that a path of Windows would read otherwise.
+    let texts = [
+        "word.txt",
+        "inner",
+        "./inner/deep.txt",
+        "inner/../word.txt",
+        "l1/deep.txt",
+        "missing",
+        "/proc/self/exe",
+        "../../../etc/passwd",
+        "inner/",
+        "a:b\\c",
+        "../shared/word.txt",
+    ];
+    for (n, text) in texts.iter().enumerate() {
+        let path = format!("/l{n}");
+        let made = folders.make_link(0, path.as_bytes(), text.as_bytes());
+        let made = made.unwrap_or_else(|why| panic!("{text}: {why}"));
+        assert_eq!((made.kind, made.size), (LINK, text.len() as u64), "{text}");
+        let found = folders.look(0, path.as_bytes()).unwrap();
+        assert_eq!(
+            (found.kind, found.size, found.id),
+            (LINK, made.size, made.id)
+        );
+        assert_eq!(folders.link_text(0, path.as_bytes()).unwrap(), *text);
+        // The guest follows it itself.
+        assert_eq!(
+            folders.open(0, path.as_bytes(), READ).err(),
+            Some(errno::ENOENT)
+        );
+    }
+    let again = folders.make_link(0, b"/l0", b"other");
+    assert_eq!(again, Err(errno::EEXIST));
+    assert_eq!(folders.link_text(0, b"/word.txt"), Err(errno::EINVAL));
+
+    let (root, _) = folders.open(0, b"/", READ).unwrap();
+    let listed = names(&folders, root, 4096);
+    folders.close(root);
+    let mut wanted: Vec<_> = (0..texts.len()).map(|n| (format!("l{n}"), LINK)).collect();
+    wanted.extend([("inner".to_owned(), FOLDER), ("word.txt".to_owned(), FILE)]);
+    wanted.sort();
+    // Each once, and neither the folder itself nor the one above it.
+    let listed: Vec<_> = (listed.into_iter())
+        .map(|(name, _, kind)| (name, kind))
+        .collect();
+    assert_eq!(listed, wanted);
+
+    // A time that is set is the link's.
+    let times = |path: &[u8]| folders.look(0, path).unwrap().changed;
+    let before = times(b"/word.txt");
+    let link = folders.look(0, b"/l0").unwrap();
+    let then = 1_000_000_000_000_000_000;
+    folders
+        .set_times(0, b"/l0", link.id, None, Some(then))
+        .unwrap();
+    assert_eq!((times(b"/l0"), times(b"/word.txt")), (then, before));
+
+    // It takes another name, also that of a link to a folder, and goes. What it leads to stays.
+    folders.rename(0, b"/l0", b"/l1", true).unwrap();
+    assert_eq!(folders.link_text(0, b"/l1").unwrap(), "word.txt");
+    assert_eq!(folders.look(0, b"/l0"), Err(errno::ENOENT));
+    folders.make_link(0, b"/to-folder", b"inner").unwrap();
+    for path in ["/l1", "/l2", "/to-folder"] {
+        folders.remove(0, path.as_bytes(), LINK).unwrap();
+        assert_eq!(folders.look(0, path.as_bytes()), Err(errno::ENOENT));
+    }
+    assert!(folders.remove(0, b"/word.txt", FOLDER).is_err());
+    assert_eq!(folders.look(0, b"/inner/deep.txt").unwrap().size, 4);
+    assert_eq!(folders.look(0, b"/word.txt").unwrap().size, 14);
+}
+
+#[test]
+fn x_fr21_no_path_leaves_the_folder_through_a_link() {
+    let scratch = Scratch::new("links-out");
+    let folders = with_links(&scratch);
+    link(&scratch.0, &scratch.0.join("shared").join("out"));
+    // The guest reads where it leads, and goes there in what it has itself.
+    assert_eq!(folders.look(0, b"/out").unwrap().kind, LINK);
+    assert!(folders.link_text(0, b"/out").unwrap().starts_with('/'));
+    let path = b"/out/secret.txt";
+    assert_eq!(folders.look(0, path), Err(errno::EACCES));
+    assert_eq!(folders.link_text(0, path), Err(errno::EACCES));
+    for path in ["/out/secret.txt", "/out/new"] {
+        let path = path.as_bytes();
+        assert_eq!(folders.make(0, path, FILE), Err(errno::EACCES));
+        assert_eq!(folders.make_link(0, path, b"x"), Err(errno::EACCES));
+        assert_eq!(folders.link(0, b"/word.txt", path), Err(errno::EACCES));
+        assert_eq!(folders.link(0, path, b"/got"), Err(errno::EACCES));
+        assert_eq!(folders.remove(0, path, LINK), Err(errno::EACCES));
+    }
+    assert_eq!(std::fs::read_dir(&scratch.0).unwrap().count(), 2);
+    // It goes as the link that it is.
+    folders.remove(0, b"/out", LINK).unwrap();
+    assert!(scratch.0.join("secret.txt").is_file());
+}
+
+#[test]
+fn x_fr21_a_file_has_a_second_name() {
+    let scratch = Scratch::new("second-name");
+    let folders = with_links(&scratch);
+    folders.link(0, b"/word.txt", b"/inner/also").unwrap();
+    let [first, second] = [&b"/word.txt"[..], b"/inner/also"].map(|path| folders.look(0, path));
+    let (first, second) = (first.unwrap(), second.unwrap());
+    assert_eq!((first.id, first.links), (second.id, 2));
+    assert_eq!(
+        folders.link(0, b"/word.txt", b"/inner/also"),
+        Err(errno::EEXIST)
+    );
+    assert_eq!(folders.link(0, b"/none", b"/new"), Err(errno::ENOENT));
+    folders.remove(0, b"/word.txt", FILE).unwrap();
+    let left = folders.look(0, b"/inner/also").unwrap();
+    assert_eq!((left.id, left.links, left.size), (first.id, 1, 14));
+    // Of a link it is the link that has it.
+    folders.make_link(0, b"/link", b"nowhere").unwrap();
+    folders.link(0, b"/link", b"/link2").unwrap();
+    assert_eq!(folders.link_text(0, b"/link2").unwrap(), "nowhere");
+}
+
+#[test]
+fn x_fr21_a_guest_of_linux_has_every_name_that_linux_takes() {
+    let scratch = Scratch::new("every-name");
+    let folders = with_links(&scratch);
+    let long = "a".repeat(256);
+    for name in ["", ".", "..", &long] {
+        let path = format!("/inner/{name}");
+        assert!(folders.make(0, path.as_bytes(), FILE).is_err(), "{name:?}");
+    }
+    let wanted = [
+        "aux.c",
+        "NUL",
+        "a:b",
+        "a?*b",
+        "back\\slash",
+        "dot.",
+        "space ",
+        "new\nline",
+        "<\"|>",
+    ];
+    for name in wanted {
+        let path = format!("/inner/{name}");
+        folders.make(0, path.as_bytes(), FILE).unwrap();
+        let (open, _) = folders.open(0, path.as_bytes(), READ | WRITE).unwrap();
+        assert_eq!(
+            folders.write(open, 0, name.as_bytes()),
+            Ok(name.len()),
+            "{name:?}"
+        );
+        folders.close(open);
+        assert_eq!(folders.is_spelled(0, path.as_bytes()), Ok(true), "{name:?}");
+    }
+    let (open, _) = folders.open(0, b"/inner", READ).unwrap();
+    let listed = names(&folders, open, 4096);
+    folders.close(open);
+    // And the one that was there.
+    assert_eq!(listed.len(), wanted.len() + 1, "{listed:?}");
+    for name in wanted {
+        assert!(listed.iter().any(|(found, ..)| found == name), "{name:?}");
+        let path = format!("/inner/{name}");
+        assert_eq!(
+            folders.look(0, path.as_bytes()).unwrap().size,
+            name.len() as u64
+        );
+        folders.remove(0, path.as_bytes(), FILE).unwrap();
+    }
+    assert_eq!(
+        std::fs::read_dir(scratch.0.join("shared/inner"))
+            .unwrap()
+            .count(),
+        1
+    );
+}
+
+/// A folder that nobody asked the links of is as before: no link is made there, and one leads on.
+#[test]
+fn fr29_a_guest_without_links_makes_none() {
+    let scratch = Scratch::new("no-links");
+    let folders = scratch.folders();
+    assert_eq!(
+        folders.make_link(0, b"/link", b"word.txt"),
+        Err(errno::EPERM)
+    );
+    assert_eq!(folders.link(0, b"/word.txt", b"/also"), Err(errno::EPERM));
+    link(
+        &scratch.0.join("shared/inner"),
+        &scratch.0.join("shared").join("in"),
+    );
+    assert_eq!(folders.look(0, b"/in").unwrap().kind, FOLDER);
+    assert_eq!(folders.show_links(0, b"/mnt"), Ok(()));
+    assert_eq!(folders.show_links(0, b"/media"), Err(errno::EBUSY));
+}
+
+/// A program of Windows follows the links that it can, whatever made them: one in developer mode, or that
+/// an administrator runs.
+#[cfg(windows)]
+#[test]
+fn x_fr21_windows_follows_a_link_of_the_guests_where_it_lets_one_be_made() {
+    use std::os::windows::fs::symlink_file;
+    let scratch = Scratch::new("windows-links");
+    let shared = scratch.0.join("shared");
+    let folders = with_links(&scratch);
+    let may = symlink_file("inner\\deep.txt", shared.join("theirs")).is_ok();
+    println!("a program may make links of Windows here: {may}");
+    folders.make_link(0, b"/ours", b"inner/deep.txt").unwrap();
+    folders.make_link(0, b"/folder", b"inner").unwrap();
+    if may {
+        assert_eq!(folders.link_text(0, b"/theirs").unwrap(), "inner/deep.txt");
+        assert_eq!(std::fs::read(shared.join("ours")).unwrap(), b"deep");
+        assert_eq!(
+            std::fs::read(shared.join("folder/deep.txt")).unwrap(),
+            b"deep"
+        );
+    }
+    // A junction that stays in the folder is reached without the host's drives.
+    link(&shared.join("inner"), &shared.join("junction"));
+    assert_eq!(folders.link_text(0, b"/junction").unwrap(), "inner");
+    assert_eq!(folders.look(0, b"/junction").unwrap().size, 5);
 }

@@ -1,0 +1,54 @@
+Subject: Say which render node of the guest is the host's GPU
+
+Mesa's OpenGL draws with Vulkan for an app of Wayland only when it finds the device of the render
+node the compositor names, and it compares the numbers of the node. The node is one of the guest's
+kernel, which the host's driver knows nothing of.
+
+diff --git a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+index 9fce5c6..44951bb 100644
+--- a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
++++ b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+@@ -46,6 +46,12 @@
+ #include "vulkan/vulkan_core.h"
+ #include "util/detect_os.h"
+ 
++#if defined(DSX_HOSTED_GUEST)
++// The numbers of the render node that stands for the host's GPU in the guest, false when it has
++// none (hosted/hosted_device.cpp).
++bool hostedRenderNode(int64_t* major, int64_t* minor);
++#endif
++
+ #ifdef VK_USE_PLATFORM_ANDROID_KHR
+ #include "vk_format_info.h"
+ #include <vndk/hardware_buffer.h>
+@@ -2742,6 +2748,14 @@ VkResult ResourceTracker::on_vkEnumerateDeviceExtensionProperties(
+ #endif
+     }
+ 
++#if defined(DSX_HOSTED_GUEST)
++    // The host's GPU has a node of the guest's own, whatever the host's driver says of itself.
++    int64_t renderMajor, renderMinor;
++    if (hostedRenderNode(&renderMajor, &renderMinor)) {
++        filteredExts.push_back(VkExtensionProperties{"VK_EXT_physical_device_drm", 1});
++    }
++#endif
++
+     // NOTE: the Vulkan Loader's trampoline functions will remove duplicates. This can lead
+     // to lead errors if this function returns VK_SUCCESS with N elements (including a duplicate)
+     // but the Vulkan Loader's trampoline function returns VK_INCOMPLETE with N-1 elements
+@@ -2940,6 +2954,15 @@ void ResourceTracker::on_vkGetPhysicalDeviceProperties2(void* context,
+                                                         VkPhysicalDeviceProperties2* pProperties) {
+     if (pProperties) {
+         on_vkGetPhysicalDeviceProperties(context, physicalDevice, &pProperties->properties);
++#if defined(DSX_HOSTED_GUEST)
++        for (auto* it = static_cast<VkBaseOutStructure*>(pProperties->pNext); it; it = it->pNext) {
++            if (it->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT) continue;
++            auto* drm = reinterpret_cast<VkPhysicalDeviceDrmPropertiesEXT*>(it);
++            drm->hasPrimary = VK_FALSE;
++            drm->primaryMajor = drm->primaryMinor = 0;
++            drm->hasRender = hostedRenderNode(&drm->renderMajor, &drm->renderMinor);
++        }
++#endif
+     }
+ }
+ 

@@ -12,18 +12,22 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
+use dsl_base_protocol::settings::host_name_of;
 use dsl_base_protocol::types::{
-    DisksRemoved, DistributionEnded, DistributionUp, MemoryUse, SettingsRead, ShellNotOpened,
-    StartDistribution,
+    DisksRemoved, DistributionEnded, DistributionUp, MemoryUse, Settings, SettingsRead,
+    ShellNotOpened, StartDistribution,
 };
 use dsl_base_protocol::{decode, local_hello, send, Body, LINK};
 use dsl_integration::watch;
 use dsx_transport::{host_link, Connection, TransportError};
 
+use crate::attached::{self, Task, Tasks};
 use crate::disks;
 use crate::distribution::{self, Distribution, Mounting};
 use crate::jobs;
 use crate::programs::{self, Programs};
+use crate::proxy;
+use crate::services;
 use crate::settings;
 use crate::shell;
 use crate::sys::{self, fail};
@@ -72,6 +76,10 @@ struct Running {
     programs: Option<Programs>,
     /// Whether it has the host's time zone.
     follows_time_zone: bool,
+    /// Whether it goes by the host's proxy, also when that comes or goes.
+    follows_proxy: bool,
+    /// Its settings when it is called as the host is.
+    follows_host_name: Option<Settings>,
     /// Whether it was asked to end.
     asked: bool,
 }
@@ -196,6 +204,7 @@ pub fn main() -> ! {
     if let Err(error) = &end {
         eprintln!("dsl-init: {error}");
     }
+    attached::end();
     // SAFETY: nothing of the guest runs any more, or nothing can.
     unsafe {
         libc::sync();
@@ -233,8 +242,11 @@ fn run() -> io::Result<()> {
         running: BTreeMap::new(),
         shells: BTreeMap::new(),
         leaving: Vec::new(),
+        disks: Tasks::default(),
         is_idle: false,
         time_zone: Vec::new(),
+        host_name: String::new(),
+        has_proxy: false,
         next_job: None,
         is_ending: false,
     };
@@ -257,6 +269,9 @@ fn run() -> io::Result<()> {
     Ok(())
 }
 
+/// How many places the loop waits at beside those of the systems.
+const FIXED: usize = 4;
+
 /// All that the loop has.
 struct Guest {
     host: Host,
@@ -271,10 +286,15 @@ struct Guest {
     shells: BTreeMap<libc::pid_t, u64>,
     /// The distributions whose disks the host waits for, which something still had when it asked.
     leaving: Vec<String>,
+    /// What is done with the disks that the user gave the distribution.
+    disks: Tasks,
     /// Whether nobody uses the host.
     is_idle: bool,
     /// The host's time zone, by each of its names. None is known without that host.
     time_zone: Vec<String>,
+    /// The host's name, as it last said; empty without one.
+    host_name: String,
+    has_proxy: bool,
     /// When the next job of a distribution is due, while the host is idle.
     next_job: Option<Instant>,
     /// Whether the guest powers off, so nothing starts any more.
@@ -295,6 +315,7 @@ impl Guest {
             wait_for(self.signals.fd()),
             wait_for(self.host.fd()),
             wait_for(let_go),
+            wait_for(self.disks.fd()),
         ];
         waits.extend((self.running.values()).map(|one| wait_for(one.notify.as_raw_fd())));
         let asks = |one: &Running| one.programs.as_ref().map_or(-1, Programs::fd);
@@ -313,12 +334,16 @@ impl Guest {
             }
             return Err(fail("waiting"));
         }
-        for ((pid, one), wait) in self.running.iter_mut().zip(&waits[3..]) {
+        for ((pid, one), wait) in self.running.iter_mut().zip(&waits[FIXED..]) {
             if wait.revents != 0 {
+                let was_up = one.up;
                 heard(*pid, one, self.line.report, &mut self.host);
+                if one.up && !was_up {
+                    self.disks.add(Task::Show(*pid));
+                }
             }
         }
-        for (one, wait) in (self.running.values()).zip(&waits[3 + self.running.len()..]) {
+        for (one, wait) in (self.running.values()).zip(&waits[FIXED + self.running.len()..]) {
             let Some(programs) = one.programs.as_ref().filter(|_| wait.revents != 0) else {
                 continue;
             };
@@ -336,6 +361,11 @@ impl Guest {
                 self.asked(asked);
             }
         }
+        if waits[3].revents != 0 {
+            let systems = self.up();
+            self.disks.heard(&systems);
+        }
+        self.go_on_with_disks();
         if self.next_job.is_some_and(|due| due <= Instant::now()) {
             self.next_job = ask_for_jobs(&self.running, Duration::ZERO);
         }
@@ -358,7 +388,27 @@ impl Guest {
             self.ended(pid, status);
         }
         self.remove_disks();
+        self.go_on_with_disks();
         Ok(())
+    }
+
+    /// Whether a system has not its own mounts alone yet.
+    fn one_starts(&self) -> bool {
+        !self.beginning.is_empty() || self.running.values().any(|one| !one.up)
+    }
+
+    /// The first processes of the systems that are up.
+    fn up(&self) -> Vec<libc::pid_t> {
+        let up = self.running.iter().filter(|(_, one)| one.up);
+        up.map(|(systemd, _)| *systemd).collect()
+    }
+
+    /// Does the next thing with the user's disks, unless one is done now.
+    fn go_on_with_disks(&mut self) {
+        let systems = self.up();
+        for done in self.disks.go_on(&systems, self.one_starts()) {
+            self.host.tell(Body::DiskDone(done));
+        }
     }
 
     /// Closes the disks that the host waits for. A distribution that starts has what is mounted of the
@@ -368,7 +418,7 @@ impl Guest {
     /// the host is told so.
     fn remove_disks(&mut self) {
         for id in std::mem::take(&mut self.leaving) {
-            let one_starts = !self.beginning.is_empty() || self.running.values().any(|one| !one.up);
+            let one_starts = self.one_starts();
             let watched = (self.watch.as_ref()).is_some_and(|watch| watch.holds(&id));
             let failure = match disks::remove(&id) {
                 Err(why)
@@ -432,6 +482,27 @@ impl Guest {
                     settings::follow_time_zone(&one.id, &root, &self.time_zone);
                 }
             }
+            Body::HostProxy(host) => {
+                self.has_proxy = host.is_there;
+                for one in self.running.values().filter(|one| one.follows_proxy) {
+                    proxy::follow(&one.id, &Distribution::root(&one.id), self.has_proxy);
+                }
+            }
+            Body::HostName(host) => {
+                self.host_name = host.name;
+                for (systemd, one) in &self.running {
+                    let Some(settings) = &one.follows_host_name else {
+                        continue;
+                    };
+                    let name = host_name_of(&one.id, settings, Some(&self.host_name));
+                    let root = Distribution::root(&one.id);
+                    let done = distribution::rename(*systemd, &name)
+                        .and_then(|()| settings::write_name(&one.id, &root, settings, &name));
+                    if let Err(why) = done {
+                        eprintln!("dsl-init: {} does not have the host's name: {why}", one.id);
+                    }
+                }
+            }
             Body::AskMemory(asked) => {
                 let distributions = (self.running.iter())
                     .map(|(systemd, one)| distribution::memory(&one.id, *systemd))
@@ -450,6 +521,8 @@ impl Guest {
                 self.leaving.push(asked.id);
                 self.remove_disks();
             }
+            Body::AttachDisk(asked) => self.disks.add(Task::Attach(asked)),
+            Body::DetachDisk(asked) => self.disks.add(Task::Detach(asked)),
             // With nothing left that runs, the loop is over.
             Body::PowerOff(_) => self.is_ending = true,
             _ => {}
@@ -516,6 +589,9 @@ impl Guest {
             shares: &start.shares,
             programs: start.windows_programs.as_ref(),
             time_zone: &self.time_zone,
+            host_name: &self.host_name,
+            has_proxy: self.has_proxy,
+            distribution_host_name: start.distribution_host_name.as_deref(),
             others: &others,
             shown: self.line.report,
         }
@@ -531,6 +607,7 @@ impl Guest {
                 systemd: started.systemd,
                 user: started.user,
                 shares: Arc::new(started.shares),
+                asks: Some(Arc::new(started.asks)),
             });
         }
         let one = Running {
@@ -539,6 +616,8 @@ impl Guest {
             up: false,
             programs: started.programs,
             follows_time_zone: started.follows_time_zone,
+            follows_proxy: started.follows_proxy,
+            follows_host_name: started.follows_host_name,
             asked: false,
         };
         // A job that waited too long for the host to be idle starts now.
@@ -565,6 +644,12 @@ impl Guest {
         }
         if let Some(one) = self.beginning.remove(&pid) {
             return self.mounted(one, status);
+        }
+        if let Some(done) = self.disks.ended(pid) {
+            if let Some(done) = done {
+                self.host.tell(Body::DiskDone(done));
+            }
+            return;
         }
         let Some(one) = self.running.remove(&pid) else {
             return;
@@ -604,6 +689,9 @@ fn heard(pid: libc::pid_t, one: &mut Running, report: bool, host: &mut Host) {
             continue;
         }
         one.up = true;
+        let root = Distribution::root(&one.id);
+        services::generators_again(&root);
+        services::let_users_in(&root);
         if one.asked {
             // It may have been asked before it could hear it.
             one.end(pid, false);
@@ -623,7 +711,7 @@ fn heard(pid: libc::pid_t, one: &mut Running, report: bool, host: &mut Host) {
             }
         }
         // What the user turned on starts now.
-        let place = Distribution::root(&one.id).join(units::UP.trim_start_matches('/'));
+        let place = root.join(units::UP.trim_start_matches('/'));
         if let Err(error) = std::fs::write(place, "") {
             eprintln!("dsl-init: {}'s services do not start: {error}", one.id);
         }
@@ -661,8 +749,11 @@ mod tests {
             running: BTreeMap::new(),
             shells: BTreeMap::new(),
             leaving: Vec::new(),
+            disks: Tasks::default(),
             is_idle: false,
             time_zone: Vec::new(),
+            host_name: String::new(),
+            has_proxy: false,
             next_job: None,
             is_ending: false,
         };

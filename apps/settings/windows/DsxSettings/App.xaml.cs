@@ -10,6 +10,10 @@ public partial class App : Application
 {
     private static ITextSource? _text;
 
+    private static SettingsModel? _model;
+
+    internal static SettingsModel Model => _model ?? throw new InvalidOperationException("the app has not started");
+
     internal static ITextSource Text => _text ??= new Texts(UiLanguage.Current);
 
     static App()
@@ -39,30 +43,12 @@ public partial class App : Application
                 // Then it is the user's own.
             }
         }
-        // Japanese and Chinese are drawn in their own UI fonts, not in Malgun Gothic's Korean
-        // forms of the same characters.
-        var language = UiLanguage.Current;
-        if (UiFonts.For(language) is { } fonts)
-        {
-            Resources["TextFont"] = new FontFamily(fonts.Text);
-            Resources["DisplayFont"] = new FontFamily(fonts.Display);
-            Resources["StrongTextFont"] = new FontFamily(fonts.StrongText);
-            Resources["StrongDisplayFont"] = new FontFamily(fonts.StrongDisplay);
-        }
-        // Malgun Gothic, Microsoft YaHei UI and Microsoft JhengHei UI have no Semibold: a strong
-        // font would draw Korean and Chinese titles in Bold.
-        if (UiFonts.HasNoSemibold(language))
-        {
-            Resources["StrongTextFont"] = Resources["TextFont"];
-            Resources["StrongDisplayFont"] = Resources["DisplayFont"];
-        }
-        // The text beside every switch, in the language just chosen.
-        Resources["ToggleOnText"] = Text.Get("Toggle_On");
-        Resources["ToggleOffText"] = Text.Get("Toggle_Off");
+        Look.Speak(this, Text, UiLanguage.Current);
         // `dsl --state <folder> settings` opens the app on that state.
         var state = Given(e.Args, "--state");
-        new MainWindow(new SettingsModel(Text, Kind.All.Select(kind =>
-            (kind, (ISubsystem)new SubsystemProgram(kind.Locate(AppContext.BaseDirectory), state))))).Show();
+        _model = new SettingsModel(Text, Kind.All.Select(kind =>
+            (kind, (ISubsystem)new SubsystemProgram(kind.Locate(AppContext.BaseDirectory), state))), new Shell());
+        new MainWindow(_model).Show();
     }
 
     private static string? Given(string[] arguments, string name)

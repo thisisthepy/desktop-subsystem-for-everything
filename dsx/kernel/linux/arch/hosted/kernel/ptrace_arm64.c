@@ -176,12 +176,14 @@ static int system_call_set(struct task_struct *task, const struct user_regset *r
 /*
  * The debugger's breakpoints (`watch` false) or watchpoints, as struct user_hwdebug_state has
  * them: the debug architecture and how many there are, then each one's address and control
- * register as ARM64 encodes them.
+ * register as ARM64 encodes them. NULL for a task that never had one.
  */
 static struct perf_event **debug_slots(struct task_struct *task, bool watch, int *count)
 {
 	*count = hw_breakpoint_slots(watch ? TYPE_DATA : TYPE_INST);
-	return watch ? task->thread.ptrace_wps : task->thread.ptrace_bps;
+	if (!task->thread.debugged)
+		return NULL;
+	return watch ? task->thread.debugged->ptrace_wps : task->thread.debugged->ptrace_bps;
 }
 
 static void debug_read(struct task_struct *task, bool watch, struct user_hwdebug_state *state)
@@ -192,7 +194,7 @@ static void debug_read(struct task_struct *task, bool watch, struct user_hwdebug
 	memset(state, 0, sizeof(*state));
 	if (count)
 		state->dbg_info = (hosted_id(HOSTED_ID_AA64DFR0) & 0xf) << 8 | count;
-	for (slot = 0; slot < count; slot++) {
+	for (slot = 0; slots && slot < count; slot++) {
 		struct perf_event *bp = slots[slot];
 
 		if (!bp)
@@ -238,6 +240,7 @@ static bool debug_attributes(bool watch, u64 address, u32 control, struct perf_e
 	return attr->bp_type != 0;
 }
 
+/* The task has a place for them (hosted_debug_place()). */
 static int debug_write(struct task_struct *task, bool watch, int slot, u64 address, u32 control)
 {
 	int count;
@@ -287,6 +290,8 @@ static int debug_set(struct task_struct *task, const struct user_regset *regset,
 				   sizeof(state));
 	if (error)
 		return error;
+	if (!hosted_debug_place(&task->thread, GFP_KERNEL))
+		return -ENOMEM;
 	debug_slots(task, watch, &slots);
 	for (slot = 0; slot < ARRAY_SIZE(state.dbg_regs); slot++) {
 		u64 address = state.dbg_regs[slot].addr;

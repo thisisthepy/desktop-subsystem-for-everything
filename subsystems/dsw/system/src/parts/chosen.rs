@@ -31,6 +31,7 @@ use roxmltree::{Document, Node};
 use super::apps::{apps, App};
 use super::beside::{winner, words};
 use super::doors::doors;
+use super::edition::Sets;
 use super::events::{publishers, Publisher};
 use super::network::{components, Component};
 use super::packed::text;
@@ -258,8 +259,8 @@ fn package(told: &str) -> Result<Package, String> {
     })
 }
 
-/// What `told` says when it tells of `wanted`, and `None` when it is of another part.
-fn part(told: &str, file: &str, wanted: &Id) -> Result<Option<Part>, String> {
+/// What `told` says when it tells of `wanted`, and `None` when it is of another part. `sets` is what the edition sets.
+fn part(told: &str, file: &str, wanted: &Id, sets: &Sets) -> Result<Option<Part>, String> {
     let document = Document::parse(told).map_err(|why| why.to_string())?;
     let root = document.root_element();
     let id = ids(root).into_iter().next().ok_or("it has no name")?;
@@ -280,7 +281,7 @@ fn part(told: &str, file: &str, wanted: &Id) -> Result<Option<Part>, String> {
         apps: Vec::new(),
         left: 0,
     };
-    (part.says, part.left) = says(root, part.is_short());
+    (part.says, part.left) = says(root, part.is_short(), sets.of(&part.id));
     let named = below(root, NAMED).next();
     let winner = named.and_then(|named| winner(&part.id, named));
     part.says.extend(winner);
@@ -456,6 +457,7 @@ fn with_what_they_need(
     files: Vec<String>,
     build: u32,
     named: Vec<Id>,
+    sets: &Sets,
     read: &(dyn Fn(&str) -> Result<String, String> + Sync),
 ) -> Result<Vec<Part>, String> {
     let files = by_names(files, build);
@@ -492,7 +494,7 @@ fn with_what_they_need(
         let found = each(&wanted, |(id, alike)| {
             let mut newest: Option<Part> = None;
             for (_, file) in &alike.versions {
-                let found = read(file).and_then(|told| part(&told, file, id));
+                let found = read(file).and_then(|told| part(&told, file, id, sets));
                 let found = found.map_err(|why| format!("{file}: {why}"))?;
                 // Another one whose long name is shortened to the same may have a newer version.
                 newest = match (newest, found) {
@@ -556,7 +558,13 @@ pub fn choose(
     let named = named_parts(&packages, &made_of, build)?;
     let mut files = names(Told::Parts)?;
     files.retain(|file| file.ends_with(".manifest"));
-    with_what_they_need(files, build, named, &|file| read(Told::Parts, file))
+    let sets = store.of_edition(edition).map_err(|why| why.to_string());
+    let sets = sets.and_then(|told| match told {
+        Some(told) => Sets::read(&text(common, told)?),
+        None => Ok(Sets::default()),
+    });
+    let sets = sets.map_err(|why| format!("what the edition {edition} sets: {why}"))?;
+    with_what_they_need(files, build, named, &sets, &|file| read(Told::Parts, file))
 }
 
 #[cfg(test)]
@@ -713,7 +721,9 @@ mod tests {
             );
             let document = Document::parse(&told).unwrap();
             let id = ids(document.root_element()).remove(0);
-            let part = part(&told, "a.manifest", &id).unwrap().unwrap();
+            let part = part(&told, "a.manifest", &id, &Sets::default())
+                .unwrap()
+                .unwrap();
             assert_eq!(part.is_short(), is_short, "{processor}");
             // Those have a place of their own, so that they do not change what the others are told.
             let mut software = dsw_nt::settings::Settings::default();
@@ -775,7 +785,8 @@ mod tests {
         };
         let names = files.keys().cloned().collect();
         let read = |file: &str| Ok(files[file].clone());
-        let parts = with_what_they_need(names, BUILD, vec![named], &read).unwrap();
+        let parts =
+            with_what_they_need(names, BUILD, vec![named], &Sets::default(), &read).unwrap();
         let parts = parts.iter().map(|one| &*one.id.name);
         let parts: Vec<_> = parts.filter(|name| !name.contains("deployment")).collect();
         assert_eq!(parts, ["csrss", "fresh", "smss"]);

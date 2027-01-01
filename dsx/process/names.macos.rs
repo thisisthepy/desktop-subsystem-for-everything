@@ -1,12 +1,10 @@
 //! The pipes names and proxies go over on macOS: two of the host's, each of which goes one way. The
-//! kernel's process keeps one end of each, and the guest process is given the others over its
-//! control's socket.
+//! kernel's process keeps one end of each, and who answers is given the others over its line.
 //!
 //! Not a pair of connected sockets: whoever has one end of those may send descriptors over it, and
 //! macOS opens them in the process that reads, whatever call it reads with. A pipe carries bytes
 //! alone.
 
-use crate::kernel::{receive, HAND_SOCKET};
 /// The host's resolver, which the guest's names are asked of.
 pub(crate) use dsx_names::host::SystemResolver as Resolver;
 use std::fs::File;
@@ -18,7 +16,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 const F_SETNOSIGPIPE: libc::c_int = 73;
 
 /// One side of two pipes, one to read from and one to write to.
-pub struct Ends {
+pub(crate) struct Ends {
     reads: File,
     writes: File,
 }
@@ -56,16 +54,6 @@ impl Write for Ends {
     fn flush(&mut self) -> Result<()> {
         self.writes.flush()
     }
-}
-
-/// The process's end of a pipe that the kernel's process handed over just before its request: what
-/// is read from, then what is written to.
-pub(crate) fn handed() -> Result<Ends> {
-    let one = || match receive::<1>(HAND_SOCKET, false) {
-        Some((_, Some(fd))) => Ok(fd),
-        _ => Err(Error::other("the kernel's process handed nothing over")),
-    };
-    Ok(Ends::new(one()?, one()?))
 }
 
 /// Both sides of two pipes that nobody else has. The kernel's side, the first, is read and written

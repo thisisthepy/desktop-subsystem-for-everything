@@ -1,0 +1,99 @@
+diff --git a/host/FrameBuffer.cpp b/host/FrameBuffer.cpp
+index 8e4d91d..372b92b 100644
+--- a/host/FrameBuffer.cpp
++++ b/host/FrameBuffer.cpp
+@@ -1620,6 +1620,9 @@ std::unique_ptr<ProcessResources> FrameBuffer::removeGraphicsProcessResources(ui
+         return nullptr;
+     }
+     std::unique_ptr<ProcessResources> res = std::move(node.mapped());
++    // The guest process closed its process pipe: no call of it comes any more. A render thread
++    // that waits for one ends its stream, and what the process left is freed after that.
++    res->getSequenceNumberPtr()->end();
+     return res;
+ }
+ 
+diff --git a/host/ProcessResources.h b/host/ProcessResources.h
+index 7220e1a..0bb8d1c 100644
+--- a/host/ProcessResources.h
++++ b/host/ProcessResources.h
+@@ -16,9 +16,9 @@
+ #ifndef _PROCESS_RESOURCES_H
+ #define _PROCESS_RESOURCES_H
+ 
+-#include <atomic>
+ #include <memory>
+ #include "aemu/base/Compiler.h"
++#include "dsx_sequence_number.h"
+ 
+ namespace gfxstream {
+ 
+@@ -32,11 +32,11 @@ class ProcessResources {
+     DISALLOW_COPY_ASSIGN_AND_MOVE(ProcessResources);
+ 
+     ~ProcessResources() = default;
+-    std::atomic<uint32_t>* getSequenceNumberPtr() const { return &mSequenceNumber; }
++    dsx::SequenceNumber* getSequenceNumberPtr() const { return &mSequenceNumber; }
+ 
+    private:
+-    ProcessResources() : mSequenceNumber(0) {}
+-    mutable std::atomic<uint32_t> mSequenceNumber;
++    ProcessResources() = default;
++    mutable dsx::SequenceNumber mSequenceNumber;
+ };
+ 
+ }  // namespace gfxstream
+diff --git a/host/vulkan/VkDecoder.cpp b/host/vulkan/VkDecoder.cpp
+index 8b1826d..3f566c0 100644
+--- a/host/vulkan/VkDecoder.cpp
++++ b/host/vulkan/VkDecoder.cpp
+@@ -165,8 +165,9 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
+             }
+         }
+ 
+-        std::atomic<uint32_t>* seqnoPtr =
++        dsx::SequenceNumber* seqnoPtr =
+             processResources ? processResources->getSequenceNumberPtr() : nullptr;
++        std::optional<dsx::SequenceTurn> turn;
+ 
+         if (m_queueSubmitWithCommandsEnabled &&
+             ((opcode >= OP_vkFirst && opcode < OP_vkLast) ||
+@@ -182,7 +183,12 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
+                     seqno, getCurrentThreadId());
+                 metricsLogger.logMetricEvent(MetricEventDuplicateSequenceNum{.opcode = opcode});
+             }
+-            if (seqnoPtr && !m_forSnapshotLoad) {
++            if (!seqnoPtr) {
++                // It named a process that has closed its process pipe already, or none.
++                GFXSTREAM_ABORT(emugl::FatalError(emugl::ABORT_REASON_OTHER))
++                    << "Call " << seqno << " came from a guest process that is not there.";
++            }
++            if (!m_forSnapshotLoad) {
+                 {
+                     auto seqnoWatchdog =
+                         WATCHDOG_BUILDER(healthMonitor, "RenderThread seqno loop")
+@@ -199,17 +205,15 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
+                                 return annotations;
+                             })
+                             .build();
+-                    while ((seqno - seqnoPtr->load(std::memory_order_seq_cst) != 1)) {
+-#if (defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64)))
+-                        _mm_pause();
+-#elif (defined(__clang__) && defined(__aarch64__))
+-                        __builtin_arm_yield();
+-#elif (defined(_MSC_VER) && defined(_M_ARM64))
+-                        __yield();
+-#elif (defined(__GNUC__) && (defined(__i386__) || defined(__x86_64__)))
+-                        __asm__ __volatile__("pause;");
+-#endif
++                    // Sleeps while the wait is long, and ends with the guest process
++                    // (dsx_sequence_number.h).
++                    if (!seqnoPtr->waitFor(seqno)) {
++                        GFXSTREAM_ABORT(emugl::FatalError(emugl::ABORT_REASON_OTHER))
++                            << "The guest process ended before the call its call " << seqno
++                            << " waits for came (the last that ran is " << seqnoPtr->load()
++                            << ").";
+                     }
++                    turn.emplace(*seqnoPtr, seqno);
+                     m_prevSeqno = seqno;
+                 }
+             }

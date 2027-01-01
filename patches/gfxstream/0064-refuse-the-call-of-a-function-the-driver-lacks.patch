@@ -1,0 +1,875 @@
+diff --git a/host/vulkan/VkDecoderGlobalState.cpp b/host/vulkan/VkDecoderGlobalState.cpp
+index d2e84cd..9ce4b08 100644
+--- a/host/vulkan/VkDecoderGlobalState.cpp
++++ b/host/vulkan/VkDecoderGlobalState.cpp
+@@ -987,6 +987,7 @@ class VkDecoderGlobalState::Impl {
+         // Box it up
+         VkInstance boxed = new_boxed_VkInstance(*pInstance, nullptr, true /* own dispatch */);
+         init_vulkan_dispatch_from_instance(m_vk, *pInstance, dispatch_VkInstance(boxed));
++        refuse_missing_functions(dispatch_VkInstance(boxed), sayMissingFunction);
+         info.boxed = boxed;
+ 
+         std::string_view engineName = appInfo.pEngineName ? appInfo.pEngineName : "";
+@@ -2096,6 +2097,7 @@ class VkDecoderGlobalState::Impl {
+         VulkanDispatch* dispatch = dispatch_VkDevice(boxedDevice);
+         init_vulkan_dispatch_from_device(vk, *pDevice, dispatch);
+         runDeviceDispatchHook(*pDevice, dispatch);
++        refuse_missing_functions(dispatch, sayMissingFunction);
+         if (m_vkEmulation->debugUtilsEnabled()) {
+             deviceInfo.debugUtilsHelper = DebugUtilsHelper::withUtilsEnabled(*pDevice, dispatch);
+         }
+@@ -4814,7 +4816,7 @@ class VkDecoderGlobalState::Impl {
+         }
+ 
+         if ((physicalDeviceInfo->props.apiVersion >= VK_MAKE_VERSION(1, 1, 0)) &&
+-            vk->vkGetImageMemoryRequirements2) {
++            driver_has<&VulkanDispatch::vkGetImageMemoryRequirements2>(vk)) {
+             vk->vkGetImageMemoryRequirements2(device, pInfo, pMemoryRequirements);
+         } else if (hasDeviceExtension(device, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME)) {
+             vk->vkGetImageMemoryRequirements2KHR(device, pInfo, pMemoryRequirements);
+@@ -4899,7 +4901,7 @@ class VkDecoderGlobalState::Impl {
+         }
+ 
+         if ((physicalDeviceInfo->props.apiVersion >= VK_MAKE_VERSION(1, 1, 0)) &&
+-            vk->vkGetBufferMemoryRequirements2) {
++            driver_has<&VulkanDispatch::vkGetBufferMemoryRequirements2>(vk)) {
+             vk->vkGetBufferMemoryRequirements2(device, pInfo, pMemoryRequirements);
+         } else if (hasDeviceExtension(device, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME)) {
+             vk->vkGetBufferMemoryRequirements2KHR(device, pInfo, pMemoryRequirements);
+@@ -6090,7 +6092,7 @@ class VkDecoderGlobalState::Impl {
+             }
+         }
+         if (!m_vkEmulation->supportsExternalMemoryHostProperties() ||
+-            !vk->vkGetMemoryHostPointerPropertiesEXT) {
++            !driver_has<&VulkanDispatch::vkGetMemoryHostPointerPropertiesEXT>(vk)) {
+             dsaSayCopied(2, "the driver cannot import host memory (VK_EXT_external_memory_host)");
+             dsx::noteAllocation(dsx::AllocationWhy::NoHostImport);
+             return std::nullopt;
+@@ -6584,7 +6586,8 @@ class VkDecoderGlobalState::Impl {
+                     VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT, nullptr, 0};
+                 uint32_t importTypes = ~0u;
+                 if (m_vkEmulation->supportsExternalMemoryHostProperties() &&
+-                    vk->vkGetMemoryHostPointerPropertiesEXT && dsx::graphicsMemory().table() &&
++                    driver_has<&VulkanDispatch::vkGetMemoryHostPointerPropertiesEXT>(vk) &&
++                    dsx::graphicsMemory().table() &&
+                     vk->vkGetMemoryHostPointerPropertiesEXT(
+                         device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+                         dsx::graphicsMemory().table(), &hostPointer) == VK_SUCCESS) {
+diff --git a/host/vulkan/VulkanBoxedHandles.cpp b/host/vulkan/VulkanBoxedHandles.cpp
+index b77d6c9..58b96b0 100644
+--- a/host/vulkan/VulkanBoxedHandles.cpp
++++ b/host/vulkan/VulkanBoxedHandles.cpp
+@@ -47,6 +47,17 @@ struct ReadStreamRegistry {
+ 
+ static ReadStreamRegistry sReadStreamRegistry;
+ 
++// The functions of an instance, a device, a queue or a command buffer that the host does not have:
++// each refuses its call. A null in their place would end the renderer at the first one used.
++VulkanDispatch* dispatchOfNothing() {
++    static VulkanDispatch* const table = [] {
++        auto* empty = new VulkanDispatch();
++        refuse_missing_functions(empty, sayMissingFunction);
++        return empty;
++    }();
++    return table;
++}
++
+ }  // namespace
+ 
+ void BoxedHandleManager::replayHandles(std::vector<BoxedHandle> handles) {
+@@ -507,7 +518,7 @@ VulkanDispatch* get_dispatch_VkType(VkObjectT boxed) {
+     BoxedHandleInfo* info = sBoxedHandleManager.get((uint64_t)(uintptr_t)boxed);
+     if (info == nullptr) {
+         ERR("Failed to unbox %s %p", GetTypeStr<VkObjectT>(), boxed);
+-        return nullptr;
++        return dispatchOfNothing();
+     }
+     return info->dispatch;
+ }
+diff --git a/host/vulkan/VulkanDispatch.cpp b/host/vulkan/VulkanDispatch.cpp
+index adb4011..610bf0f 100644
+--- a/host/vulkan/VulkanDispatch.cpp
++++ b/host/vulkan/VulkanDispatch.cpp
+@@ -321,5 +321,11 @@ void runDeviceDispatchHook(VkDevice device, VulkanDispatch* dispatch) {
+     }
+ }
+ 
++void sayMissingFunction(const char* name) {
++    ERR("%s is refused: the driver has no such function for this device, or the guest named a "
++        "handle the host does not have. The call fails and the guest's stream goes on.",
++        name);
++}
++
+ }  // namespace vk
+ }  // namespace gfxstream
+diff --git a/host/vulkan/VulkanDispatch.h b/host/vulkan/VulkanDispatch.h
+index 9ac5d2c..fc5de7e 100644
+--- a/host/vulkan/VulkanDispatch.h
++++ b/host/vulkan/VulkanDispatch.h
+@@ -28,5 +28,8 @@ using DeviceDispatchHook = void (*)(VkDevice device, VulkanDispatch* dispatch);
+ void setDeviceDispatchHook(DeviceDispatchHook hook);
+ void runDeviceDispatchHook(VkDevice device, VulkanDispatch* dispatch);
+ 
++// Logs a call of a guest's that has no function of a driver to go to (refuse_missing_functions).
++void sayMissingFunction(const char* name);
++
+ }  // namespace vk
+ }  // namespace gfxstream
+diff --git a/host/vulkan/cereal/common/goldfish_vk_dispatch.cpp b/host/vulkan/cereal/common/goldfish_vk_dispatch.cpp
+index 0e4b690..3c022e2 100644
+--- a/host/vulkan/cereal/common/goldfish_vk_dispatch.cpp
++++ b/host/vulkan/cereal/common/goldfish_vk_dispatch.cpp
+@@ -2826,6 +2826,690 @@ void init_vulkan_dispatch_from_device(VulkanDispatch* vk, VkDevice device, Vulka
+ #endif
+ }
+ 
++void refuse_missing_functions(VulkanDispatch* out, MissingFunctionSay say) {
++    missing_function_say.store(say);
++#ifdef VK_VERSION_1_0
++    refuse_if_missing<&VulkanDispatch::vkDestroyInstance>(out, "vkDestroyInstance");
++    refuse_if_missing<&VulkanDispatch::vkEnumeratePhysicalDevices>(
++        out, "vkEnumeratePhysicalDevices");
++    refuse_if_missing<&VulkanDispatch::vkGetPhysicalDeviceFeatures>(
++        out, "vkGetPhysicalDeviceFeatures");
++    refuse_if_missing<&VulkanDispatch::vkGetPhysicalDeviceFormatProperties>(
++        out, "vkGetPhysicalDeviceFormatProperties");
++    refuse_if_missing<&VulkanDispatch::vkGetPhysicalDeviceImageFormatProperties>(
++        out, "vkGetPhysicalDeviceImageFormatProperties");
++    refuse_if_missing<&VulkanDispatch::vkGetPhysicalDeviceProperties>(
++        out, "vkGetPhysicalDeviceProperties");
++    refuse_if_missing<&VulkanDispatch::vkGetPhysicalDeviceQueueFamilyProperties>(
++        out, "vkGetPhysicalDeviceQueueFamilyProperties");
++    refuse_if_missing<&VulkanDispatch::vkGetPhysicalDeviceMemoryProperties>(
++        out, "vkGetPhysicalDeviceMemoryProperties");
++    refuse_if_missing<&VulkanDispatch::vkGetInstanceProcAddr>(out, "vkGetInstanceProcAddr");
++    refuse_if_missing<&VulkanDispatch::vkCreateDevice>(out, "vkCreateDevice");
++    refuse_if_missing<&VulkanDispatch::vkDestroyDevice>(out, "vkDestroyDevice");
++    refuse_if_missing<&VulkanDispatch::vkEnumerateDeviceExtensionProperties>(
++        out, "vkEnumerateDeviceExtensionProperties");
++    refuse_if_missing<&VulkanDispatch::vkEnumerateDeviceLayerProperties>(
++        out, "vkEnumerateDeviceLayerProperties");
++    refuse_if_missing<&VulkanDispatch::vkCreateInstance>(out, "vkCreateInstance");
++    refuse_if_missing<&VulkanDispatch::vkEnumerateInstanceExtensionProperties>(
++        out, "vkEnumerateInstanceExtensionProperties");
++    refuse_if_missing<&VulkanDispatch::vkEnumerateInstanceLayerProperties>(
++        out, "vkEnumerateInstanceLayerProperties");
++    refuse_if_missing<&VulkanDispatch::vkGetDeviceProcAddr>(out, "vkGetDeviceProcAddr");
++    refuse_if_missing<&VulkanDispatch::vkGetPhysicalDeviceSparseImageFormatProperties>(
++        out, "vkGetPhysicalDeviceSparseImageFormatProperties");
++#endif
++#ifdef VK_VERSION_1_1
++    refuse_if_missing<&VulkanDispatch::vkEnumerateInstanceVersion>(
++        out, "vkEnumerateInstanceVersion");
++    refuse_if_missing<&VulkanDispatch::vkEnumeratePhysicalDeviceGroups>(
++        out, "vkEnumeratePhysicalDeviceGroups");
++    refuse_if_missing<&VulkanDispatch::vkGetPhysicalDeviceFeatures2>(
++        out, "vkGetPhysicalDeviceFeatures2");
++    refuse_if_missing<&VulkanDispatch::vkGetPhysicalDeviceProperties2>(
++        out, "vkGetPhysicalDeviceProperties2");
++    refuse_if_missing<&VulkanDispatch::vkGetPhysicalDeviceFormatProperties2>(
++        out, "vkGetPhysicalDeviceFormatProperties2");
++    refuse_if_missing<&VulkanDispatch::vkGetPhysicalDeviceImageFormatProperties2>(
++        out, "vkGetPhysicalDeviceImageFormatProperties2");
++    refuse_if_missing<&VulkanDispatch::vkGetPhysicalDeviceQueueFamilyProperties2>(
++        out, "vkGetPhysicalDeviceQueueFamilyProperties2");
++    refuse_if_missing<&VulkanDispatch::vkGetPhysicalDeviceMemoryProperties2>(
++        out, "vkGetPhysicalDeviceMemoryProperties2");
++    refuse_if_missing<&VulkanDispatch::vkGetPhysicalDeviceSparseImageFormatProperties2>(
++        out, "vkGetPhysicalDeviceSparseImageFormatProperties2");
++    refuse_if_missing<&VulkanDispatch::vkGetPhysicalDeviceExternalBufferProperties>(
++        out, "vkGetPhysicalDeviceExternalBufferProperties");
++    refuse_if_missing<&VulkanDispatch::vkGetPhysicalDeviceExternalFenceProperties>(
++        out, "vkGetPhysicalDeviceExternalFenceProperties");
++    refuse_if_missing<&VulkanDispatch::vkGetPhysicalDeviceExternalSemaphoreProperties>(
++        out, "vkGetPhysicalDeviceExternalSemaphoreProperties");
++#endif
++#ifdef VK_KHR_surface
++    refuse_if_missing<&VulkanDispatch::vkDestroySurfaceKHR>(out, "vkDestroySurfaceKHR");
++#endif
++#ifdef VK_KHR_swapchain
++    refuse_if_missing<&VulkanDispatch::vkCreateSwapchainKHR>(out, "vkCreateSwapchainKHR");
++    refuse_if_missing<&VulkanDispatch::vkDestroySwapchainKHR>(out, "vkDestroySwapchainKHR");
++    refuse_if_missing<&VulkanDispatch::vkGetSwapchainImagesKHR>(out, "vkGetSwapchainImagesKHR");
++    refuse_if_missing<&VulkanDispatch::vkAcquireNextImageKHR>(out, "vkAcquireNextImageKHR");
++    refuse_if_missing<&VulkanDispatch::vkQueuePresentKHR>(out, "vkQueuePresentKHR");
++#endif
++#ifdef VK_KHR_xcb_surface
++    refuse_if_missing<&VulkanDispatch::vkCreateXcbSurfaceKHR>(out, "vkCreateXcbSurfaceKHR");
++    refuse_if_missing<&VulkanDispatch::vkGetPhysicalDeviceXcbPresentationSupportKHR>(
++        out, "vkGetPhysicalDeviceXcbPresentationSupportKHR");
++#endif
++#ifdef VK_KHR_win32_surface
++    refuse_if_missing<&VulkanDispatch::vkCreateWin32SurfaceKHR>(out, "vkCreateWin32SurfaceKHR");
++    refuse_if_missing<&VulkanDispatch::vkGetPhysicalDeviceWin32PresentationSupportKHR>(
++        out, "vkGetPhysicalDeviceWin32PresentationSupportKHR");
++#endif
++#ifdef VK_EXT_debug_report
++    refuse_if_missing<&VulkanDispatch::vkCreateDebugReportCallbackEXT>(
++        out, "vkCreateDebugReportCallbackEXT");
++    refuse_if_missing<&VulkanDispatch::vkDestroyDebugReportCallbackEXT>(
++        out, "vkDestroyDebugReportCallbackEXT");
++    refuse_if_missing<&VulkanDispatch::vkDebugReportMessageEXT>(out, "vkDebugReportMessageEXT");
++#endif
++#ifdef VK_EXT_debug_utils
++    refuse_if_missing<&VulkanDispatch::vkCreateDebugUtilsMessengerEXT>(
++        out, "vkCreateDebugUtilsMessengerEXT");
++    refuse_if_missing<&VulkanDispatch::vkDestroyDebugUtilsMessengerEXT>(
++        out, "vkDestroyDebugUtilsMessengerEXT");
++    refuse_if_missing<&VulkanDispatch::vkSubmitDebugUtilsMessageEXT>(
++        out, "vkSubmitDebugUtilsMessageEXT");
++#endif
++#ifdef VK_EXT_metal_surface
++    refuse_if_missing<&VulkanDispatch::vkCreateMetalSurfaceEXT>(out, "vkCreateMetalSurfaceEXT");
++#endif
++#ifdef VK_VERSION_1_0
++    refuse_if_missing<&VulkanDispatch::vkGetDeviceQueue>(out, "vkGetDeviceQueue");
++    refuse_if_missing<&VulkanDispatch::vkQueueSubmit>(out, "vkQueueSubmit");
++    refuse_if_missing<&VulkanDispatch::vkQueueWaitIdle>(out, "vkQueueWaitIdle");
++    refuse_if_missing<&VulkanDispatch::vkDeviceWaitIdle>(out, "vkDeviceWaitIdle");
++    refuse_if_missing<&VulkanDispatch::vkAllocateMemory>(out, "vkAllocateMemory");
++    refuse_if_missing<&VulkanDispatch::vkFreeMemory>(out, "vkFreeMemory");
++    refuse_if_missing<&VulkanDispatch::vkMapMemory>(out, "vkMapMemory");
++    refuse_if_missing<&VulkanDispatch::vkUnmapMemory>(out, "vkUnmapMemory");
++    refuse_if_missing<&VulkanDispatch::vkFlushMappedMemoryRanges>(out, "vkFlushMappedMemoryRanges");
++    refuse_if_missing<&VulkanDispatch::vkInvalidateMappedMemoryRanges>(
++        out, "vkInvalidateMappedMemoryRanges");
++    refuse_if_missing<&VulkanDispatch::vkGetDeviceMemoryCommitment>(
++        out, "vkGetDeviceMemoryCommitment");
++    refuse_if_missing<&VulkanDispatch::vkBindBufferMemory>(out, "vkBindBufferMemory");
++    refuse_if_missing<&VulkanDispatch::vkBindImageMemory>(out, "vkBindImageMemory");
++    refuse_if_missing<&VulkanDispatch::vkGetBufferMemoryRequirements>(
++        out, "vkGetBufferMemoryRequirements");
++    refuse_if_missing<&VulkanDispatch::vkGetImageMemoryRequirements>(
++        out, "vkGetImageMemoryRequirements");
++    refuse_if_missing<&VulkanDispatch::vkGetImageSparseMemoryRequirements>(
++        out, "vkGetImageSparseMemoryRequirements");
++    refuse_if_missing<&VulkanDispatch::vkQueueBindSparse>(out, "vkQueueBindSparse");
++    refuse_if_missing<&VulkanDispatch::vkCreateFence>(out, "vkCreateFence");
++    refuse_if_missing<&VulkanDispatch::vkDestroyFence>(out, "vkDestroyFence");
++    refuse_if_missing<&VulkanDispatch::vkResetFences>(out, "vkResetFences");
++    refuse_if_missing<&VulkanDispatch::vkGetFenceStatus>(out, "vkGetFenceStatus");
++    refuse_if_missing<&VulkanDispatch::vkWaitForFences>(out, "vkWaitForFences");
++    refuse_if_missing<&VulkanDispatch::vkCreateSemaphore>(out, "vkCreateSemaphore");
++    refuse_if_missing<&VulkanDispatch::vkDestroySemaphore>(out, "vkDestroySemaphore");
++    refuse_if_missing<&VulkanDispatch::vkCreateEvent>(out, "vkCreateEvent");
++    refuse_if_missing<&VulkanDispatch::vkDestroyEvent>(out, "vkDestroyEvent");
++    refuse_if_missing<&VulkanDispatch::vkGetEventStatus>(out, "vkGetEventStatus");
++    refuse_if_missing<&VulkanDispatch::vkSetEvent>(out, "vkSetEvent");
++    refuse_if_missing<&VulkanDispatch::vkResetEvent>(out, "vkResetEvent");
++    refuse_if_missing<&VulkanDispatch::vkCreateQueryPool>(out, "vkCreateQueryPool");
++    refuse_if_missing<&VulkanDispatch::vkDestroyQueryPool>(out, "vkDestroyQueryPool");
++    refuse_if_missing<&VulkanDispatch::vkGetQueryPoolResults>(out, "vkGetQueryPoolResults");
++    refuse_if_missing<&VulkanDispatch::vkCreateBuffer>(out, "vkCreateBuffer");
++    refuse_if_missing<&VulkanDispatch::vkDestroyBuffer>(out, "vkDestroyBuffer");
++    refuse_if_missing<&VulkanDispatch::vkCreateBufferView>(out, "vkCreateBufferView");
++    refuse_if_missing<&VulkanDispatch::vkDestroyBufferView>(out, "vkDestroyBufferView");
++    refuse_if_missing<&VulkanDispatch::vkCreateImage>(out, "vkCreateImage");
++    refuse_if_missing<&VulkanDispatch::vkDestroyImage>(out, "vkDestroyImage");
++    refuse_if_missing<&VulkanDispatch::vkGetImageSubresourceLayout>(
++        out, "vkGetImageSubresourceLayout");
++    refuse_if_missing<&VulkanDispatch::vkCreateImageView>(out, "vkCreateImageView");
++    refuse_if_missing<&VulkanDispatch::vkDestroyImageView>(out, "vkDestroyImageView");
++    refuse_if_missing<&VulkanDispatch::vkCreateShaderModule>(out, "vkCreateShaderModule");
++    refuse_if_missing<&VulkanDispatch::vkDestroyShaderModule>(out, "vkDestroyShaderModule");
++    refuse_if_missing<&VulkanDispatch::vkCreatePipelineCache>(out, "vkCreatePipelineCache");
++    refuse_if_missing<&VulkanDispatch::vkDestroyPipelineCache>(out, "vkDestroyPipelineCache");
++    refuse_if_missing<&VulkanDispatch::vkGetPipelineCacheData>(out, "vkGetPipelineCacheData");
++    refuse_if_missing<&VulkanDispatch::vkMergePipelineCaches>(out, "vkMergePipelineCaches");
++    refuse_if_missing<&VulkanDispatch::vkCreateGraphicsPipelines>(out, "vkCreateGraphicsPipelines");
++    refuse_if_missing<&VulkanDispatch::vkCreateComputePipelines>(out, "vkCreateComputePipelines");
++    refuse_if_missing<&VulkanDispatch::vkDestroyPipeline>(out, "vkDestroyPipeline");
++    refuse_if_missing<&VulkanDispatch::vkCreatePipelineLayout>(out, "vkCreatePipelineLayout");
++    refuse_if_missing<&VulkanDispatch::vkDestroyPipelineLayout>(out, "vkDestroyPipelineLayout");
++    refuse_if_missing<&VulkanDispatch::vkCreateSampler>(out, "vkCreateSampler");
++    refuse_if_missing<&VulkanDispatch::vkDestroySampler>(out, "vkDestroySampler");
++    refuse_if_missing<&VulkanDispatch::vkCreateDescriptorSetLayout>(
++        out, "vkCreateDescriptorSetLayout");
++    refuse_if_missing<&VulkanDispatch::vkDestroyDescriptorSetLayout>(
++        out, "vkDestroyDescriptorSetLayout");
++    refuse_if_missing<&VulkanDispatch::vkCreateDescriptorPool>(out, "vkCreateDescriptorPool");
++    refuse_if_missing<&VulkanDispatch::vkDestroyDescriptorPool>(out, "vkDestroyDescriptorPool");
++    refuse_if_missing<&VulkanDispatch::vkResetDescriptorPool>(out, "vkResetDescriptorPool");
++    refuse_if_missing<&VulkanDispatch::vkAllocateDescriptorSets>(out, "vkAllocateDescriptorSets");
++    refuse_if_missing<&VulkanDispatch::vkFreeDescriptorSets>(out, "vkFreeDescriptorSets");
++    refuse_if_missing<&VulkanDispatch::vkUpdateDescriptorSets>(out, "vkUpdateDescriptorSets");
++    refuse_if_missing<&VulkanDispatch::vkCreateFramebuffer>(out, "vkCreateFramebuffer");
++    refuse_if_missing<&VulkanDispatch::vkDestroyFramebuffer>(out, "vkDestroyFramebuffer");
++    refuse_if_missing<&VulkanDispatch::vkCreateRenderPass>(out, "vkCreateRenderPass");
++    refuse_if_missing<&VulkanDispatch::vkDestroyRenderPass>(out, "vkDestroyRenderPass");
++    refuse_if_missing<&VulkanDispatch::vkGetRenderAreaGranularity>(
++        out, "vkGetRenderAreaGranularity");
++    refuse_if_missing<&VulkanDispatch::vkCreateCommandPool>(out, "vkCreateCommandPool");
++    refuse_if_missing<&VulkanDispatch::vkDestroyCommandPool>(out, "vkDestroyCommandPool");
++    refuse_if_missing<&VulkanDispatch::vkResetCommandPool>(out, "vkResetCommandPool");
++    refuse_if_missing<&VulkanDispatch::vkAllocateCommandBuffers>(out, "vkAllocateCommandBuffers");
++    refuse_if_missing<&VulkanDispatch::vkFreeCommandBuffers>(out, "vkFreeCommandBuffers");
++    refuse_if_missing<&VulkanDispatch::vkBeginCommandBuffer>(out, "vkBeginCommandBuffer");
++    refuse_if_missing<&VulkanDispatch::vkEndCommandBuffer>(out, "vkEndCommandBuffer");
++    refuse_if_missing<&VulkanDispatch::vkResetCommandBuffer>(out, "vkResetCommandBuffer");
++    refuse_if_missing<&VulkanDispatch::vkCmdBindPipeline>(out, "vkCmdBindPipeline");
++    refuse_if_missing<&VulkanDispatch::vkCmdSetViewport>(out, "vkCmdSetViewport");
++    refuse_if_missing<&VulkanDispatch::vkCmdSetScissor>(out, "vkCmdSetScissor");
++    refuse_if_missing<&VulkanDispatch::vkCmdSetLineWidth>(out, "vkCmdSetLineWidth");
++    refuse_if_missing<&VulkanDispatch::vkCmdSetDepthBias>(out, "vkCmdSetDepthBias");
++    refuse_if_missing<&VulkanDispatch::vkCmdSetBlendConstants>(out, "vkCmdSetBlendConstants");
++    refuse_if_missing<&VulkanDispatch::vkCmdSetDepthBounds>(out, "vkCmdSetDepthBounds");
++    refuse_if_missing<&VulkanDispatch::vkCmdSetStencilCompareMask>(
++        out, "vkCmdSetStencilCompareMask");
++    refuse_if_missing<&VulkanDispatch::vkCmdSetStencilWriteMask>(out, "vkCmdSetStencilWriteMask");
++    refuse_if_missing<&VulkanDispatch::vkCmdSetStencilReference>(out, "vkCmdSetStencilReference");
++    refuse_if_missing<&VulkanDispatch::vkCmdBindDescriptorSets>(out, "vkCmdBindDescriptorSets");
++    refuse_if_missing<&VulkanDispatch::vkCmdBindIndexBuffer>(out, "vkCmdBindIndexBuffer");
++    refuse_if_missing<&VulkanDispatch::vkCmdBindVertexBuffers>(out, "vkCmdBindVertexBuffers");
++    refuse_if_missing<&VulkanDispatch::vkCmdDraw>(out, "vkCmdDraw");
++    refuse_if_missing<&VulkanDispatch::vkCmdDrawIndexed>(out, "vkCmdDrawIndexed");
++    refuse_if_missing<&VulkanDispatch::vkCmdDrawIndirect>(out, "vkCmdDrawIndirect");
++    refuse_if_missing<&VulkanDispatch::vkCmdDrawIndexedIndirect>(out, "vkCmdDrawIndexedIndirect");
++    refuse_if_missing<&VulkanDispatch::vkCmdDispatch>(out, "vkCmdDispatch");
++    refuse_if_missing<&VulkanDispatch::vkCmdDispatchIndirect>(out, "vkCmdDispatchIndirect");
++    refuse_if_missing<&VulkanDispatch::vkCmdCopyBuffer>(out, "vkCmdCopyBuffer");
++    refuse_if_missing<&VulkanDispatch::vkCmdCopyImage>(out, "vkCmdCopyImage");
++    refuse_if_missing<&VulkanDispatch::vkCmdBlitImage>(out, "vkCmdBlitImage");
++    refuse_if_missing<&VulkanDispatch::vkCmdCopyBufferToImage>(out, "vkCmdCopyBufferToImage");
++    refuse_if_missing<&VulkanDispatch::vkCmdCopyImageToBuffer>(out, "vkCmdCopyImageToBuffer");
++    refuse_if_missing<&VulkanDispatch::vkCmdUpdateBuffer>(out, "vkCmdUpdateBuffer");
++    refuse_if_missing<&VulkanDispatch::vkCmdFillBuffer>(out, "vkCmdFillBuffer");
++    refuse_if_missing<&VulkanDispatch::vkCmdClearColorImage>(out, "vkCmdClearColorImage");
++    refuse_if_missing<&VulkanDispatch::vkCmdClearDepthStencilImage>(
++        out, "vkCmdClearDepthStencilImage");
++    refuse_if_missing<&VulkanDispatch::vkCmdClearAttachments>(out, "vkCmdClearAttachments");
++    refuse_if_missing<&VulkanDispatch::vkCmdResolveImage>(out, "vkCmdResolveImage");
++    refuse_if_missing<&VulkanDispatch::vkCmdSetEvent>(out, "vkCmdSetEvent");
++    refuse_if_missing<&VulkanDispatch::vkCmdResetEvent>(out, "vkCmdResetEvent");
++    refuse_if_missing<&VulkanDispatch::vkCmdWaitEvents>(out, "vkCmdWaitEvents");
++    refuse_if_missing<&VulkanDispatch::vkCmdPipelineBarrier>(out, "vkCmdPipelineBarrier");
++    refuse_if_missing<&VulkanDispatch::vkCmdBeginQuery>(out, "vkCmdBeginQuery");
++    refuse_if_missing<&VulkanDispatch::vkCmdEndQuery>(out, "vkCmdEndQuery");
++    refuse_if_missing<&VulkanDispatch::vkCmdResetQueryPool>(out, "vkCmdResetQueryPool");
++    refuse_if_missing<&VulkanDispatch::vkCmdWriteTimestamp>(out, "vkCmdWriteTimestamp");
++    refuse_if_missing<&VulkanDispatch::vkCmdCopyQueryPoolResults>(out, "vkCmdCopyQueryPoolResults");
++    refuse_if_missing<&VulkanDispatch::vkCmdPushConstants>(out, "vkCmdPushConstants");
++    refuse_if_missing<&VulkanDispatch::vkCmdBeginRenderPass>(out, "vkCmdBeginRenderPass");
++    refuse_if_missing<&VulkanDispatch::vkCmdNextSubpass>(out, "vkCmdNextSubpass");
++    refuse_if_missing<&VulkanDispatch::vkCmdEndRenderPass>(out, "vkCmdEndRenderPass");
++    refuse_if_missing<&VulkanDispatch::vkCmdExecuteCommands>(out, "vkCmdExecuteCommands");
++#endif
++#ifdef VK_VERSION_1_1
++    refuse_if_missing<&VulkanDispatch::vkBindBufferMemory2>(out, "vkBindBufferMemory2");
++    refuse_if_missing<&VulkanDispatch::vkBindImageMemory2>(out, "vkBindImageMemory2");
++    refuse_if_missing<&VulkanDispatch::vkGetDeviceGroupPeerMemoryFeatures>(
++        out, "vkGetDeviceGroupPeerMemoryFeatures");
++    refuse_if_missing<&VulkanDispatch::vkCmdSetDeviceMask>(out, "vkCmdSetDeviceMask");
++    refuse_if_missing<&VulkanDispatch::vkCmdDispatchBase>(out, "vkCmdDispatchBase");
++    refuse_if_missing<&VulkanDispatch::vkGetImageMemoryRequirements2>(
++        out, "vkGetImageMemoryRequirements2");
++    refuse_if_missing<&VulkanDispatch::vkGetBufferMemoryRequirements2>(
++        out, "vkGetBufferMemoryRequirements2");
++    refuse_if_missing<&VulkanDispatch::vkGetImageSparseMemoryRequirements2>(
++        out, "vkGetImageSparseMemoryRequirements2");
++    refuse_if_missing<&VulkanDispatch::vkTrimCommandPool>(out, "vkTrimCommandPool");
++    refuse_if_missing<&VulkanDispatch::vkGetDeviceQueue2>(out, "vkGetDeviceQueue2");
++    refuse_if_missing<&VulkanDispatch::vkCreateSamplerYcbcrConversion>(
++        out, "vkCreateSamplerYcbcrConversion");
++    refuse_if_missing<&VulkanDispatch::vkDestroySamplerYcbcrConversion>(
++        out, "vkDestroySamplerYcbcrConversion");
++    refuse_if_missing<&VulkanDispatch::vkCreateDescriptorUpdateTemplate>(
++        out, "vkCreateDescriptorUpdateTemplate");
++    refuse_if_missing<&VulkanDispatch::vkDestroyDescriptorUpdateTemplate>(
++        out, "vkDestroyDescriptorUpdateTemplate");
++    refuse_if_missing<&VulkanDispatch::vkUpdateDescriptorSetWithTemplate>(
++        out, "vkUpdateDescriptorSetWithTemplate");
++    refuse_if_missing<&VulkanDispatch::vkGetDescriptorSetLayoutSupport>(
++        out, "vkGetDescriptorSetLayoutSupport");
++#endif
++#ifdef VK_VERSION_1_2
++    refuse_if_missing<&VulkanDispatch::vkCmdDrawIndirectCount>(out, "vkCmdDrawIndirectCount");
++    refuse_if_missing<&VulkanDispatch::vkCmdDrawIndexedIndirectCount>(
++        out, "vkCmdDrawIndexedIndirectCount");
++    refuse_if_missing<&VulkanDispatch::vkCreateRenderPass2>(out, "vkCreateRenderPass2");
++    refuse_if_missing<&VulkanDispatch::vkCmdBeginRenderPass2>(out, "vkCmdBeginRenderPass2");
++    refuse_if_missing<&VulkanDispatch::vkCmdNextSubpass2>(out, "vkCmdNextSubpass2");
++    refuse_if_missing<&VulkanDispatch::vkCmdEndRenderPass2>(out, "vkCmdEndRenderPass2");
++    refuse_if_missing<&VulkanDispatch::vkResetQueryPool>(out, "vkResetQueryPool");
++    refuse_if_missing<&VulkanDispatch::vkGetSemaphoreCounterValue>(
++        out, "vkGetSemaphoreCounterValue");
++    refuse_if_missing<&VulkanDispatch::vkWaitSemaphores>(out, "vkWaitSemaphores");
++    refuse_if_missing<&VulkanDispatch::vkSignalSemaphore>(out, "vkSignalSemaphore");
++    refuse_if_missing<&VulkanDispatch::vkGetBufferDeviceAddress>(out, "vkGetBufferDeviceAddress");
++    refuse_if_missing<&VulkanDispatch::vkGetBufferOpaqueCaptureAddress>(
++        out, "vkGetBufferOpaqueCaptureAddress");
++    refuse_if_missing<&VulkanDispatch::vkGetDeviceMemoryOpaqueCaptureAddress>(
++        out, "vkGetDeviceMemoryOpaqueCaptureAddress");
++#endif
++#ifdef VK_VERSION_1_3
++    refuse_if_missing<&VulkanDispatch::vkGetPhysicalDeviceToolProperties>(
++        out, "vkGetPhysicalDeviceToolProperties");
++    refuse_if_missing<&VulkanDispatch::vkCreatePrivateDataSlot>(out, "vkCreatePrivateDataSlot");
++    refuse_if_missing<&VulkanDispatch::vkDestroyPrivateDataSlot>(out, "vkDestroyPrivateDataSlot");
++    refuse_if_missing<&VulkanDispatch::vkSetPrivateData>(out, "vkSetPrivateData");
++    refuse_if_missing<&VulkanDispatch::vkGetPrivateData>(out, "vkGetPrivateData");
++    refuse_if_missing<&VulkanDispatch::vkCmdSetEvent2>(out, "vkCmdSetEvent2");
++    refuse_if_missing<&VulkanDispatch::vkCmdResetEvent2>(out, "vkCmdResetEvent2");
++    refuse_if_missing<&VulkanDispatch::vkCmdWaitEvents2>(out, "vkCmdWaitEvents2");
++    refuse_if_missing<&VulkanDispatch::vkCmdPipelineBarrier2>(out, "vkCmdPipelineBarrier2");
++    refuse_if_missing<&VulkanDispatch::vkCmdWriteTimestamp2>(out, "vkCmdWriteTimestamp2");
++    refuse_if_missing<&VulkanDispatch::vkQueueSubmit2>(out, "vkQueueSubmit2");
++    refuse_if_missing<&VulkanDispatch::vkCmdCopyBuffer2>(out, "vkCmdCopyBuffer2");
++    refuse_if_missing<&VulkanDispatch::vkCmdCopyImage2>(out, "vkCmdCopyImage2");
++    refuse_if_missing<&VulkanDispatch::vkCmdCopyBufferToImage2>(out, "vkCmdCopyBufferToImage2");
++    refuse_if_missing<&VulkanDispatch::vkCmdCopyImageToBuffer2>(out, "vkCmdCopyImageToBuffer2");
++    refuse_if_missing<&VulkanDispatch::vkCmdBlitImage2>(out, "vkCmdBlitImage2");
++    refuse_if_missing<&VulkanDispatch::vkCmdResolveImage2>(out, "vkCmdResolveImage2");
++    refuse_if_missing<&VulkanDispatch::vkCmdBeginRendering>(out, "vkCmdBeginRendering");
++    refuse_if_missing<&VulkanDispatch::vkCmdEndRendering>(out, "vkCmdEndRendering");
++    refuse_if_missing<&VulkanDispatch::vkCmdSetCullMode>(out, "vkCmdSetCullMode");
++    refuse_if_missing<&VulkanDispatch::vkCmdSetFrontFace>(out, "vkCmdSetFrontFace");
++    refuse_if_missing<&VulkanDispatch::vkCmdSetPrimitiveTopology>(out, "vkCmdSetPrimitiveTopology");
++    refuse_if_missing<&VulkanDispatch::vkCmdSetViewportWithCount>(out, "vkCmdSetViewportWithCount");
++    refuse_if_missing<&VulkanDispatch::vkCmdSetScissorWithCount>(out, "vkCmdSetScissorWithCount");
++    refuse_if_missing<&VulkanDispatch::vkCmdBindVertexBuffers2>(out, "vkCmdBindVertexBuffers2");
++    refuse_if_missing<&VulkanDispatch::vkCmdSetDepthTestEnable>(out, "vkCmdSetDepthTestEnable");
++    refuse_if_missing<&VulkanDispatch::vkCmdSetDepthWriteEnable>(out, "vkCmdSetDepthWriteEnable");
++    refuse_if_missing<&VulkanDispatch::vkCmdSetDepthCompareOp>(out, "vkCmdSetDepthCompareOp");
++    refuse_if_missing<&VulkanDispatch::vkCmdSetDepthBoundsTestEnable>(
++        out, "vkCmdSetDepthBoundsTestEnable");
++    refuse_if_missing<&VulkanDispatch::vkCmdSetStencilTestEnable>(out, "vkCmdSetStencilTestEnable");
++    refuse_if_missing<&VulkanDispatch::vkCmdSetStencilOp>(out, "vkCmdSetStencilOp");
++    refuse_if_missing<&VulkanDispatch::vkCmdSetRasterizerDiscardEnable>(
++        out, "vkCmdSetRasterizerDiscardEnable");
++    refuse_if_missing<&VulkanDispatch::vkCmdSetDepthBiasEnable>(out, "vkCmdSetDepthBiasEnable");
++    refuse_if_missing<&VulkanDispatch::vkCmdSetPrimitiveRestartEnable>(
++        out, "vkCmdSetPrimitiveRestartEnable");
++    refuse_if_missing<&VulkanDispatch::vkGetDeviceBufferMemoryRequirements>(
++        out, "vkGetDeviceBufferMemoryRequirements");
++    refuse_if_missing<&VulkanDispatch::vkGetDeviceImageMemoryRequirements>(
++        out, "vkGetDeviceImageMemoryRequirements");
++    refuse_if_missing<&VulkanDispatch::vkGetDeviceImageSparseMemoryRequirements>(
++        out, "vkGetDeviceImageSparseMemoryRequirements");
++#endif
++#ifdef VK_KHR_surface
++    refuse_if_missing<&VulkanDispatch::vkGetPhysicalDeviceSurfaceSupportKHR>(
++        out, "vkGetPhysicalDeviceSurfaceSupportKHR");
++    refuse_if_missing<&VulkanDispatch::vkGetPhysicalDeviceSurfaceCapabilitiesKHR>(
++        out, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
++    refuse_if_missing<&VulkanDispatch::vkGetPhysicalDeviceSurfaceFormatsKHR>(
++        out, "vkGetPhysicalDeviceSurfaceFormatsKHR");
++    refuse_if_missing<&VulkanDispatch::vkGetPhysicalDeviceSurfacePresentModesKHR>(
++        out, "vkGetPhysicalDeviceSurfacePresentModesKHR");
++#endif
++#ifdef VK_KHR_swapchain
++    refuse_if_missing<&VulkanDispatch::vkGetDeviceGroupPresentCapabilitiesKHR>(
++        out, "vkGetDeviceGroupPresentCapabilitiesKHR");
++    refuse_if_missing<&VulkanDispatch::vkGetDeviceGroupSurfacePresentModesKHR>(
++        out, "vkGetDeviceGroupSurfacePresentModesKHR");
++    refuse_if_missing<&VulkanDispatch::vkGetPhysicalDevicePresentRectanglesKHR>(
++        out, "vkGetPhysicalDevicePresentRectanglesKHR");
++    refuse_if_missing<&VulkanDispatch::vkAcquireNextImage2KHR>(out, "vkAcquireNextImage2KHR");
++#endif
++#ifdef VK_KHR_dynamic_rendering
++    refuse_if_missing<&VulkanDispatch::vkCmdBeginRenderingKHR>(out, "vkCmdBeginRenderingKHR");
++    refuse_if_missing<&VulkanDispatch::vkCmdEndRenderingKHR>(out, "vkCmdEndRenderingKHR");
++#endif
++#ifdef VK_KHR_get_physical_device_properties2
++    refuse_if_missing<&VulkanDispatch::vkGetPhysicalDeviceFeatures2KHR>(
++        out, "vkGetPhysicalDeviceFeatures2KHR");
++    refuse_if_missing<&VulkanDispatch::vkGetPhysicalDeviceProperties2KHR>(
++        out, "vkGetPhysicalDeviceProperties2KHR");
++    refuse_if_missing<&VulkanDispatch::vkGetPhysicalDeviceFormatProperties2KHR>(
++        out, "vkGetPhysicalDeviceFormatProperties2KHR");
++    refuse_if_missing<&VulkanDispatch::vkGetPhysicalDeviceImageFormatProperties2KHR>(
++        out, "vkGetPhysicalDeviceImageFormatProperties2KHR");
++    refuse_if_missing<&VulkanDispatch::vkGetPhysicalDeviceQueueFamilyProperties2KHR>(
++        out, "vkGetPhysicalDeviceQueueFamilyProperties2KHR");
++    refuse_if_missing<&VulkanDispatch::vkGetPhysicalDeviceMemoryProperties2KHR>(
++        out, "vkGetPhysicalDeviceMemoryProperties2KHR");
++    refuse_if_missing<&VulkanDispatch::vkGetPhysicalDeviceSparseImageFormatProperties2KHR>(
++        out, "vkGetPhysicalDeviceSparseImageFormatProperties2KHR");
++#endif
++#ifdef VK_KHR_maintenance1
++    refuse_if_missing<&VulkanDispatch::vkTrimCommandPoolKHR>(out, "vkTrimCommandPoolKHR");
++#endif
++#ifdef VK_KHR_external_memory_capabilities
++    refuse_if_missing<&VulkanDispatch::vkGetPhysicalDeviceExternalBufferPropertiesKHR>(
++        out, "vkGetPhysicalDeviceExternalBufferPropertiesKHR");
++#endif
++#ifdef VK_KHR_external_memory_win32
++    refuse_if_missing<&VulkanDispatch::vkGetMemoryWin32HandleKHR>(out, "vkGetMemoryWin32HandleKHR");
++    refuse_if_missing<&VulkanDispatch::vkGetMemoryWin32HandlePropertiesKHR>(
++        out, "vkGetMemoryWin32HandlePropertiesKHR");
++#endif
++#ifdef VK_KHR_external_memory_fd
++    refuse_if_missing<&VulkanDispatch::vkGetMemoryFdKHR>(out, "vkGetMemoryFdKHR");
++    refuse_if_missing<&VulkanDispatch::vkGetMemoryFdPropertiesKHR>(
++        out, "vkGetMemoryFdPropertiesKHR");
++#endif
++#ifdef VK_KHR_external_semaphore_capabilities
++    refuse_if_missing<&VulkanDispatch::vkGetPhysicalDeviceExternalSemaphorePropertiesKHR>(
++        out, "vkGetPhysicalDeviceExternalSemaphorePropertiesKHR");
++#endif
++#ifdef VK_KHR_external_semaphore_win32
++    refuse_if_missing<&VulkanDispatch::vkImportSemaphoreWin32HandleKHR>(
++        out, "vkImportSemaphoreWin32HandleKHR");
++    refuse_if_missing<&VulkanDispatch::vkGetSemaphoreWin32HandleKHR>(
++        out, "vkGetSemaphoreWin32HandleKHR");
++#endif
++#ifdef VK_KHR_external_semaphore_fd
++    refuse_if_missing<&VulkanDispatch::vkImportSemaphoreFdKHR>(out, "vkImportSemaphoreFdKHR");
++    refuse_if_missing<&VulkanDispatch::vkGetSemaphoreFdKHR>(out, "vkGetSemaphoreFdKHR");
++#endif
++#ifdef VK_KHR_descriptor_update_template
++    refuse_if_missing<&VulkanDispatch::vkCreateDescriptorUpdateTemplateKHR>(
++        out, "vkCreateDescriptorUpdateTemplateKHR");
++    refuse_if_missing<&VulkanDispatch::vkDestroyDescriptorUpdateTemplateKHR>(
++        out, "vkDestroyDescriptorUpdateTemplateKHR");
++    refuse_if_missing<&VulkanDispatch::vkUpdateDescriptorSetWithTemplateKHR>(
++        out, "vkUpdateDescriptorSetWithTemplateKHR");
++#endif
++#ifdef VK_KHR_create_renderpass2
++    refuse_if_missing<&VulkanDispatch::vkCreateRenderPass2KHR>(out, "vkCreateRenderPass2KHR");
++    refuse_if_missing<&VulkanDispatch::vkCmdBeginRenderPass2KHR>(out, "vkCmdBeginRenderPass2KHR");
++    refuse_if_missing<&VulkanDispatch::vkCmdNextSubpass2KHR>(out, "vkCmdNextSubpass2KHR");
++    refuse_if_missing<&VulkanDispatch::vkCmdEndRenderPass2KHR>(out, "vkCmdEndRenderPass2KHR");
++#endif
++#ifdef VK_KHR_external_fence_capabilities
++    refuse_if_missing<&VulkanDispatch::vkGetPhysicalDeviceExternalFencePropertiesKHR>(
++        out, "vkGetPhysicalDeviceExternalFencePropertiesKHR");
++#endif
++#ifdef VK_KHR_external_fence_fd
++    refuse_if_missing<&VulkanDispatch::vkImportFenceFdKHR>(out, "vkImportFenceFdKHR");
++    refuse_if_missing<&VulkanDispatch::vkGetFenceFdKHR>(out, "vkGetFenceFdKHR");
++#endif
++#ifdef VK_KHR_get_memory_requirements2
++    refuse_if_missing<&VulkanDispatch::vkGetImageMemoryRequirements2KHR>(
++        out, "vkGetImageMemoryRequirements2KHR");
++    refuse_if_missing<&VulkanDispatch::vkGetBufferMemoryRequirements2KHR>(
++        out, "vkGetBufferMemoryRequirements2KHR");
++    refuse_if_missing<&VulkanDispatch::vkGetImageSparseMemoryRequirements2KHR>(
++        out, "vkGetImageSparseMemoryRequirements2KHR");
++#endif
++#ifdef VK_KHR_sampler_ycbcr_conversion
++    refuse_if_missing<&VulkanDispatch::vkCreateSamplerYcbcrConversionKHR>(
++        out, "vkCreateSamplerYcbcrConversionKHR");
++    refuse_if_missing<&VulkanDispatch::vkDestroySamplerYcbcrConversionKHR>(
++        out, "vkDestroySamplerYcbcrConversionKHR");
++#endif
++#ifdef VK_KHR_bind_memory2
++    refuse_if_missing<&VulkanDispatch::vkBindBufferMemory2KHR>(out, "vkBindBufferMemory2KHR");
++    refuse_if_missing<&VulkanDispatch::vkBindImageMemory2KHR>(out, "vkBindImageMemory2KHR");
++#endif
++#ifdef VK_KHR_maintenance3
++    refuse_if_missing<&VulkanDispatch::vkGetDescriptorSetLayoutSupportKHR>(
++        out, "vkGetDescriptorSetLayoutSupportKHR");
++#endif
++#ifdef VK_KHR_buffer_device_address
++    refuse_if_missing<&VulkanDispatch::vkGetBufferDeviceAddressKHR>(
++        out, "vkGetBufferDeviceAddressKHR");
++    refuse_if_missing<&VulkanDispatch::vkGetBufferOpaqueCaptureAddressKHR>(
++        out, "vkGetBufferOpaqueCaptureAddressKHR");
++    refuse_if_missing<&VulkanDispatch::vkGetDeviceMemoryOpaqueCaptureAddressKHR>(
++        out, "vkGetDeviceMemoryOpaqueCaptureAddressKHR");
++#endif
++#ifdef VK_KHR_pipeline_executable_properties
++    refuse_if_missing<&VulkanDispatch::vkGetPipelineExecutablePropertiesKHR>(
++        out, "vkGetPipelineExecutablePropertiesKHR");
++    refuse_if_missing<&VulkanDispatch::vkGetPipelineExecutableStatisticsKHR>(
++        out, "vkGetPipelineExecutableStatisticsKHR");
++    refuse_if_missing<&VulkanDispatch::vkGetPipelineExecutableInternalRepresentationsKHR>(
++        out, "vkGetPipelineExecutableInternalRepresentationsKHR");
++#endif
++#ifdef VK_KHR_synchronization2
++    refuse_if_missing<&VulkanDispatch::vkCmdSetEvent2KHR>(out, "vkCmdSetEvent2KHR");
++    refuse_if_missing<&VulkanDispatch::vkCmdResetEvent2KHR>(out, "vkCmdResetEvent2KHR");
++    refuse_if_missing<&VulkanDispatch::vkCmdWaitEvents2KHR>(out, "vkCmdWaitEvents2KHR");
++    refuse_if_missing<&VulkanDispatch::vkCmdPipelineBarrier2KHR>(out, "vkCmdPipelineBarrier2KHR");
++    refuse_if_missing<&VulkanDispatch::vkCmdWriteTimestamp2KHR>(out, "vkCmdWriteTimestamp2KHR");
++    refuse_if_missing<&VulkanDispatch::vkQueueSubmit2KHR>(out, "vkQueueSubmit2KHR");
++    refuse_if_missing<&VulkanDispatch::vkCmdWriteBufferMarker2AMD>(
++        out, "vkCmdWriteBufferMarker2AMD");
++    refuse_if_missing<&VulkanDispatch::vkGetQueueCheckpointData2NV>(
++        out, "vkGetQueueCheckpointData2NV");
++#endif
++#ifdef VK_KHR_copy_commands2
++    refuse_if_missing<&VulkanDispatch::vkCmdCopyBuffer2KHR>(out, "vkCmdCopyBuffer2KHR");
++    refuse_if_missing<&VulkanDispatch::vkCmdCopyImage2KHR>(out, "vkCmdCopyImage2KHR");
++    refuse_if_missing<&VulkanDispatch::vkCmdCopyBufferToImage2KHR>(
++        out, "vkCmdCopyBufferToImage2KHR");
++    refuse_if_missing<&VulkanDispatch::vkCmdCopyImageToBuffer2KHR>(
++        out, "vkCmdCopyImageToBuffer2KHR");
++    refuse_if_missing<&VulkanDispatch::vkCmdBlitImage2KHR>(out, "vkCmdBlitImage2KHR");
++    refuse_if_missing<&VulkanDispatch::vkCmdResolveImage2KHR>(out, "vkCmdResolveImage2KHR");
++#endif
++#ifdef VK_KHR_maintenance4
++    refuse_if_missing<&VulkanDispatch::vkGetDeviceBufferMemoryRequirementsKHR>(
++        out, "vkGetDeviceBufferMemoryRequirementsKHR");
++    refuse_if_missing<&VulkanDispatch::vkGetDeviceImageMemoryRequirementsKHR>(
++        out, "vkGetDeviceImageMemoryRequirementsKHR");
++    refuse_if_missing<&VulkanDispatch::vkGetDeviceImageSparseMemoryRequirementsKHR>(
++        out, "vkGetDeviceImageSparseMemoryRequirementsKHR");
++#endif
++#ifdef VK_KHR_maintenance5
++    refuse_if_missing<&VulkanDispatch::vkCmdBindIndexBuffer2KHR>(out, "vkCmdBindIndexBuffer2KHR");
++    refuse_if_missing<&VulkanDispatch::vkGetRenderingAreaGranularityKHR>(
++        out, "vkGetRenderingAreaGranularityKHR");
++    refuse_if_missing<&VulkanDispatch::vkGetDeviceImageSubresourceLayoutKHR>(
++        out, "vkGetDeviceImageSubresourceLayoutKHR");
++    refuse_if_missing<&VulkanDispatch::vkGetImageSubresourceLayout2KHR>(
++        out, "vkGetImageSubresourceLayout2KHR");
++#endif
++#ifdef VK_KHR_line_rasterization
++    refuse_if_missing<&VulkanDispatch::vkCmdSetLineStippleKHR>(out, "vkCmdSetLineStippleKHR");
++#endif
++#ifdef VK_ANDROID_native_buffer
++    refuse_if_missing<&VulkanDispatch::vkGetSwapchainGrallocUsageANDROID>(
++        out, "vkGetSwapchainGrallocUsageANDROID");
++    refuse_if_missing<&VulkanDispatch::vkAcquireImageANDROID>(out, "vkAcquireImageANDROID");
++    refuse_if_missing<&VulkanDispatch::vkQueueSignalReleaseImageANDROID>(
++        out, "vkQueueSignalReleaseImageANDROID");
++    refuse_if_missing<&VulkanDispatch::vkGetSwapchainGrallocUsage2ANDROID>(
++        out, "vkGetSwapchainGrallocUsage2ANDROID");
++#endif
++#ifdef VK_EXT_transform_feedback
++    refuse_if_missing<&VulkanDispatch::vkCmdBindTransformFeedbackBuffersEXT>(
++        out, "vkCmdBindTransformFeedbackBuffersEXT");
++    refuse_if_missing<&VulkanDispatch::vkCmdBeginTransformFeedbackEXT>(
++        out, "vkCmdBeginTransformFeedbackEXT");
++    refuse_if_missing<&VulkanDispatch::vkCmdEndTransformFeedbackEXT>(
++        out, "vkCmdEndTransformFeedbackEXT");
++    refuse_if_missing<&VulkanDispatch::vkCmdBeginQueryIndexedEXT>(out, "vkCmdBeginQueryIndexedEXT");
++    refuse_if_missing<&VulkanDispatch::vkCmdEndQueryIndexedEXT>(out, "vkCmdEndQueryIndexedEXT");
++    refuse_if_missing<&VulkanDispatch::vkCmdDrawIndirectByteCountEXT>(
++        out, "vkCmdDrawIndirectByteCountEXT");
++#endif
++#ifdef VK_EXT_debug_utils
++    refuse_if_missing<&VulkanDispatch::vkSetDebugUtilsObjectNameEXT>(
++        out, "vkSetDebugUtilsObjectNameEXT");
++    refuse_if_missing<&VulkanDispatch::vkSetDebugUtilsObjectTagEXT>(
++        out, "vkSetDebugUtilsObjectTagEXT");
++    refuse_if_missing<&VulkanDispatch::vkQueueBeginDebugUtilsLabelEXT>(
++        out, "vkQueueBeginDebugUtilsLabelEXT");
++    refuse_if_missing<&VulkanDispatch::vkQueueEndDebugUtilsLabelEXT>(
++        out, "vkQueueEndDebugUtilsLabelEXT");
++    refuse_if_missing<&VulkanDispatch::vkQueueInsertDebugUtilsLabelEXT>(
++        out, "vkQueueInsertDebugUtilsLabelEXT");
++    refuse_if_missing<&VulkanDispatch::vkCmdBeginDebugUtilsLabelEXT>(
++        out, "vkCmdBeginDebugUtilsLabelEXT");
++    refuse_if_missing<&VulkanDispatch::vkCmdEndDebugUtilsLabelEXT>(
++        out, "vkCmdEndDebugUtilsLabelEXT");
++    refuse_if_missing<&VulkanDispatch::vkCmdInsertDebugUtilsLabelEXT>(
++        out, "vkCmdInsertDebugUtilsLabelEXT");
++#endif
++#ifdef VK_EXT_image_drm_format_modifier
++    refuse_if_missing<&VulkanDispatch::vkGetImageDrmFormatModifierPropertiesEXT>(
++        out, "vkGetImageDrmFormatModifierPropertiesEXT");
++#endif
++#ifdef VK_EXT_external_memory_host
++    refuse_if_missing<&VulkanDispatch::vkGetMemoryHostPointerPropertiesEXT>(
++        out, "vkGetMemoryHostPointerPropertiesEXT");
++#endif
++#ifdef VK_NV_device_diagnostic_checkpoints
++    refuse_if_missing<&VulkanDispatch::vkCmdSetCheckpointNV>(out, "vkCmdSetCheckpointNV");
++    refuse_if_missing<&VulkanDispatch::vkGetQueueCheckpointDataNV>(
++        out, "vkGetQueueCheckpointDataNV");
++#endif
++#ifdef VK_EXT_tooling_info
++    refuse_if_missing<&VulkanDispatch::vkGetPhysicalDeviceToolPropertiesEXT>(
++        out, "vkGetPhysicalDeviceToolPropertiesEXT");
++#endif
++#ifdef VK_EXT_line_rasterization
++    refuse_if_missing<&VulkanDispatch::vkCmdSetLineStippleEXT>(out, "vkCmdSetLineStippleEXT");
++#endif
++#ifdef VK_EXT_extended_dynamic_state
++    refuse_if_missing<&VulkanDispatch::vkCmdSetCullModeEXT>(out, "vkCmdSetCullModeEXT");
++    refuse_if_missing<&VulkanDispatch::vkCmdSetFrontFaceEXT>(out, "vkCmdSetFrontFaceEXT");
++    refuse_if_missing<&VulkanDispatch::vkCmdSetPrimitiveTopologyEXT>(
++        out, "vkCmdSetPrimitiveTopologyEXT");
++    refuse_if_missing<&VulkanDispatch::vkCmdSetViewportWithCountEXT>(
++        out, "vkCmdSetViewportWithCountEXT");
++    refuse_if_missing<&VulkanDispatch::vkCmdSetScissorWithCountEXT>(
++        out, "vkCmdSetScissorWithCountEXT");
++    refuse_if_missing<&VulkanDispatch::vkCmdBindVertexBuffers2EXT>(
++        out, "vkCmdBindVertexBuffers2EXT");
++    refuse_if_missing<&VulkanDispatch::vkCmdSetDepthTestEnableEXT>(
++        out, "vkCmdSetDepthTestEnableEXT");
++    refuse_if_missing<&VulkanDispatch::vkCmdSetDepthWriteEnableEXT>(
++        out, "vkCmdSetDepthWriteEnableEXT");
++    refuse_if_missing<&VulkanDispatch::vkCmdSetDepthCompareOpEXT>(out, "vkCmdSetDepthCompareOpEXT");
++    refuse_if_missing<&VulkanDispatch::vkCmdSetDepthBoundsTestEnableEXT>(
++        out, "vkCmdSetDepthBoundsTestEnableEXT");
++    refuse_if_missing<&VulkanDispatch::vkCmdSetStencilTestEnableEXT>(
++        out, "vkCmdSetStencilTestEnableEXT");
++    refuse_if_missing<&VulkanDispatch::vkCmdSetStencilOpEXT>(out, "vkCmdSetStencilOpEXT");
++#endif
++#ifdef VK_EXT_host_image_copy
++    refuse_if_missing<&VulkanDispatch::vkCopyMemoryToImageEXT>(out, "vkCopyMemoryToImageEXT");
++    refuse_if_missing<&VulkanDispatch::vkCopyImageToMemoryEXT>(out, "vkCopyImageToMemoryEXT");
++    refuse_if_missing<&VulkanDispatch::vkCopyImageToImageEXT>(out, "vkCopyImageToImageEXT");
++    refuse_if_missing<&VulkanDispatch::vkTransitionImageLayoutEXT>(
++        out, "vkTransitionImageLayoutEXT");
++    refuse_if_missing<&VulkanDispatch::vkGetImageSubresourceLayout2EXT>(
++        out, "vkGetImageSubresourceLayout2EXT");
++#endif
++#ifdef VK_EXT_swapchain_maintenance1
++    refuse_if_missing<&VulkanDispatch::vkReleaseSwapchainImagesEXT>(
++        out, "vkReleaseSwapchainImagesEXT");
++#endif
++#ifdef VK_EXT_private_data
++    refuse_if_missing<&VulkanDispatch::vkCreatePrivateDataSlotEXT>(
++        out, "vkCreatePrivateDataSlotEXT");
++    refuse_if_missing<&VulkanDispatch::vkDestroyPrivateDataSlotEXT>(
++        out, "vkDestroyPrivateDataSlotEXT");
++    refuse_if_missing<&VulkanDispatch::vkSetPrivateDataEXT>(out, "vkSetPrivateDataEXT");
++    refuse_if_missing<&VulkanDispatch::vkGetPrivateDataEXT>(out, "vkGetPrivateDataEXT");
++#endif
++#ifdef VK_EXT_metal_objects
++    refuse_if_missing<&VulkanDispatch::vkExportMetalObjectsEXT>(out, "vkExportMetalObjectsEXT");
++#endif
++#ifdef VK_EXT_extended_dynamic_state2
++    refuse_if_missing<&VulkanDispatch::vkCmdSetPatchControlPointsEXT>(
++        out, "vkCmdSetPatchControlPointsEXT");
++    refuse_if_missing<&VulkanDispatch::vkCmdSetRasterizerDiscardEnableEXT>(
++        out, "vkCmdSetRasterizerDiscardEnableEXT");
++    refuse_if_missing<&VulkanDispatch::vkCmdSetDepthBiasEnableEXT>(
++        out, "vkCmdSetDepthBiasEnableEXT");
++    refuse_if_missing<&VulkanDispatch::vkCmdSetLogicOpEXT>(out, "vkCmdSetLogicOpEXT");
++    refuse_if_missing<&VulkanDispatch::vkCmdSetPrimitiveRestartEnableEXT>(
++        out, "vkCmdSetPrimitiveRestartEnableEXT");
++#endif
++#ifdef VK_EXT_color_write_enable
++    refuse_if_missing<&VulkanDispatch::vkCmdSetColorWriteEnableEXT>(
++        out, "vkCmdSetColorWriteEnableEXT");
++#endif
++#ifdef VK_GOOGLE_gfxstream
++    refuse_if_missing<&VulkanDispatch::vkMapMemoryIntoAddressSpaceGOOGLE>(
++        out, "vkMapMemoryIntoAddressSpaceGOOGLE");
++    refuse_if_missing<&VulkanDispatch::vkUpdateDescriptorSetWithTemplateSizedGOOGLE>(
++        out, "vkUpdateDescriptorSetWithTemplateSizedGOOGLE");
++    refuse_if_missing<&VulkanDispatch::vkBeginCommandBufferAsyncGOOGLE>(
++        out, "vkBeginCommandBufferAsyncGOOGLE");
++    refuse_if_missing<&VulkanDispatch::vkEndCommandBufferAsyncGOOGLE>(
++        out, "vkEndCommandBufferAsyncGOOGLE");
++    refuse_if_missing<&VulkanDispatch::vkResetCommandBufferAsyncGOOGLE>(
++        out, "vkResetCommandBufferAsyncGOOGLE");
++    refuse_if_missing<&VulkanDispatch::vkCommandBufferHostSyncGOOGLE>(
++        out, "vkCommandBufferHostSyncGOOGLE");
++    refuse_if_missing<&VulkanDispatch::vkCreateImageWithRequirementsGOOGLE>(
++        out, "vkCreateImageWithRequirementsGOOGLE");
++    refuse_if_missing<&VulkanDispatch::vkCreateBufferWithRequirementsGOOGLE>(
++        out, "vkCreateBufferWithRequirementsGOOGLE");
++    refuse_if_missing<&VulkanDispatch::vkGetMemoryHostAddressInfoGOOGLE>(
++        out, "vkGetMemoryHostAddressInfoGOOGLE");
++    refuse_if_missing<&VulkanDispatch::vkFreeMemorySyncGOOGLE>(out, "vkFreeMemorySyncGOOGLE");
++    refuse_if_missing<&VulkanDispatch::vkQueueHostSyncGOOGLE>(out, "vkQueueHostSyncGOOGLE");
++    refuse_if_missing<&VulkanDispatch::vkQueueSubmitAsyncGOOGLE>(out, "vkQueueSubmitAsyncGOOGLE");
++    refuse_if_missing<&VulkanDispatch::vkQueueWaitIdleAsyncGOOGLE>(
++        out, "vkQueueWaitIdleAsyncGOOGLE");
++    refuse_if_missing<&VulkanDispatch::vkQueueBindSparseAsyncGOOGLE>(
++        out, "vkQueueBindSparseAsyncGOOGLE");
++    refuse_if_missing<&VulkanDispatch::vkGetLinearImageLayoutGOOGLE>(
++        out, "vkGetLinearImageLayoutGOOGLE");
++    refuse_if_missing<&VulkanDispatch::vkGetLinearImageLayout2GOOGLE>(
++        out, "vkGetLinearImageLayout2GOOGLE");
++    refuse_if_missing<&VulkanDispatch::vkQueueFlushCommandsGOOGLE>(
++        out, "vkQueueFlushCommandsGOOGLE");
++    refuse_if_missing<&VulkanDispatch::vkQueueCommitDescriptorSetUpdatesGOOGLE>(
++        out, "vkQueueCommitDescriptorSetUpdatesGOOGLE");
++    refuse_if_missing<&VulkanDispatch::vkCollectDescriptorPoolIdsGOOGLE>(
++        out, "vkCollectDescriptorPoolIdsGOOGLE");
++    refuse_if_missing<&VulkanDispatch::vkQueueSignalReleaseImageANDROIDAsyncGOOGLE>(
++        out, "vkQueueSignalReleaseImageANDROIDAsyncGOOGLE");
++    refuse_if_missing<&VulkanDispatch::vkQueueFlushCommandsFromAuxMemoryGOOGLE>(
++        out, "vkQueueFlushCommandsFromAuxMemoryGOOGLE");
++    refuse_if_missing<&VulkanDispatch::vkGetBlobGOOGLE>(out, "vkGetBlobGOOGLE");
++    refuse_if_missing<&VulkanDispatch::vkUpdateDescriptorSetWithTemplateSized2GOOGLE>(
++        out, "vkUpdateDescriptorSetWithTemplateSized2GOOGLE");
++    refuse_if_missing<&VulkanDispatch::vkQueueSubmitAsync2GOOGLE>(out, "vkQueueSubmitAsync2GOOGLE");
++    refuse_if_missing<&VulkanDispatch::vkGetSemaphoreGOOGLE>(out, "vkGetSemaphoreGOOGLE");
++#endif
++#ifdef VK_QNX_external_memory_screen_buffer
++    refuse_if_missing<&VulkanDispatch::vkGetScreenBufferPropertiesQNX>(
++        out, "vkGetScreenBufferPropertiesQNX");
++#endif
++#ifdef VK_EXT_external_memory_metal
++    refuse_if_missing<&VulkanDispatch::vkGetMemoryMetalHandleEXT>(out, "vkGetMemoryMetalHandleEXT");
++    refuse_if_missing<&VulkanDispatch::vkGetMemoryMetalHandlePropertiesEXT>(
++        out, "vkGetMemoryMetalHandlePropertiesEXT");
++#endif
++#ifdef VK_KHR_ray_tracing_pipeline
++    refuse_if_missing<&VulkanDispatch::vkCmdTraceRaysKHR>(out, "vkCmdTraceRaysKHR");
++    refuse_if_missing<&VulkanDispatch::vkCreateRayTracingPipelinesKHR>(
++        out, "vkCreateRayTracingPipelinesKHR");
++    refuse_if_missing<&VulkanDispatch::vkGetRayTracingCaptureReplayShaderGroupHandlesKHR>(
++        out, "vkGetRayTracingCaptureReplayShaderGroupHandlesKHR");
++    refuse_if_missing<&VulkanDispatch::vkCmdTraceRaysIndirectKHR>(out, "vkCmdTraceRaysIndirectKHR");
++    refuse_if_missing<&VulkanDispatch::vkGetRayTracingShaderGroupStackSizeKHR>(
++        out, "vkGetRayTracingShaderGroupStackSizeKHR");
++    refuse_if_missing<&VulkanDispatch::vkCmdSetRayTracingPipelineStackSizeKHR>(
++        out, "vkCmdSetRayTracingPipelineStackSizeKHR");
++#endif
++}
++
+ bool vulkan_dispatch_check_instance_VK_VERSION_1_0(const VulkanDispatch* vk)
+ 
+ {
+diff --git a/host/vulkan/cereal/common/goldfish_vk_dispatch.h b/host/vulkan/cereal/common/goldfish_vk_dispatch.h
+index 5aec47f..a8ba7cf 100644
+--- a/host/vulkan/cereal/common/goldfish_vk_dispatch.h
++++ b/host/vulkan/cereal/common/goldfish_vk_dispatch.h
+@@ -33,6 +33,9 @@
+ #pragma once
+ #include <vulkan/vulkan.h>
+ 
++#include <atomic>
++#include <type_traits>
++
+ #include "goldfish_vk_private_defs.h"
+ #include "vk_android_native_buffer_gfxstream.h"
+ #include "vulkan_gfxstream.h"
+@@ -577,5 +580,48 @@ struct VulkanDispatch {
+ #endif
+ };
+ 
++// What takes the place of a function that a driver lacks. The guest decides which calls it sends,
++// whatever the host offered it, so one of them may be for such a function. The call alone fails,
++// with an error where it answers one, and the renderer goes on.
++using MissingFunctionSay = void (*)(const char* name);
++inline std::atomic<MissingFunctionSay> missing_function_say{nullptr};
++
++template <auto Entry, typename Function = decltype(Entry)>
++struct MissingFunction;
++
++template <auto Entry, typename Result, typename... Arguments>
++struct MissingFunction<Entry, Result(VKAPI_PTR* VulkanDispatch::*)(Arguments...)> {
++    // Taken by the first call, which says it.
++    static inline std::atomic<const char*> name{nullptr};
++
++    static VKAPI_ATTR Result VKAPI_CALL refuse(Arguments...) {
++        const char* first = name.exchange(nullptr);
++        const MissingFunctionSay say = missing_function_say.load();
++        if (first && say) say(first);
++        if constexpr (std::is_same_v<Result, VkResult>) {
++            return VK_ERROR_EXTENSION_NOT_PRESENT;
++        } else if constexpr (!std::is_void_v<Result>) {
++            return Result{};
++        }
++    }
++};
++
++template <auto Entry>
++void refuse_if_missing(VulkanDispatch* table, const char* name) {
++    if (table->*Entry) return;
++    MissingFunction<Entry>::name.store(name);
++    table->*Entry = &MissingFunction<Entry>::refuse;
++}
++
++// Whether the driver has the function, also in a table where refuse_missing_functions() ran.
++template <auto Entry>
++bool driver_has(const VulkanDispatch* table) {
++    return table->*Entry && table->*Entry != &MissingFunction<Entry>::refuse;
++}
++
++// Gives every entry of the table that is empty a function that refuses the call. |say| is told the
++// name of each that is called, once for each time a table without it was filled.
++void refuse_missing_functions(VulkanDispatch* table, MissingFunctionSay say);
++
+ }  // namespace vk
+ }  // namespace gfxstream

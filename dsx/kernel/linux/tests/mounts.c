@@ -42,10 +42,11 @@ typedef unsigned int half;
 #define NEW_PROCESSES 0x20000000	/* CLONE_NEWPID */
 #define SIGCHLD 17
 #define PAGE 4096
+#define SECTOR 512
 
 #if defined(__x86_64__)
 
-enum { READ = 0, WRITE = 1, CLOSE = 3, IOCTL = 16, CLONE = 56, WAIT = 61, FSYNC = 74, MOUNT = 165, UMOUNT = 166, REBOOT = 169,
+enum { READ = 0, WRITE = 1, CLOSE = 3, LSEEK = 8, IOCTL = 16, CLONE = 56, WAIT = 61, FSYNC = 74, MOUNT = 165, UMOUNT = 166, REBOOT = 169,
        EXIT_ALL = 231, OPENAT = 257, MKDIRAT = 258, MKNODAT = 259 };
 
 static long call(long number, long a, long b, long c, long d, long e)
@@ -70,7 +71,7 @@ __asm__(
 
 #elif defined(__aarch64__)
 
-enum { IOCTL = 29, MKNODAT = 33, MKDIRAT = 34, UMOUNT = 39, MOUNT = 40, OPENAT = 56, CLOSE = 57,
+enum { IOCTL = 29, MKNODAT = 33, MKDIRAT = 34, UMOUNT = 39, MOUNT = 40, OPENAT = 56, CLOSE = 57, LSEEK = 62,
        READ = 63, WRITE = 64, FSYNC = 82, EXIT_ALL = 94, REBOOT = 142, CLONE = 220, WAIT = 260 };
 
 static long call(long number, long a, long b, long c, long d, long e)
@@ -269,6 +270,20 @@ static void node_of(const char *path, const char *number)
 	must(call(MKNODAT, AT_CWD, (long)path, DISK, (long)(part[0] << 8 | part[1]), 0), path);
 }
 
+/* The number that the file `path` of /sys has. */
+static word number_in(const char *path)
+{
+	long file = must(open_file(path, 0), path), length;
+	word number = 0, at;
+	char text[16];
+
+	length = must(call(READ, file, (long)text, sizeof(text), 0, 0), path);
+	call(CLOSE, file, 0, 0, 0, 0);
+	for (at = 0; at < (word)length && text[at] != '\n'; at++)
+		number = number * 10 + (word)(text[at] - '0');
+	return number;
+}
+
 static void disks_come_and_go(void)
 {
 	static char page[PAGE] __attribute__((aligned(PAGE)));
@@ -314,6 +329,30 @@ static void disks_come_and_go(void)
 	for (at = 0; at < PAGE; at++)
 		must(page[at] == (char)at ? 0 : -1, "what was written before the disk went");
 	call(CLOSE, file, 0, 0, 0, 0);
+
+	/* Somebody else's, which has sectors of 512 bytes, and is written and read in them. */
+	must(tell(ADD, "attach other=shared/later.img"), "somebody else's disk");
+	node_of("/dev/mounts-other", "/sys/block/other/dev");
+	must(number_in("/sys/block/other/queue/logical_block_size") == SECTOR ? 0 : -1, "its sectors");
+	file = must(open_file("/dev/mounts-other", READ_WRITE), "somebody else's disk to write");
+	must(call(LSEEK, file, SECTOR, 0, 0, 0) == SECTOR ? 0 : -1, "its second sector");
+	for (at = 0; at < SECTOR; at++)
+		page[at] = (char)(at + 7);
+	must(call(WRITE, file, (long)page, SECTOR, 0, 0) == SECTOR ? 0 : -1, "a sector to write");
+	call(CLOSE, file, 0, 0, 0, 0);
+	must(tell(REMOVE, "other"), "somebody else's disk, to remove");
+	must(tell(ADD, "attach-read other=shared/later.img"), "the same to be read");
+	node_of("/dev/mounts-read", "/sys/block/other/dev");
+	file = must(open_file("/dev/mounts-read", 0), "somebody else's disk to read");
+	must(call(READ, file, (long)page, PAGE, 0, 0) == PAGE ? 0 : -1, "its first sectors");
+	for (at = 0; at < PAGE; at++) {
+		char wanted = at / SECTOR == 1 ? (char)(at + 7) : (char)at;
+
+		must(page[at] == wanted ? 0 : -1, "what is beside a sector that was written");
+	}
+	call(CLOSE, file, 0, 0, 0, 0);
+	must(tell(REMOVE, "other"), "the disk that was read, to remove");
+	say("mounts: a disk of somebody else's has its own sectors\n");
 
 	/* The root of a system in the guest is no one to ask. */
 	child = must(call(CLONE, NEW_PROCESSES | SIGCHLD, 0, 0, 0, 0), "a program in a PID namespace");

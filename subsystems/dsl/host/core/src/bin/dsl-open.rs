@@ -18,7 +18,8 @@ use std::process::ExitCode;
 
 use dsl_host_core::features;
 use dsl_host_core::integration::opener::{self, Asked};
-use dsl_host_core::notice;
+use dsl_host_core::notices;
+use dsx_window::notice;
 
 #[cfg(target_os = "macos")]
 #[path = "../../../platform/macos/integration/bundle.rs"]
@@ -28,7 +29,7 @@ fn main() -> ExitCode {
     let words: Vec<_> = std::env::args_os().skip(1).collect();
     if let Some((word, rest)) = words.split_first() {
         if word == notice::WORD {
-            return notice::run(rest);
+            return notice::run(rest, &notices::own());
         }
     }
     // The host's scheduler runs this one, as it has no window.

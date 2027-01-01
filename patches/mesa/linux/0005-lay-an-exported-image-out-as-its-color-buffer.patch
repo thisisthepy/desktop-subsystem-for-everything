@@ -1,0 +1,66 @@
+Subject: Lay an exported image out as its ColorBuffer
+
+A swapchain's image was linear, for the one modifier there is, on the memory of a ColorBuffer that the
+host's GPU lays out as it likes, so what the app drew was read in another layout. The host already makes
+an image for a hardware buffer as it made the ColorBuffer: this asks for that. The question for the row
+pitch goes to an image without planes of memory, which has the color aspect.
+
+diff --git a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+index 44951bb..51a60b1 100644
+--- a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
++++ b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+@@ -4444,6 +4444,12 @@ VkResult ResourceTracker::on_vkAllocateMemory(void* context, VkResult input_resu
+ 
+     bool shouldPassThroughDedicatedAllocInfo =
+         !exportAllocateInfoPtr && !importBufferCollectionInfoPtr && !importVmoInfoPtr;
++#if defined(DSX_HOSTED_GUEST)
++    // What the guest exports is a ColorBuffer's memory that the host imports. The host uses the image
++    // only where that memory is dedicated to the ColorBuffer's own, as the driver then asks.
++    shouldPassThroughDedicatedAllocInfo |= exportAllocateInfoPtr && dedicatedAllocInfoPtr &&
++                                           dedicatedAllocInfoPtr->image != VK_NULL_HANDLE;
++#endif
+ 
+     const VkPhysicalDeviceMemoryProperties& physicalDeviceMemoryProps =
+         getPhysicalDeviceMemoryProperties(context, device, VK_NULL_HANDLE);
+@@ -5437,6 +5443,17 @@ VkResult ResourceTracker::on_vkCreateImage(void* context, VkResult, VkDevice dev
+             vk_find_struct_const(pCreateInfo, IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
+         const VkImageDrmFormatModifierListCreateInfoEXT* drmFmtModList =
+             vk_find_struct_const(pCreateInfo, IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT);
++#if defined(DSX_HOSTED_GUEST)
++        // The image is bound to a ColorBuffer's memory, which the host's GPU lays out as it likes and
++        // no program of the guest reads. The host makes an image for a hardware buffer as it made the
++        // ColorBuffer, so this one is asked for as that: a linear one would read the memory in
++        // another layout.
++        (void)drmFmtMod;
++        (void)drmFmtModList;
++        localCreateInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
++        localExtImgCi.handleTypes =
++            VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
++#else
+         if (drmFmtMod || drmFmtModList) {
+             if (getHostDeviceExtensionIndex(VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME) !=
+                 -1) {
+@@ -5465,6 +5482,7 @@ VkResult ResourceTracker::on_vkCreateImage(void* context, VkResult, VkDevice dev
+                 }
+             }
+         }
++#endif
+ 
+         isDmaBufImage = true;
+     }
+@@ -6621,8 +6639,15 @@ void ResourceTracker::on_vkGetImageSubresourceLayout(void* context, VkDevice dev
+     auto it = info_VkImage.find(image);
+     if (it == info_VkImage.end()) return;
+     const auto& info = it->second;
++    VkImageSubresource peerSubresource;
+     if (info.linearPeerImage) {
+         targetImage = info.linearPeerImage;
++        // It has no planes of memory: that is a word for an image of a modifier.
++        peerSubresource = *pSubresource;
++        if (peerSubresource.aspectMask == VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT) {
++            peerSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
++        }
++        pSubresource = &peerSubresource;
+     }
+ #endif
+     enc->vkGetImageSubresourceLayout(device, targetImage, pSubresource, pLayout,

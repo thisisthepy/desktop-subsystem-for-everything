@@ -5,9 +5,20 @@
  * Four tasks for each processor want one lock, and hold it long enough at times that the others sleep.
  * Meanwhile a task on each of some processors takes and lets go of it without a pause, until all the
  * others had it as often as they are to: had one of those to wait for ever, the test would not end.
- * It says how often a waiter was passed by at most.
+ * It says how often a waiter was passed by at most, from before it asked for the lock. The limit that
+ * asm/change_queue.h names begins later, when the waiter has a place: what came while it still waited awake, and
+ * while an interrupt or the host kept it from asking, is counted here too. A waiter that the host stops then is
+ * passed by for as long as that lasts, which says little by itself. So it also says how long the longest wait was
+ * and how often that one was passed by, how many waits took more than a millisecond, and for how long a processor
+ * stood still at most that waited for nothing: a wait can last that long whatever a lock does.
  *
- * Then what a lock costs that nobody else wants, beside the generic one, in the same loop.
+ * Then what a lock costs that nobody else wants, beside the generic one, in the same loop and without what a test
+ * kernel looks at beside a lock (hosted_test_one(), hosted_test_lists()).
+ *
+ * xfr33_a_lock_that_is_free_can_be_had_by_who_only_tries
+ *
+ * Whatever a lock's word says of others that wait, who tries it has it where nobody else does, and a count beside it
+ * is changed without it. That says nothing more once nobody waits.
  *
  * xfr33_who_sleeps_for_a_lock_of_tasks_finds_who_has_it
  *
@@ -37,15 +48,27 @@ static DEFINE_SPINLOCK(one);
 static DEFINE_RWLOCK(many);
 static unsigned long turns, first, second;
 static int inside;
+/* Of the waits for the first lock, changed by who has it. */
+static u64 longest;
+static unsigned long longest_passed, slow;
+/* The longest time between two looks at the clock of a processor that did nothing else. */
+static atomic64_t stood = ATOMIC64_INIT(0);
 static atomic_t wrongs = ATOMIC_INIT(0), left = ATOMIC_INIT(0), most = ATOMIC_INIT(0);
 static DECLARE_COMPLETION(done);
 
 static void take_turn(bool waits)
 {
-	unsigned long before = READ_ONCE(turns), passed;
+	unsigned long before, passed;
+	u64 began, took;
 	int seen;
 
+	/* Another task of the processor may run for long otherwise before this one asks. */
+	preempt_disable();
+	began = ktime_get_ns();
+	before = READ_ONCE(turns);
 	spin_lock(&one);
+	took = ktime_get_ns() - began;
+	preempt_enable();
 	if (inside++)
 		atomic_inc(&wrongs);
 	passed = turns++ - before;
@@ -53,6 +76,12 @@ static void take_turn(bool waits)
 		seen = atomic_read(&most);
 		while (passed > seen && !atomic_try_cmpxchg(&most, &seen, passed))
 			;
+		if (took > NSEC_PER_MSEC)
+			slow++;
+		if (took > longest) {
+			longest = took;
+			longest_passed = passed;
+		}
 		if (!(turns % 64))
 			udelay(200);
 	}
@@ -61,6 +90,25 @@ static void take_turn(bool waits)
 		atomic_inc(&wrongs);
 	inside--;
 	spin_unlock(&one);
+}
+
+/* Looks at the clock for a while, and at nothing else. */
+static void stands(void)
+{
+	u64 began, last, now, gap = 0;
+	s64 seen;
+
+	preempt_disable();
+	began = last = ktime_get_ns();
+	do {
+		now = ktime_get_ns();
+		gap = max(gap, now - last);
+		last = now;
+	} while (now - began < 50 * NSEC_PER_USEC);
+	preempt_enable();
+	seen = atomic64_read(&stood);
+	while ((s64)gap > seen && !atomic64_try_cmpxchg(&stood, &seen, gap))
+		;
 }
 
 static int waits(void *unused)
@@ -76,6 +124,7 @@ static int waits(void *unused)
 				udelay(100);
 			second++;
 			write_unlock(&many);
+			stands();
 		} else {
 			read_lock(&many);
 			if (READ_ONCE(first) != READ_ONCE(second))
@@ -107,8 +156,8 @@ static void __init cost(void)
 	preempt_disable();
 	began = ktime_get_ns();
 	for (i = 0; i < PAIRS; i++) {
-		arch_spin_lock(&own);
-		arch_spin_unlock(&own);
+		hosted_lock_take(hosted_lock_word(&own), hosted_lock_me);
+		hosted_lock_let_go(hosted_lock_word(&own), hosted_lock_me);
 	}
 	ours = ktime_get_ns() - began;
 	began = ktime_get_ns();
@@ -120,6 +169,39 @@ static void __init cost(void)
 	preempt_enable();
 	pr_info("hosted_locks: a lock nobody else wants takes %llu ps, the generic one %llu ps\n",
 		ours / (PAIRS / 1000), theirs / (PAIRS / 1000));
+}
+
+static const char *__init tries(void)
+{
+	static const u32 marks[] = {
+		0, HOSTED_LOCK_SLEEPS, HOSTED_LOCK_SLEEPS | HOSTED_LOCK_AWAKE,
+		HOSTED_LOCK_SLEEPS | HOSTED_LOCK_COUNTS | 3 << HOSTED_LOCK_NEXT,
+		HOSTED_LOCK_SLEEPS | HOSTED_LOCK_AWAKE | HOSTED_LOCK_COUNTS |
+			(HOSTED_LOCK_PASSES - 1) << HOSTED_LOCK_NEXT,
+	};
+	const char *wrong = NULL;
+	unsigned int at, turn;
+
+	preempt_disable();
+	for (at = 0; at < ARRAY_SIZE(marks) && !wrong; at++) {
+		arch_spinlock_t lock = __ARCH_SPIN_LOCK_UNLOCKED;
+
+		atomic_set(&lock.val, marks[at]);
+		if (!arch_spin_value_unlocked(lock))
+			wrong = "a lock that nobody has is taken for one that somebody has";
+		for (turn = 0; turn <= HOSTED_LOCK_PASSES && !wrong; turn++) {
+			if (!arch_spin_trylock(&lock))
+				wrong = "who only tries does not get a lock that nobody has";
+			else if (arch_spin_trylock(&lock) || arch_spin_value_unlocked(lock))
+				wrong = "a lock was had twice";
+			else
+				arch_spin_unlock(&lock);
+		}
+		if (!wrong && atomic_read(&lock.val))
+			wrong = "a lock says that others wait, and nobody does";
+	}
+	preempt_enable();
+	return wrong;
 }
 
 static DEFINE_MUTEX(only);
@@ -242,6 +324,129 @@ static bool __init finds_the_holder(void)
 	return found && !current->thread.sleeps_for;
 }
 
+#ifdef HOSTED_OWNER_LOOKS
+/*
+ * nfr4_who_waits_awake_for_a_holder_gives_up_after_a_while
+ *
+ * Whoever only looks at a processor finds it running each time, and who does nothing but wait for it does
+ * so until it has looked long enough, and then again from the start.
+ *
+ * The processor looked at is the test's own: what another one does meanwhile would count for it.
+ */
+static bool __init gives_up(void)
+{
+	unsigned int looks, times;
+	bool only_looks = true, waits = true;
+	unsigned long flags;
+	int cpu;
+
+	/* An interrupt may look for itself. */
+	local_irq_save(flags);
+	cpu = raw_smp_processor_id();
+	cpu_relax();
+	cpu_relax();
+	for (looks = 0; looks < 2 * HOSTED_OWNER_LOOKS; looks++)
+		only_looks &= !vcpu_is_preempted(cpu);
+	cpu_relax();
+	cpu_relax();
+	for (times = 0; times < 2; times++) {
+		for (looks = 1; !vcpu_is_preempted(cpu) && looks < 4 * HOSTED_OWNER_LOOKS; looks++)
+			cpu_relax();
+		waits &= looks == HOSTED_OWNER_LOOKS;
+		cpu_relax();
+	}
+	local_irq_restore(flags);
+	return only_looks && waits;
+}
+
+/*
+ * nfr4_who_stands_in_a_row_waits_awake_while_the_one_before_does
+ *
+ * Another processor waits awake itself. Who waits behind it does so for as long as that one does, and no longer.
+ *
+ * The host may keep the other one from running at any time, and the kernel may have it run another task: to give up is
+ * right then. So nothing here goes by how long anything takes. The other one counts how often it looked, and this one
+ * reads that around each wait: it may not give up where the other one looked in between, and has to where it did not.
+ */
+static int looks_on(void *unused)
+{
+	while (!kthread_should_stop()) {
+		/* It never waits for this one: nobody but this task looks at it. */
+		(void)vcpu_is_preempted(raw_smp_processor_id());
+		cpu_relax();
+		cond_resched();
+	}
+	return 0;
+}
+
+static const char *__init waits_in_a_row(void)
+{
+	unsigned int cpu, looks, before, after_first, before_last, after, stayed = 0;
+	const char *wrong = NULL;
+	struct task_struct *other;
+	unsigned long flags;
+	bool gives_up;
+
+	/* The test may have only one processor: there is no row then. */
+	cpu = cpumask_any_but(cpu_online_mask, raw_smp_processor_id());
+	if (cpu >= nr_cpu_ids)
+		return NULL;
+	other = kthread_create_on_cpu(looks_on, NULL, cpu, "hosted_looks/%u");
+	if (IS_ERR(other))
+		return "no task to wait behind";
+	wake_up_process(other);
+	/* Until it was seen to look in the middle of a wait, however long it takes to run. */
+	while (!wrong && stayed < 16) {
+		cond_resched();
+		local_irq_save(flags);
+		/* This task may have come to that processor itself. */
+		if (raw_smp_processor_id() == cpu) {
+			local_irq_restore(flags);
+			schedule_timeout_uninterruptible(1);
+			continue;
+		}
+		/* More than one pause: a wait begins. */
+		cpu_relax();
+		cpu_relax();
+		before = hosted_test_looks(cpu);
+		gives_up = vcpu_is_preempted(cpu);
+		after_first = hosted_test_looks(cpu);
+		for (looks = 1; looks < HOSTED_OWNER_LOOKS - 1 && !gives_up; looks++) {
+			cpu_relax();
+			gives_up = vcpu_is_preempted(cpu);
+		}
+		if (gives_up) {
+			local_irq_restore(flags);
+			wrong = "who waits behind another gives up before it looked long enough";
+			break;
+		}
+		before_last = hosted_test_looks(cpu);
+		cpu_relax();
+		gives_up = vcpu_is_preempted(cpu);
+		after = hosted_test_looks(cpu);
+		local_irq_restore(flags);
+		if (gives_up && after_first != before_last)
+			wrong = "who waits behind one that waits awake goes to sleep all the same";
+		else if (!gives_up && before == after)
+			wrong = "who waits behind one that does nothing does not go to sleep";
+		else if (!gives_up)
+			stayed++;
+	}
+	kthread_stop(other);
+	return wrong;
+}
+#else
+static bool __init gives_up(void)
+{
+	return true;
+}
+
+static const char *__init waits_in_a_row(void)
+{
+	return NULL;
+}
+#endif
+
 static int __init lock_wait_test(void)
 {
 	bool found = finds_the_holder();
@@ -282,7 +487,15 @@ static int __init lock_wait_test(void)
 		wrong = "a lock that nobody has or waits for is not free";
 	else if (!found)
 		wrong = "who slept for a lock of tasks did not find who has it";
+	else if (tries())
+		wrong = tries();
+	else if (!gives_up())
+		wrong = "who waits awake for a holder gives up at once, or never";
+	else
+		wrong = waits_in_a_row();
 	cost();
+	pr_info("hosted_locks: the longest wait took %llu ns and was passed by %lu times, and %lu waits took more than 1 ms; a processor that waited for nothing stood still for %llu ns at most\n",
+		longest, longest_passed, slow, (u64)atomic64_read(&stood));
 	pr_info("hosted_locks: %s: %s; %lu turns, and a waiter was passed by %d times at most\n",
 		wrong ? "FAILED" : "PASSED", wrong ?: "each had its turns", turns,
 		atomic_read(&most));

@@ -38,6 +38,12 @@ use std::process::Child;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+/// Linux has a call for it (`MADV_PAGEOUT`), which moves pages to swap and does nothing on the many
+/// computers that have none.
+pub(crate) fn put_own_away(_goes_on: &dyn Fn() -> bool) -> Result<(u64, bool)> {
+    Err(ErrorKind::Unsupported.into())
+}
+
 /// Says the memory that the process handed over, once it did.
 pub type Gives = Box<dyn Fn() -> Option<OwnedFd> + Send + Sync>;
 

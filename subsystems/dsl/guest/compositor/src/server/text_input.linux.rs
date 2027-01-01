@@ -3,9 +3,10 @@
 //! and there is none: the host's is used.
 //!
 //! An app that does not speak the protocol (an X11 app, or an old one) is typed to: what the
-//! host's input method committed goes to it as presses of keys that no keyboard has.
+//! host's input method composes and commits goes to it as presses of keys that no keyboard has. A
+//! syllable that changes while it is composed is deleted and typed anew, so the user sees it grow.
 
-use dsl_windows_protocol::types::envelope::Body;
+use dsx_guest_windows::types::envelope::Body;
 use dsx_protocol::control::{
     ImeCommit, ImeComposition, ImeCursor, ImeDeleteSurrounding, ImeEditor, ImeInputKind,
 };
@@ -22,7 +23,13 @@ use smithay::utils::{Logical, Rectangle};
 
 use super::State;
 use crate::keymap::typed;
-use crate::text::{byte_of, Surrounding};
+use crate::text::{byte_of, retyped, Surrounding};
+
+/// The key that deletes the character before the cursor, as evdev numbers it.
+const BACKSPACE: u32 = 14;
+
+/// How high a line of text is taken to be, in units, in an app that does not say.
+const LINE: f64 = 20.0;
 
 /// What an app says of its text field, all at once with its commit.
 #[derive(Debug, Clone, Default)]
@@ -50,6 +57,8 @@ pub struct TextInputs {
     /// What the host was last told, so it hears only what is new.
     told: Option<ImeEditor>,
     told_cursor: Option<ImeCursor>,
+    /// What was typed of a composition that goes on, in an app that takes only keys.
+    composed: String,
 }
 
 pub fn global(display: &DisplayHandle) -> GlobalId {
@@ -105,13 +114,14 @@ impl State {
             }
         }
         self.text.focus = surface;
+        self.text.composed.clear();
         self.text.told = None;
         self.text.told_cursor = None;
         self.tell_field();
     }
 
     /// Tells the host what field has the focus and what is in it.
-    fn tell_field(&mut self) {
+    pub(super) fn tell_field(&mut self) {
         let Some(id) = self.input.focus else {
             return;
         };
@@ -121,11 +131,15 @@ impl State {
             ..Default::default()
         };
         let mut cursor = None;
+        let mut says_no_place = false;
         let focused = self.text.focus.is_some();
         match self.text_of_focus() {
             // It cannot say whether it takes text, so the host's input method may be used in
             // it at any time.
-            None if focused => editor.kind = ImeInputKind::Text as i32,
+            None if focused => {
+                editor.kind = ImeInputKind::Text as i32;
+                says_no_place = true;
+            }
             None => {}
             Some(input) if input.now.enabled => {
                 editor.kind = input.now.kind as i32;
@@ -140,6 +154,23 @@ impl State {
         if self.text.told.as_ref() != Some(&editor) {
             self.text.told = Some(editor.clone());
             self.tell(Body::ImeEditor(editor));
+        }
+        if says_no_place {
+            // Where the user pressed last is the best that is known of where the text goes.
+            if let (Some((x, y)), Some(window)) = (self.pressed_at(id), self.windows.get(&id)) {
+                let half = LINE / 2.0 * window.scale;
+                let at = super::windows::rect(
+                    x as i32,
+                    (y - half) as i32,
+                    x as i32 + 1,
+                    (y + half) as i32,
+                );
+                self.tell_place(ImeCursor {
+                    task_id: id,
+                    cursor: Some(at),
+                });
+            }
+            return;
         }
         let Some(cursor) = cursor else { return };
         let Some((place, scale)) = self.place_of_focus(id) else {
@@ -157,6 +188,10 @@ impl State {
                 pixels(top + cursor.size.h),
             )),
         };
+        self.tell_place(told);
+    }
+
+    fn tell_place(&mut self, told: ImeCursor) {
         if self.text.told_cursor.as_ref() != Some(&told) {
             self.text.told_cursor = Some(told);
             self.tell(Body::ImeCursor(told));
@@ -179,15 +214,22 @@ impl State {
             place = (place.0 + loc.x, place.1 + loc.y);
             at = window.parent;
         }
-        let own = self.geometry(self.window_of(focus)?)?.loc;
+        // From the corner of what the host shows of the window.
+        let own = self.geometry(self.window_of(focus)?)?.loc + self.around(id);
         Some(((place.0 - own.x, place.1 - own.y), scale))
     }
 
     pub fn ime_composition(&mut self, composition: ImeComposition) {
-        let Some(input) = self.text_of_focus().filter(|input| input.now.enabled) else {
-            // The host shows the composition itself where the app cannot.
+        let Some(input) = self.text_of_focus() else {
+            if self.text.focus.is_some() {
+                self.retype(&composition.text);
+                self.text.composed = composition.text;
+            }
             return;
         };
+        if !input.now.enabled {
+            return;
+        }
         if composition.text.is_empty() {
             if std::mem::take(&mut input.composing) {
                 input.object.preedit_string(None, 0, 0);
@@ -211,7 +253,19 @@ impl State {
             input.object.done(input.commits);
             return;
         }
-        for part in typed(&commit.text) {
+        self.retype(&commit.text);
+        self.text.composed.clear();
+    }
+
+    /// Has the app show `text` where it has what was typed of the composition so far.
+    fn retype(&mut self, text: &str) {
+        let shown = std::mem::take(&mut self.text.composed);
+        let (gone, new) = retyped(&shown, text);
+        for _ in 0..gone {
+            self.press(BACKSPACE, true);
+            self.press(BACKSPACE, false);
+        }
+        for part in typed(new) {
             if !part.spare.is_empty() {
                 self.use_keymap(&part.spare);
             }

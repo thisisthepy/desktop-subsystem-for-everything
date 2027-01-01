@@ -1,0 +1,152 @@
+Subject: Build the driver for a guest whose kernel is a program of the host
+
+The driver of a distribution of Linux reaches the renderer by the devices of the guest's kernel, as
+Android's does, and there is no virtio-gpu. What is written for that is in hosted/, which the build
+puts there: the buffers programs share, and the windows of X11. The files the patches in ../guest
+change are compiled as they are in the tree, not made anew.
+
+diff --git a/src/gfxstream/guest/connection-manager/meson.build b/src/gfxstream/guest/connection-manager/meson.build
+index 54eeff4..c718cdf 100644
+--- a/src/gfxstream/guest/connection-manager/meson.build
++++ b/src/gfxstream/guest/connection-manager/meson.build
+@@ -14,8 +14,8 @@ libconnection_manager = static_library(
+    'connection_manager',
+    files_libconnection_manager,
+    cpp_args: gfxstream_guest_args,
+-   include_directories: [inc_connection_manager, inc_guest_iostream,
+-                         inc_guest_iostream, inc_goldfish_address_space,
++   include_directories: [inc_hosted, inc_connection_manager, inc_guest_iostream,
++                         inc_goldfish_address_space,
+                          inc_platform_virtgpu, inc_src, inc_aemu],
+    link_with: [lib_goldfish_address_space, libplatform_virtgpu],
+    dependencies: dep_libdrm
+diff --git a/src/gfxstream/guest/meson.build b/src/gfxstream/guest/meson.build
+index e09cbf4..a759cdb 100644
+--- a/src/gfxstream/guest/meson.build
++++ b/src/gfxstream/guest/meson.build
+@@ -23,6 +23,8 @@ else
+ endif
+ # Include the gfxstream private VkStructureType definitions
+ gfxstream_guest_args += '-DVK_GFXSTREAM_STRUCTURE_TYPE_EXT'
++# The guest's kernel is a program of the host, which the driver reaches by the kernel's devices.
++gfxstream_guest_args += '-DDSX_HOSTED_GUEST'
+ 
+ #===============#
+ # Dependencies  #
+@@ -44,6 +46,7 @@ inc_vulkan_enc = include_directories('vulkan_enc')
+ #================#
+ # Subdirectories #
+ #================#
++subdir('hosted')
+ subdir('iostream')
+ subdir('platform')
+ subdir('GoldfishAddressSpace')
+diff --git a/src/gfxstream/guest/platform/VirtGpu.cpp b/src/gfxstream/guest/platform/VirtGpu.cpp
+index 930bfc6..4ab725a 100644
+--- a/src/gfxstream/guest/platform/VirtGpu.cpp
++++ b/src/gfxstream/guest/platform/VirtGpu.cpp
+@@ -16,7 +16,17 @@ static VirtGpuDevice* sDevice = nullptr;
+ 
+ }  // namespace
+ 
++#if defined(DSX_HOSTED_GUEST)
++// Where the guest's kernel is a program of the host there is no virtio-gpu, and the buffers
++// programs share are named otherwise (hosted/hosted_device.cpp).
++VirtGpuDevice* hostedCreateVirtGpuDevice(enum VirtGpuCapset capset);
++#endif
++
+ VirtGpuDevice* createPlatformVirtGpuDevice(enum VirtGpuCapset capset, int32_t descriptor) {
++#if defined(DSX_HOSTED_GUEST)
++    (void)descriptor;
++    return hostedCreateVirtGpuDevice(capset);
++#endif
+     if (getenv("VIRTGPU_KUMQUAT")) {
+         return kumquatCreateVirtGpuDevice(capset, descriptor);
+     } else {
+diff --git a/src/gfxstream/guest/vulkan/gfxstream_vk_device.cpp b/src/gfxstream/guest/vulkan/gfxstream_vk_device.cpp
+index 13ed109..b179e81 100644
+--- a/src/gfxstream/guest/vulkan/gfxstream_vk_device.cpp
++++ b/src/gfxstream/guest/vulkan/gfxstream_vk_device.cpp
+@@ -22,6 +22,7 @@
+ #include "util/perf/cpu_trace.h"
+ #include "vk_sync_dummy.h"
+ #include "vk_util.h"
++#include "x11_windows.h"
+ 
+ uint32_t gNoRenderControlEnc = 0;
+ 
+@@ -146,6 +147,9 @@ static const char* const kMesaOnlyInstanceExtension[] = {
+ #if defined(GFXSTREAM_VK_WAYLAND)
+     VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME,
+ #endif
++    // A window of X11 is shown as a Wayland surface over it (hosted/x11_windows.cpp).
++    "VK_KHR_xcb_surface",
++    "VK_KHR_xlib_surface",
+ #if defined(GFXSTREAM_VK_X11)
+     VK_KHR_XCB_SURFACE_EXTENSION_NAME,
+ #endif
+@@ -714,6 +718,9 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char* pName) {
+ }
+ 
+ PFN_vkVoidFunction gfxstream_vk_GetInstanceProcAddr(VkInstance _instance, const char* pName) {
++    if (PFN_vkVoidFunction x11 = x11WindowsProcAddr(pName)) {
++        return x11;
++    }
+     VK_FROM_HANDLE(gfxstream_vk_instance, instance, _instance);
+     PFN_vkVoidFunction func =
+         vk_instance_get_proc_addr(&instance->vk, &gfxstream_vk_instance_entrypoints, pName);
+diff --git a/src/gfxstream/guest/vulkan/meson.build b/src/gfxstream/guest/vulkan/meson.build
+index c6467ae..c5843f8 100644
+--- a/src/gfxstream/guest/vulkan/meson.build
++++ b/src/gfxstream/guest/vulkan/meson.build
+@@ -1,8 +1,6 @@
+ # Copyright 2022 Android Open Source Project
+ # SPDX-License-Identifier: MIT
+ 
+-subdir('stubs')
+-
+ files_lib_vulkan_gfxstream = files(
+   'gfxstream_vk_device.cpp',
+   'gfxstream_vk_cmd.cpp',
+@@ -20,21 +18,21 @@ endif
+ 
+ lib_vulkan_gfxstream = shared_library(
+    'vulkan_gfxstream',
+-   files_lib_vulkan_gfxstream + files_lib_vulkan_enc + gfxstream_vk_entrypoints +
++   files_lib_vulkan_gfxstream + files_hosted + files_lib_vulkan_enc + gfxstream_vk_entrypoints +
+    gfxstream_guest_vk_autogen + vulkan_gfxstream_h,
+    cpp_args: gfxstream_guest_args + gfxstream_vk_wsi_args,
+-   include_directories: [inc_vulkan_headers, inc_guest_iostream,
++   include_directories: [inc_hosted, inc_vulkan_headers, inc_guest_iostream,
+                          inc_vulkan_enc, inc_platform_virtgpu,
+-                         inc_gfxstream_vk_stubs, inc_goldfish_address_space,
++                         inc_goldfish_address_space,
+                          inc_include, inc_src, inc_aemu,
+                          inc_platform_virtgpu, inc_connection_manager],
+-   link_with: [libgfxstream_vk_stubs, libvulkan_wsi, libplatform_virtgpu,
++   link_with: [libvulkan_wsi, libplatform_virtgpu,
+                libconnection_manager, libaemu],
+    link_args: [vulkan_icd_link_args, ld_args_bsymbolic, ld_args_gc_sections],
+    link_depends: vulkan_icd_link_depends,
+    dependencies: [dep_libdrm, idep_vulkan_wsi_headers,
+                   idep_vulkan_lite_runtime, idep_vulkan_util_headers,
+-                  idep_vulkan_wsi, dep_valgrind],
++                  idep_vulkan_wsi, dep_wayland_client, dep_valgrind],
+    install: true,
+ )
+ 
+diff --git a/src/gfxstream/guest/vulkan_enc/meson.build b/src/gfxstream/guest/vulkan_enc/meson.build
+index dd96a55..0048bbe 100644
+--- a/src/gfxstream/guest/vulkan_enc/meson.build
++++ b/src/gfxstream/guest/vulkan_enc/meson.build
+@@ -4,7 +4,9 @@
+ output_host_path = meson.current_build_dir() + '/host/vulkan/cereal'
+ guest_enc_path = meson.current_build_dir()
+ 
+-if build_machine.system() != 'android'
++# The files in the tree are used, as Android's build does: the patches change them, and what
++# the generator makes would be without those changes.
++if false
+   gfxstream_guest_vk_autogen = custom_target(
+       'gfxstream_guest_vk_autogen',
+       output : [

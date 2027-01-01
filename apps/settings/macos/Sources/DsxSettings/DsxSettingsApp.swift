@@ -46,9 +46,9 @@ struct DsxSettingsApp: App {
         Window(model.texts["App_Title"], id: "settings") {
             SettingsWindow()
                 .environmentObject(model)
-                .frame(minWidth: 640, minHeight: 420)
+                .frame(minWidth: 780, minHeight: 480)
         }
-        .defaultSize(width: 820, height: 640)
+        .defaultSize(width: 1040, height: 720)
     }
 }
 

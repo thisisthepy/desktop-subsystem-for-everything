@@ -766,7 +766,7 @@ call census_owned(from: u64, pages: words_out, room: u64) -> u64
 /// of mm/census.c, or NULL when it could not count.
 call census_done(figures: words, count: u64)
 /// Address space `space` is of a process that is now `state` to the user: HOSTED_STATE_FRONT, as each
-/// begins, HOSTED_STATE_BACKGROUND or HOSTED_STATE_CACHED. The host gives its process the priority
+/// begins, or another HOSTED_STATE_*. The host gives its process the priority
 /// that goes with it. The kernel calls it once for each change, also before the process has a
 /// thread, and holds locks meanwhile: the host only sets it.
 call space_state(space: u64, state: u64)
@@ -1028,7 +1028,7 @@ call inside_maps(start: u64, count: u64, tables: u64) -> u64
 value timer_asks pending
 /// The kernel's processor that calls has the lock at `word`: it has no place among those that wait for it
 /// any more. The processor that has waited longest, plus 1, whether it sleeps or not, or 0 when none has a
-/// place.
+/// place. With bit 31 the one that calls had waited longest until now.
 call lock_got(word: word) -> u64
 /// Where a processor goes on when an instruction of the kernel's own code, with interrupts on, reads or
 /// writes an address from vmalloc_start up to vmalloc_end that has no memory yet: the kernel brings it, or
@@ -1157,3 +1157,35 @@ call page_said(space: u64, address: u64, at: u64, text: text_out, capacity: u64)
 value kernel_undefined u64
 call kernel_apart(address: u64, length: u64) -> u64
 call kernel_empty(address: u64, length: u64) -> u64
+/// 1 where a call that takes the kernel's memory from guest processes may wait for one of them, or for the host to
+/// be done with one that ends, which takes seconds at times. A processor of the kernel's in such a call takes no
+/// interrupts, and others wait for it. The kernel's task then has the host make the call on a thread that is no
+/// processor, and sleeps: memory_aside makes the `count` calls at `calls`, one after another, each of four words
+/// (struct hosted_aside): which call, its two arguments, and room for what it returns. It keeps the task, returns
+/// HOSTED_WAIT_KEPT, writes 1 to `done` once all are made, and gives `task` back then as space_wait does. It uses
+/// nothing of the kernel's after that. HOSTED_WAIT_ASKED: they are made already, and the task is not kept.
+value memory_waits u64
+call memory_aside(calls: words_out, count: u64, done: words_out, task: u64) -> u64
+/// Not 0 where the thread of a program that sleeps in its compartment may wait there in the place of its processor.
+/// In the words of timer_asks where a processor says that it sleeps it writes 2 then, and who rings that thread
+/// writes 3. What hosted_ring takes for that is in the processor's last word there, where the host writes it: a
+/// thread that waited so before may still take a ring, and the next one has another number then. With 0 none is to
+/// wait so for now. What `carries` is itself hosted_ring takes for who keeps the timers' time: with a time in a word
+/// of timer_asks that is before the first word's.
+value carries u64
+/// How many bytes the smallest piece is that an open file is read and written in, which is somebody else's disk
+/// (HOSTED_DISK): that of the disk in the file or of the device. Its bytes are those of the disk, whatever format the
+/// file has, and file_about is not asked of it: what file_open says is its size.
+call file_sector(open: u64) -> i64
+/// Links of the host's folders. file_links says that the guest has those of `folder` as links from now on, and names of
+/// any letters that Linux takes: a link is of the kind HOSTED_LINK, and as large as its text is long. `drives` is where
+/// the guest has the host's drives, for the text of a link to a place on one. It is said before anything of the
+/// folder is asked, and fails with -EBUSY when other drives were said of it. A folder it is not said of has no links:
+/// a name is the file that a link leads to.
+///
+/// file_link_read writes the text of a link into `room` bytes at `text`, and returns how long it is. file_link_make makes a link
+/// to the text. file_link gives the file at `from` the name `to` as well, which nothing has.
+call file_links(folder: u64, drives: text, length: u64) -> i64
+call file_link_read(folder: u64, path: text, length: u64, text: text_out, room: u64) -> i64
+call file_link_make(folder: u64, path: text, length: u64, text: text, text_length: u64, about: about_out) -> i64
+call file_link(folder: u64, from: text, from_length: u64, to: text, to_length: u64) -> i64

@@ -9,6 +9,9 @@
 //! guest in pieces over the control channel. When `DoDragDrop` returns, dropped or cancelled,
 //! the drag ends in the guest too, which gives back its access to the app's files.
 //!
+//! What an app of a guest whose apps are desktop apps drags ([`desktop_starter`]) goes in the forms
+//! the clipboard has it in, and its files by their paths on the host, folders too.
+//!
 //! [`LeaveWatch`]: crate::drag::LeaveWatch
 
 use std::mem::ManuallyDrop;
@@ -16,7 +19,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::compositor::window_tasks::WindowTasks;
-use crate::drag::{DragOffer, DragOut, DragRead, READ_BYTES};
+use crate::drag::{DragOffer, DragOut, DragRead, DraggedOut, DropAction, READ_BYTES};
+use dsx_hal::clipboard_formats::{files_to_windows, HostFormat};
+use dsx_hal::clipboard_window::{given_as, to_windows};
 use windows::core::{implement, Ref, BOOL, HRESULT, PCWSTR};
 use windows::Win32::Foundation::{
     DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, DV_E_FORMATETC, E_FAIL,
@@ -52,6 +57,12 @@ pub const WM_APP_DRAG_OUT: u32 = WM_APP + 6;
 /// press left at `out`.
 pub type DragStarter = Arc<dyn Fn(isize, DragOut) + Send + Sync>;
 
+/// A drag that waits for the window's thread.
+enum Pending {
+    Task(PendingDrag),
+    Desktop(Box<dyn DraggedOut>),
+}
+
 /// What the window thread starts a host drag with: the offer, and the connection that reads
 /// its files and ends it.
 pub struct PendingDrag {
@@ -69,6 +80,50 @@ pub fn starter(
     note: Arc<dyn Fn(&str) + Send + Sync>,
     names: &'static WindowNames,
 ) -> DragStarter {
+    let told = Arc::clone(&note);
+    let asks = move |hwnd, out| ask(&*service, &told, hwnd, out);
+    starter_that(Arc::new(asks), tasks, note, names)
+}
+
+/// Finds what an app drags out of a window, if anything, waiting for the app where it must.
+pub type AsksDrag = dyn Fn(DragOut) -> Option<Box<dyn DraggedOut>> + Send + Sync;
+
+/// [`starter`] for a guest whose apps are desktop apps.
+pub fn desktop_starter(
+    finds: Arc<AsksDrag>,
+    tasks: WindowTasks,
+    note: Arc<dyn Fn(&str) + Send + Sync>,
+    names: &'static WindowNames,
+) -> DragStarter {
+    let asks = move |hwnd, out| {
+        if let Some(dragged) = finds(out) {
+            if let Err(Pending::Desktop(mut dragged)) = hand(hwnd, Pending::Desktop(dragged)) {
+                dragged.ended(DropAction::None);
+            }
+        }
+    };
+    starter_that(Arc::new(asks), tasks, note, names)
+}
+
+/// Gives `pending` to the thread of the window `hwnd`, or back when the window is gone.
+fn hand(hwnd: isize, pending: Pending) -> Result<(), Pending> {
+    let pending = Box::into_raw(Box::new(pending));
+    // SAFETY: the window thread takes the box back in run_pending; when the message cannot be
+    // posted (the window has closed), it is taken back here.
+    unsafe {
+        if PostMessageW(hwnd as _, WM_APP_DRAG_OUT, 0, pending as isize) == 0 {
+            return Err(*Box::from_raw(pending));
+        }
+    }
+    Ok(())
+}
+
+fn starter_that(
+    asks: Arc<dyn Fn(isize, DragOut) + Send + Sync>,
+    tasks: WindowTasks,
+    note: Arc<dyn Fn(&str) + Send + Sync>,
+    names: &'static WindowNames,
+) -> DragStarter {
     let busy = Arc::new(AtomicBool::new(false));
     Arc::new(move |hwnd, out| {
         if busy.swap(true, Ordering::AcqRel) {
@@ -76,12 +131,11 @@ pub fn starter(
         }
         // A window a task took over after a GPU reset knows only the task it opened for.
         let out = tasks.drag_out(out);
-        let (service, worker_note, worker_busy) =
-            (Arc::clone(&service), Arc::clone(&note), Arc::clone(&busy));
+        let (asks, worker_busy) = (Arc::clone(&asks), Arc::clone(&busy));
         let spawned = std::thread::Builder::new()
             .name(names.thread("app-window-drag"))
             .spawn(move || {
-                ask(&*service, &worker_note, hwnd, out);
+                asks(hwnd, out);
                 worker_busy.store(false, Ordering::Release);
             });
         if let Err(error) = spawned {
@@ -120,15 +174,12 @@ fn ask(
     ));
     let drag_id = offer.drag_id;
     let client = Arc::new(Mutex::new(client));
-    let pending = Box::into_raw(Box::new(PendingDrag {
+    let pending = PendingDrag {
         offer,
         client: Arc::clone(&client),
         note: Arc::clone(note),
-    }));
-    // SAFETY: the window thread takes the box back in run_pending; when the message cannot be
-    // posted (the window has closed), it is taken back here.
-    if unsafe { PostMessageW(hwnd as _, WM_APP_DRAG_OUT, 0, pending as isize) } == 0 {
-        drop(unsafe { Box::from_raw(pending) });
+    };
+    if hand(hwnd, Pending::Task(pending)).is_err() {
         let _ = client
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -143,18 +194,21 @@ fn ask(
 ///
 /// `lparam` is the pointer of a [`WM_APP_DRAG_OUT`] message, taken once.
 pub unsafe fn run_pending(lparam: isize) {
-    let pending = Box::from_raw(lparam as *mut PendingDrag);
     let PendingDrag {
         offer,
         client,
         note,
-    } = *pending;
+    } = match *Box::from_raw(lparam as *mut Pending) {
+        Pending::Task(pending) => pending,
+        Pending::Desktop(dragged) => return run_desktop(dragged),
+    };
     let drag_id = offer.drag_id;
     // The drag takes the mouse from here; the task's own press ended in the guest already.
     ReleaseCapture();
-    let outcome = match DataObject::new(&offer, Arc::clone(&client)) {
-        Ok(data) => {
-            let data: IDataObject = data.into();
+    let outcome = match TaskDrag::new(&offer, Arc::clone(&client)) {
+        Ok(carried) => {
+            let carried = Box::new(carried);
+            let data: IDataObject = DataObject { carried }.into();
             let source: IDropSource = DropSource.into();
             let mut effect = DROPEFFECT_NONE;
             let result = DoDragDrop(&data, &source, DROPEFFECT_COPY, &mut effect);
@@ -174,6 +228,38 @@ pub unsafe fn run_pending(lparam: isize) {
         (Ok(true), Ok(())) => "the drag out of the window was dropped".to_string(),
         (Ok(false), Ok(())) => "the drag out of the window was cancelled".to_string(),
     });
+}
+
+/// Runs the drag of an app that is a desktop app. It is a copy: a program that would take the files
+/// or the text away does so behind the app's back.
+unsafe fn run_desktop(dragged: Box<dyn DraggedOut>) {
+    ReleaseCapture();
+    let files = files_to_windows(&dragged.files());
+    let formats = dragged.formats();
+    let dragged = Arc::new(Mutex::new(dragged));
+    let data: IDataObject = DataObject {
+        carried: Box::new(DesktopDrag {
+            formats: (formats.into_iter())
+                .flat_map(|format| {
+                    given_as(format)
+                        .into_iter()
+                        .map(move |cf| (format, cf as u16))
+                })
+                .collect(),
+            files,
+            dragged: Arc::clone(&dragged),
+        }),
+    }
+    .into();
+    let source: IDropSource = DropSource.into();
+    let mut effect = DROPEFFECT_NONE;
+    let result = DoDragDrop(&data, &source, DROPEFFECT_COPY, &mut effect);
+    let action = if result == DRAGDROP_S_DROP && effect != DROPEFFECT_NONE {
+        DropAction::Copy
+    } else {
+        DropAction::None
+    };
+    (dragged.lock().unwrap_or_else(|e| e.into_inner())).ended(action);
 }
 
 #[implement(IDropSource)]
@@ -212,9 +298,60 @@ fn format(cf: u16, tymed: u32, lindex: i32) -> FORMATETC {
     }
 }
 
-/// The data object of one drag: the descriptor of its files, each file's content, its text.
+/// What a drag has for the programs it comes to.
+trait Carried {
+    fn formats(&self) -> Vec<FORMATETC>;
+    /// Whether `wanted` asks for something it has.
+    fn offers(&self, wanted: &FORMATETC) -> bool;
+    /// What `wanted` asks for, which it has.
+    fn medium(&self, wanted: &FORMATETC) -> windows::core::Result<STGMEDIUM>;
+}
+
+/// The data object of one drag.
 #[implement(IDataObject)]
 struct DataObject {
+    carried: Box<dyn Carried>,
+}
+
+/// What an app that is a desktop app drags.
+struct DesktopDrag {
+    /// Each format under each number it goes by.
+    formats: Vec<(HostFormat, u16)>,
+    /// `DROPFILES`.
+    files: Vec<u8>,
+    dragged: Arc<Mutex<Box<dyn DraggedOut>>>,
+}
+
+impl Carried for DesktopDrag {
+    fn formats(&self) -> Vec<FORMATETC> {
+        (self.formats.iter())
+            .map(|(_, cf)| format(*cf, TYMED_HGLOBAL.0 as u32, -1))
+            .collect()
+    }
+
+    fn offers(&self, wanted: &FORMATETC) -> bool {
+        wanted.dwAspect == DVASPECT_CONTENT.0
+            && wanted.tymed & TYMED_HGLOBAL.0 as u32 != 0
+            && self.formats.iter().any(|(_, cf)| *cf == wanted.cfFormat)
+    }
+
+    fn medium(&self, wanted: &FORMATETC) -> windows::core::Result<STGMEDIUM> {
+        let known = (self.formats.iter()).find(|(_, cf)| *cf == wanted.cfFormat);
+        let (format, cf) = *known.ok_or(windows::core::Error::from(DV_E_FORMATETC))?;
+        if format == HostFormat::Files {
+            return hglobal_medium(&self.files);
+        }
+        let content = {
+            let mut dragged = self.dragged.lock().unwrap_or_else(|e| e.into_inner());
+            dragged.read(format)
+        };
+        let bytes = content.and_then(|content| to_windows(format, cf.into(), &content));
+        hglobal_medium(&bytes.ok_or(windows::core::Error::from(E_FAIL))?)
+    }
+}
+
+/// What a task's app drags: the descriptor of its files, each file's content, its text.
+struct TaskDrag {
     descriptor_format: u16,
     contents_format: u16,
     /// FILEGROUPDESCRIPTORW, when the drag carries files.
@@ -227,11 +364,11 @@ struct DataObject {
     client: Arc<Mutex<Box<dyn DragConnection>>>,
 }
 
-impl DataObject {
+impl TaskDrag {
     fn new(
         offer: &DragOffer,
         client: Arc<Mutex<Box<dyn DragConnection>>>,
-    ) -> Result<DataObject, String> {
+    ) -> Result<TaskDrag, String> {
         let files: Vec<_> = offer.files().collect();
         let descriptor = (!files.is_empty()).then(|| {
             file_group_descriptor(
@@ -247,7 +384,7 @@ impl DataObject {
         if descriptor.is_none() && text.is_none() {
             return Err("the drag carries nothing the host can take".into());
         }
-        Ok(DataObject {
+        Ok(TaskDrag {
             descriptor_format: registered("FileGroupDescriptorW"),
             contents_format: registered("FileContents"),
             descriptor,
@@ -260,7 +397,9 @@ impl DataObject {
             client,
         })
     }
+}
 
+impl Carried for TaskDrag {
     fn formats(&self) -> Vec<FORMATETC> {
         let mut formats = Vec::new();
         if self.descriptor.is_some() {
@@ -273,7 +412,6 @@ impl DataObject {
         formats
     }
 
-    /// Whether `wanted` asks for something this object has.
     fn offers(&self, wanted: &FORMATETC) -> bool {
         if wanted.dwAspect != DVASPECT_CONTENT.0 {
             return false;
@@ -290,34 +428,8 @@ impl DataObject {
             false
         }
     }
-}
 
-/// `bytes` in a movable global memory block, as a medium.
-fn hglobal_medium(bytes: &[u8]) -> windows::core::Result<STGMEDIUM> {
-    // SAFETY: a fresh block of the right size, locked while it is written.
-    unsafe {
-        let global: HGLOBAL = GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1))?;
-        let target = GlobalLock(global) as *mut u8;
-        if target.is_null() {
-            return Err(E_FAIL.into());
-        }
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), target, bytes.len());
-        let _ = GlobalUnlock(global);
-        Ok(STGMEDIUM {
-            tymed: TYMED_HGLOBAL.0 as u32,
-            u: STGMEDIUM_0 { hGlobal: global },
-            pUnkForRelease: ManuallyDrop::new(None),
-        })
-    }
-}
-
-impl IDataObject_Impl for DataObject_Impl {
-    fn GetData(&self, wanted: *const FORMATETC) -> windows::core::Result<STGMEDIUM> {
-        // SAFETY: OLE passes a valid FORMATETC.
-        let wanted = unsafe { wanted.as_ref() }.ok_or(windows::core::Error::from(E_INVALIDARG))?;
-        if !self.offers(wanted) {
-            return Err(DV_E_FORMATETC.into());
-        }
+    fn medium(&self, wanted: &FORMATETC) -> windows::core::Result<STGMEDIUM> {
         if wanted.cfFormat == self.descriptor_format {
             return hglobal_medium(self.descriptor.as_deref().unwrap_or_default());
         }
@@ -345,6 +457,36 @@ impl IDataObject_Impl for DataObject_Impl {
             pUnkForRelease: ManuallyDrop::new(None),
         })
     }
+}
+
+/// `bytes` in a movable global memory block, as a medium.
+fn hglobal_medium(bytes: &[u8]) -> windows::core::Result<STGMEDIUM> {
+    // SAFETY: a fresh block of the right size, locked while it is written.
+    unsafe {
+        let global: HGLOBAL = GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1))?;
+        let target = GlobalLock(global) as *mut u8;
+        if target.is_null() {
+            return Err(E_FAIL.into());
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), target, bytes.len());
+        let _ = GlobalUnlock(global);
+        Ok(STGMEDIUM {
+            tymed: TYMED_HGLOBAL.0 as u32,
+            u: STGMEDIUM_0 { hGlobal: global },
+            pUnkForRelease: ManuallyDrop::new(None),
+        })
+    }
+}
+
+impl IDataObject_Impl for DataObject_Impl {
+    fn GetData(&self, wanted: *const FORMATETC) -> windows::core::Result<STGMEDIUM> {
+        // SAFETY: OLE passes a valid FORMATETC.
+        let wanted = unsafe { wanted.as_ref() }.ok_or(windows::core::Error::from(E_INVALIDARG))?;
+        if !self.carried.offers(wanted) {
+            return Err(DV_E_FORMATETC.into());
+        }
+        self.carried.medium(wanted)
+    }
 
     fn GetDataHere(
         &self,
@@ -357,7 +499,7 @@ impl IDataObject_Impl for DataObject_Impl {
     fn QueryGetData(&self, wanted: *const FORMATETC) -> HRESULT {
         // SAFETY: OLE passes a valid FORMATETC.
         match unsafe { wanted.as_ref() } {
-            Some(wanted) if self.offers(wanted) => S_OK,
+            Some(wanted) if self.carried.offers(wanted) => S_OK,
             _ => DV_E_FORMATETC,
         }
     }
@@ -386,7 +528,7 @@ impl IDataObject_Impl for DataObject_Impl {
             return Err(E_NOTIMPL.into());
         }
         // SAFETY: a slice of valid formats, which the enumerator copies.
-        unsafe { SHCreateStdEnumFmtEtc(&self.formats()) }
+        unsafe { SHCreateStdEnumFmtEtc(&self.carried.formats()) }
     }
 
     fn DAdvise(

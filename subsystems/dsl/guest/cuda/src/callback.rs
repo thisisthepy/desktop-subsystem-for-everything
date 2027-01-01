@@ -122,6 +122,17 @@ pub mod exports {
         result
     }
 
+    /// How the driver's thread waits for the function is the host driver's own matter.
+    pub unsafe fn cuLaunchHostFunc_v2(
+        hStream: u64,
+        fn_: u64,
+        userData: u64,
+        _mode: u32,
+        own: bool,
+    ) -> i32 {
+        cuLaunchHostFunc(hStream, fn_, userData, own)
+    }
+
     pub unsafe fn cuLaunchHostFunc(hStream: u64, fn_: u64, userData: u64, own: bool) -> i32 {
         if fn_ == 0 {
             return error::INVALID_VALUE;

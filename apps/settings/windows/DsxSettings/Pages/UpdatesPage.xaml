@@ -1,0 +1,34 @@
+<l:InstancePage
+    x:Class="Dsx.Settings.Pages.UpdatesPage"
+    ScrollViewer.CanContentScroll="False"
+    l:SmoothScroll.IsEnabled="True"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+    xmlns:l="clr-namespace:Dsx.Settings">
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+        <Grid Style="{StaticResource PageHeader}">
+            <TextBlock Text="{l:Text Page_Updates}" Style="{StaticResource PageTitle}" />
+        </Grid>
+        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+            <StackPanel Style="{StaticResource PageContent}">
+                <TextBlock Text="{l:Text Updates_Text}" Style="{StaticResource PageIntro}" />
+                <ui:CardControl Icon="{ui:SymbolIcon ArrowSync24}" DataContext="{Binding Update, Mode=OneWay}">
+                    <ui:CardControl.Header>
+                        <StackPanel>
+                            <TextBlock l:Words.Text="{Binding Title, Mode=OneWay}" Style="{StaticResource CardTitle}" />
+                            <TextBlock l:Words.Text="{Binding Description, Mode=OneWay}" Style="{StaticResource CardDescription}"
+                                       Visibility="{Binding HasDescription, Converter={StaticResource Visible}}" />
+                        </StackPanel>
+                    </ui:CardControl.Header>
+                    <ui:Button Content="{Binding Button, Mode=OneWay}" Click="OnUpdate" IsEnabled="{Binding CanPress, Mode=OneWay}"
+                               AutomationProperties.Name="{Binding ButtonName, Mode=OneWay}" />
+                </ui:CardControl>
+            </StackPanel>
+        </ScrollViewer>
+    </Grid>
+</l:InstancePage>

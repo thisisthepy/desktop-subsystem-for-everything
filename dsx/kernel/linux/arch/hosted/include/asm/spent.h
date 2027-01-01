@@ -154,6 +154,8 @@ void hosted_waits_host(const char *what, u64 began);
 void hosted_waits_begins(u64 now);
 /* Says in the log what the named threads waited for since this was last asked. */
 void hosted_waits_say(void);
+/* The host wants to know what every task waits for (HOSTED_IRQ_TASKS, kernel/waits.c). */
+void hosted_tasks_interrupt(void);
 
 /* What a task's request began with. */
 struct hosted_spent_began {

@@ -6,6 +6,7 @@
 //!   the place where the entries ask for them.
 //! - [`opener`]: what an entry runs.
 //! - [`shares`]: which of the host's folders and drives each distribution sees.
+//! - [`passed`]: which of the host's variables a shell gets.
 //! - [`sound`]: which app each sound of the guest is of, for the host's mixer.
 //! - `files` (Windows): the distributions' files under `\\dsx`.
 //! - [`icons`]: an app's images as the host's icon files.
@@ -13,17 +14,18 @@
 //! What touches one host is under `host/platform/<host>/integration/`.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use dsx_base::sandbox::System;
-use dsx_files::folder::Offered;
 use dsx_process::link_listener::{Carries, LinkListener};
 use dsx_transport::accept_wait::serve_each as serve_apart;
 use dsx_transport::{Closer, Connection, Listener, Stop, TransportError};
 
 use crate::channels::{self, Caller};
 use crate::distros::display_name;
-use crate::parts::{Given, Part, Running};
+use crate::kernels::Guest;
+use crate::parts::{ForKernel, Given, Part, Running};
 use crate::power::Joined;
 
 #[cfg(windows)]
@@ -33,6 +35,7 @@ pub mod icons;
 pub mod menu;
 pub mod opener;
 pub mod opening;
+pub mod passed;
 pub mod shares;
 pub mod shell_folder;
 pub mod sound;
@@ -104,14 +107,19 @@ fn names_of(distributions: &[String]) -> BTreeMap<String, Option<String>> {
     distributions.iter().map(name).collect()
 }
 
+struct Shared {
+    state: PathBuf,
+    opening: Arc<opening::Opening>,
+    shares: Arc<shares::Sharing>,
+}
+
 /// The integration as a part of DSL's service.
 #[derive(Default)]
 pub struct Integration {
     links: Vec<(String, String)>,
     closers: Vec<Closer>,
-    opening: Option<Arc<opening::Opening>>,
-    sound: Option<Arc<sound::Sound>>,
-    offered: Option<Arc<Offered>>,
+    /// What each kernel gets places of its own for.
+    shared: Option<Shared>,
     #[cfg(windows)]
     files: Option<Arc<files::Files>>,
 }
@@ -123,10 +131,6 @@ impl Part for Integration {
 
     fn links(&self) -> Vec<(String, String)> {
         self.links.clone()
-    }
-
-    fn offered(&self) -> Option<Arc<Offered>> {
-        self.offered.clone()
     }
 
     fn prepare(&mut self, running: &Running<'_>) -> Result<Given, String> {
@@ -169,7 +173,7 @@ impl Part for Integration {
 
         let place = channels::place(state, ENTRIES);
         let entries = Arc::clone(&opening);
-        // Until the service ends, and not only until the guest stopped: a program that finds nobody here
+        // Until the service ends, and not only until the last kernel is gone: a program that finds nobody here
         // finds the service over.
         running.answers.close_at_end(listen(
             &place,
@@ -178,42 +182,6 @@ impl Part for Integration {
             "entries",
             move |connection| entries.serve_entry(connection),
         )?);
-        let place = channels::link(state, dsl_integration_protocol::LINK);
-        let guest = Arc::clone(&opening);
-        self.closers.push(listen(
-            &place,
-            Carries::Frames,
-            Caller::Guest,
-            "apps",
-            move |c| guest.serve_guest(c),
-        )?);
-        self.links
-            .push((dsl_integration_protocol::LINK.to_owned(), place));
-
-        let sound = Arc::new(sound::Sound::default());
-        let place = channels::link(state, dsl_integration_protocol::SOUND_LINK);
-        let guest = Arc::clone(&sound);
-        self.closers.push(listen(
-            &place,
-            Carries::Frames,
-            Caller::Guest,
-            "sound",
-            move |c| guest.serve_guest(c),
-        )?);
-        self.links
-            .push((dsl_integration_protocol::SOUND_LINK.to_owned(), place));
-        // Only the kernel's process, which plays the sound, connects here.
-        let place = channels::link(state, "player");
-        let player = Arc::clone(&sound);
-        let kept = state.to_owned();
-        self.closers.push(listen(
-            &place,
-            Carries::Frames,
-            Caller::Guest,
-            "player",
-            move |c| player.serve_player(c, &kept),
-        )?);
-
         #[cfg(windows)]
         {
             let place = channels::link(state, dsl_integration_protocol::FILES_LINK);
@@ -231,46 +199,97 @@ impl Part for Integration {
             self.files = Some(files);
         }
 
-        // The kernel's process has the shared folders' files opened here.
-        let folders = channels::link(state, "folders");
-        let offered = shares.offered();
-        self.closers.push(serve_each(
+        self.shared = Some(Shared {
+            state: state.to_owned(),
+            opening,
+            shares,
+        });
+        Ok(Given::default())
+    }
+
+    fn for_kernel(&self, guest: &Guest) -> Result<ForKernel, String> {
+        let shared = self.shared.as_ref().ok_or("it is not prepared")?;
+        let (state, kernel) = (&shared.state, &guest.kernel);
+        let place = |name: &str| channels::link_of(state, guest.number, name);
+        let mut own = ForKernel::default();
+
+        let apps = place(dsl_integration_protocol::LINK);
+        let (opening, of) = (Arc::clone(&shared.opening), kernel.clone());
+        own.at_end.close(listen(
+            &apps,
+            Carries::Frames,
+            Caller::Guest,
+            "apps",
+            move |c| opening.serve_guest(&of, c),
+        )?);
+        own.links
+            .push((dsl_integration_protocol::LINK.to_owned(), apps));
+
+        // Each kernel's process plays the sound of its own distribution.
+        let sound = Arc::new(sound::Sound::default());
+        let servers = place(dsl_integration_protocol::SOUND_LINK);
+        let serves = Arc::clone(&sound);
+        own.at_end.close(listen(
+            &servers,
+            Carries::Frames,
+            Caller::Guest,
+            "sound",
+            move |c| serves.serve_guest(c),
+        )?);
+        own.links
+            .push((dsl_integration_protocol::SOUND_LINK.to_owned(), servers));
+        let player = place("player");
+        let (plays, kept) = (Arc::clone(&sound), state.clone());
+        own.at_end.close(listen(
+            &player,
+            Carries::Frames,
+            Caller::Guest,
+            "player",
+            move |c| plays.serve_player(c, &kept),
+        )?);
+        own.given.arguments = sound::arguments(state, &player);
+
+        // The process has the shared folders' files opened here.
+        let folders = place("folders");
+        let offered = shared.shares.kernel_starts(kernel);
+        let (shares, of) = (Arc::clone(&shared.shares), kernel.clone());
+        let ends = Arc::clone(&offered);
+        own.at_end.add(move || {
+            shares.kernel_is_gone(&of);
+            ends.end();
+        });
+        let serves = Arc::clone(&offered);
+        own.at_end.close(serve_each(
             channels::bind(&folders, Carries::Bytes, Caller::Guest)?,
             "folders",
             LinkListener::accept_passing,
             move |connection| {
-                if let Err(why) = offered.serve(connection) {
+                if let Err(why) = serves.serve(connection) {
                     say(&format!("a connection for folders ended: {why}"));
                 }
             },
         )?);
+        own.given
+            .arguments
+            .extend(["--offered".to_owned(), folders]);
+        own.offered = Some(offered);
 
-        let mut given = Given {
-            arguments: sound::arguments(state, &place),
-            ..Given::default()
-        };
-        given.arguments.extend(["--offered".to_owned(), folders]);
-        self.opening = Some(opening);
-        self.sound = Some(sound);
-        self.offered = Some(shares.offered());
-        Ok(given)
+        shared.opening.kernel_starts(kernel);
+        let (opening, of) = (Arc::clone(&shared.opening), kernel.clone());
+        own.at_end.add(move || {
+            opening.kernel_is_gone(&of);
+            sound.over();
+        });
+        Ok(own)
     }
 
     fn stopped(&mut self) {
         for closer in self.closers.drain(..) {
             closer.close();
         }
-        if let Some(offered) = self.offered.take() {
-            offered.end();
-        }
         #[cfg(windows)]
         drop(self.files.take());
-        if let Some(opening) = self.opening.take() {
-            opening.over();
-        }
-        if let Some(sound) = self.sound.take() {
-            sound.over();
-        }
+        self.shared = None;
     }
 }
 

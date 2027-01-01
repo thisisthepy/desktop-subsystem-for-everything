@@ -81,9 +81,9 @@ mkfs.erofs -b4096 -Enoinline_data --chunksize=4096 -T0 --all-root "$2" "$files"
 
 rm "$files"/*
 printf 'from the host\n' > "$files/first.txt"
-# The first programs of clean-end.sh, mounts.sh, plain.sh, children.sh, apart.sh, walks.sh and spawns.sh, which build.sh puts beside the test program too.
-cp "$(dirname "$1")/end" "$(dirname "$1")/mounts" "$(dirname "$1")/plain" "$(dirname "$1")/children" "$(dirname "$1")/apart" "$(dirname "$1")/walks" "$(dirname "$1")/spawns" "$files/"
-(cd "$files" && printf 'first.txt\nend\nmounts\nplain\nchildren\napart\nwalks\nspawns\n' | cpio --quiet -o -H newc -R 0:0) > "$3"
+# The first programs of clean-end.sh, mounts.sh, plain.sh, children.sh, apart.sh, walks.sh, spawns.sh, wakes.sh, filters.sh, shares.sh and shortage.sh, which build.sh puts beside the test program too.
+cp "$(dirname "$1")/end" "$(dirname "$1")/mounts" "$(dirname "$1")/plain" "$(dirname "$1")/children" "$(dirname "$1")/apart" "$(dirname "$1")/walks" "$(dirname "$1")/spawns" "$(dirname "$1")/wakes" "$(dirname "$1")/filters" "$(dirname "$1")/shares" "$(dirname "$1")/shortage" "$files/"
+(cd "$files" && printf 'first.txt\nend\nmounts\nplain\nchildren\napart\nwalks\nspawns\nwakes\nfilters\nshares\nshortage\n' | cpio --quiet -o -H newc -R 0:0) > "$3"
 # The same with a test program that goes no further than its sixteenth check, in place of the one that the
 # kernel carries: <the archive without its ending>-<how often it has a program run>.cpio, for again.sh.
 for only in "$(dirname "$1")"/init-*; do

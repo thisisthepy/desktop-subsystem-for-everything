@@ -1447,6 +1447,15 @@ broken_wait:
 	testq	%rax, %rax
 	jnz	failed
 	movl	$1, own(%rip)
+	/* What a call that made no task had in its registers is nobody's: a thread needs its maker's memory. */
+	pxor	%xmm0, %xmm0
+	movl	$56, %eax		/* clone */
+	movl	$0x10000, %edi		/* CLONE_THREAD alone */
+	xorl	%esi, %esi
+	syscall
+	movl	$127, %ebx
+	cmpq	$-22, %rax		/* EINVAL */
+	jne	failed
 	ldmxcsr	round_down(%rip)
 	movabsq	$VALUE, %rax
 	movq	%rax, %xmm0

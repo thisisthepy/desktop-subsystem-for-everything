@@ -24,7 +24,14 @@ void dsx_gfx_compact_heaps(void) {
     /* Only the process's own heap, which the C runtime allocates from too: it always has a lock, so
      * this waits for it as an allocation does. A GPU driver or a library may have made its heap
      * without one, Windows has no call that says so, and compacting such a heap while another
-     * thread is in it breaks it. HeapCompact decommits the heap's free pages. */
+     * thread is in it breaks it.
+     *
+     * The heap keeps blocks of each size it has seen for the next ones, and counts them as used.
+     * The first call has it give those up, so that they are among the free pages that HeapCompact
+     * decommits. One that fails leaves the heap as it was. */
+    HEAP_OPTIMIZE_RESOURCES_INFORMATION what = {};
+    what.Version = HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION;
+    HeapSetInformation(GetProcessHeap(), HeapOptimizeResources, &what, sizeof(what));
     HeapCompact(GetProcessHeap(), 0);
 }
 

@@ -161,18 +161,33 @@ struct thread_struct {
 	bool walks;
 	/* The page the task allocates is for the process alone, and stays out of the kernel's. */
 	bool leaves_page;
-	/*
-	 * The new pages that the task took last of its process's piece of them, side by side, by their bytes in
-	 * the kernel's memory (mm/own.c). Whoever takes another one or a page from elsewhere begins anew.
-	 */
-	unsigned long room_from, room_to;
 	/* The task fills new pages of its process's with others of its (UFFDIO_COPY, mm/own.c). */
 	bool fills_pages;
+	/* The page of its process's piece that it filled last, which the program does not have yet (mm/own.c), or 0. */
+	unsigned long filled;
 	/*
 	 * The task handles a fault of the process's own on an anonymous mapping: a large folio
 	 * of movable pages it allocates meanwhile is that process's memory (mm/own.c).
 	 */
 	bool leaves_large;
+	/* The thread left for a system call and has not run on since. */
+	bool in_syscall;
+	/* The task mounts an ext4 from a device that nobody can write (fs/queue.c). */
+	bool fills_read_only;
+	/* An interrupt broke the thread's own code off, and is being handled. */
+	bool broken_off;
+	/* The trap flag in the registers is a debugger's doing, not the program's. */
+	bool stepped;
+	/*
+	 * The host has the thread run before others until it leaves its compartment, as somebody waits for a
+	 * lock that it has: it does so at the end of what it is at there (kernel/lock_wait.c).
+	 */
+	bool wanted;
+	/*
+	 * The new pages that the task took last of its process's piece of them, side by side, by their bytes in
+	 * the kernel's memory (mm/own.c). Whoever takes another one or a page from elsewhere begins anew.
+	 */
+	unsigned long room_from, room_to;
 	/*
 	 * The task handles a fault, and the host is told of what it enters in the tables once their
 	 * lock is free, of all of it together (hosted_space_mapped()). NULL while it does not.
@@ -200,27 +215,19 @@ struct thread_struct {
 	struct vm_area_struct *faulted;
 	/* The thread's way into the kernel's code in its compartment (kernel/door.c). */
 	struct hosted_door door;
-	/*
-	 * The host has the thread run before others until it leaves its compartment, as somebody waits for a
-	 * lock that it has: it does so at the end of what it is at there (kernel/lock_wait.c).
-	 */
-	bool wanted;
 	/* The lock of tasks that the task waits for, with what kind it is in its lowest bits, or 0. */
 	unsigned long sleeps_for;
-	/* The thread left for a system call and has not run on since. */
-	bool in_syscall;
+	/*
+	 * Whether the task's thread carries a processor, HOSTED_CARRIED or one of those beside it, and which one
+	 * (kernel/carries.c).
+	 */
+	u32 carried, carried_on;
 	/*
 	 * The thread may have left what its call reads first with the call (mm/uaccess.c), and how often
 	 * the task had been switched away from when the call began.
 	 */
 	bool inputs;
 	unsigned long inputs_since;
-	/* The task mounts an ext4 from a device that nobody can write (fs/queue.c). */
-	bool fills_read_only;
-	/* An interrupt broke the thread's own code off, and is being handled. */
-	bool broken_off;
-	/* The trap flag in the registers is a debugger's doing, not the program's. */
-	bool stepped;
 	/*
 	 * Sends the pages a plain get_user_pages() of the task brought home when the task returns
 	 * to its program (mm/own.c), armed when home_armed.
@@ -326,6 +333,11 @@ int hosted_signal_frame(struct ksignal *signal, struct pt_regs *regs);
 
 /* Make every register of `task`, the current one or one that is stopped, what its thread holds. */
 void hosted_regs_whole(struct task_struct *task);
+/*
+ * For the current task, the general registers alone, its stack pointer and its program's place among them. The
+ * kernel's code in the program's compartment has them all, and does not leave it for them.
+ */
+void hosted_regs_general(void);
 /* The same, and the thread will run on with what the caller writes to them. */
 void hosted_regs_change(struct task_struct *task);
 /* Where a task goes to run its guest process's code, and stays until the process ends. */
@@ -374,6 +386,13 @@ void start_thread(struct pt_regs *regs, unsigned long ip, unsigned long sp);
 struct kernel_clone_args;
 /* The registers of a guest process's new thread, a copy of its maker's (process_<cpu>.c). */
 void hosted_fork_registers(struct thread_struct *thread, const struct kernel_clone_args *args);
+/*
+ * What the kernel keeps of a thread's breakpoints beside its record: a new thread has none of its maker's, its
+ * host thread begins with none (hosted_debug_none()), and it goes with the record.
+ */
+void hosted_debug_dup(struct thread_struct *thread);
+void hosted_debug_none(struct thread_struct *thread);
+void hosted_debug_release(struct thread_struct *thread);
 /* A program takes the place of the one `task` ran: its thread pointers go with it. */
 void hosted_thread_flush(struct task_struct *task);
 unsigned long __get_wchan(struct task_struct *task);

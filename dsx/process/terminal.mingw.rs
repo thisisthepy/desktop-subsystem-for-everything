@@ -60,7 +60,7 @@ pub fn remove(product: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::terminal::{profile, NameBegins};
+    use crate::terminal::profile;
 
     #[test]
     fn fr46_the_fragment_goes_in_the_terminals_fragment_folder() {
@@ -75,7 +75,6 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("dsx-terminal-fr46-{}", std::process::id()));
         let _ = remove_in(&folder);
         let p = profile(
-            NameBegins::Product,
             "DSA",
             "Android 17",
             vec!["dsa".into(), "shell".into()],
@@ -84,7 +83,7 @@ mod tests {
         );
         write_in(&folder, &[p]).unwrap();
         let text = std::fs::read_to_string(folder.join(FRAGMENT_FILE)).unwrap();
-        assert!(text.contains("DSA (Android 17)"));
+        assert!(text.contains("Android 17 (DSA)"));
         remove_in(&folder).unwrap();
         assert!(!folder.exists());
         remove_in(&folder).unwrap();

@@ -268,7 +268,11 @@ void hosted_leave_over(struct mm_struct *mm)
 	mm->context.leaves = NULL;
 	mm->context.maker = NULL;
 	space = READ_ONCE(maker->context.space);
-	if (space && atomic_read(&mm->context.needed) == 1 && !hosted_space_stays(mm) &&
+	/*
+	 * Pages that a child of its own still shares are brought out of the process as its space is closed
+	 * (space_end()), before it is told to let go of anything.
+	 */
+	if (space && atomic_read(&mm->context.needed) == 1 && !mm->context.barriers &&
 	    !mm->context.device_holds) {
 		/* First: its maker may be about to make the next one. */
 		hosted_leave_like(maker, is, true);

@@ -1,0 +1,179 @@
+Subject: Put a present's fence into its buffer
+
+A compositor that takes a buffer has to know when the GPU has drawn it. The host signals no semaphore
+of the guest's, so nothing could be put into the dma-buf. A fence does become a sync file here, which
+the process signals when the host is done, so that one goes into the dma-buf, and no semaphore says
+that it could become a descriptor.
+
+diff --git a/src/gfxstream/guest/vulkan/gfxstream_vk_wsi.cpp b/src/gfxstream/guest/vulkan/gfxstream_vk_wsi.cpp
+index b9ff9f4..a016110 100644
+--- a/src/gfxstream/guest/vulkan/gfxstream_vk_wsi.cpp
++++ b/src/gfxstream/guest/vulkan/gfxstream_vk_wsi.cpp
+@@ -26,6 +26,9 @@ VkResult gfxstream_vk_wsi_init(struct gfxstream_vk_physical_device* physical_dev
+     physical_device->wsi_device.supports_modifiers = true;
+     // Support wsi_image_create_info::scanout
+     physical_device->wsi_device.supports_scanout = true;
++    // The host signals no semaphore of the guest's kernel, but a fence becomes a sync file
++    // (HostFenceSignaller), and that goes into the buffer the compositor waits on.
++    physical_device->wsi_device.signal_dma_buf_with_fence = true;
+ 
+     physical_device->vk.wsi_device = &physical_device->wsi_device;
+ 
+diff --git a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+index 091fab3..9fce5c6 100644
+--- a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
++++ b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+@@ -2702,6 +2702,16 @@ VkResult ResourceTracker::on_vkEnumerateDeviceExtensionProperties(
+         filteredExts.push_back(VkExtensionProperties{"VK_KHR_external_semaphore_fd", 1});
+     }
+ #endif
++#if defined(DSX_HOSTED_GUEST)
++    // No semaphore becomes a descriptor here (on_vkGetPhysicalDeviceExternalSemaphoreProperties),
++    // and an app that sees the extension would count on it.
++    filteredExts.erase(std::remove_if(filteredExts.begin(), filteredExts.end(),
++                                      [](const VkExtensionProperties& ext) {
++                                          return !strcmp(ext.extensionName,
++                                                         "VK_KHR_external_semaphore_fd");
++                                      }),
++                       filteredExts.end());
++#endif
+ 
+     bool win32ExtMemAvailable = getHostDeviceExtensionIndex("VK_KHR_external_memory_win32") != -1;
+     bool posixExtMemAvailable = getHostDeviceExtensionIndex("VK_KHR_external_memory_fd") != -1;
+@@ -8245,7 +8255,13 @@ void ResourceTracker::on_vkGetPhysicalDeviceExternalSemaphoreProperties(
+         vk_find_struct_const(pExternalSemaphoreInfo, SEMAPHORE_TYPE_CREATE_INFO);
+     bool isSemaphoreTimeline =
+         semaphoreTypeCi != nullptr && semaphoreTypeCi->semaphoreType == VK_SEMAPHORE_TYPE_TIMELINE;
+-    if (isSemaphoreTimeline) {
++#if defined(DSX_HOSTED_GUEST)
++    // Nothing gives a semaphore a sync file that the host signals.
++    const bool noSyncFd = true;
++#else
++    const bool noSyncFd = false;
++#endif
++    if (isSemaphoreTimeline || noSyncFd) {
+         // b/304373623
+         // dEQP-VK.api.external.semaphore.sync_fd#info_timeline
+         pExternalSemaphoreProperties->compatibleHandleTypes = 0;
+diff --git a/src/vulkan/wsi/wsi_common.c b/src/vulkan/wsi/wsi_common.c
+index d18ca4d..90a24b6 100644
+--- a/src/vulkan/wsi/wsi_common.c
++++ b/src/vulkan/wsi/wsi_common.c
+@@ -193,6 +193,7 @@ wsi_device_init(struct wsi_device *wsi,
+    WSI_GET_CB(FreeMemory);
+    WSI_GET_CB(FreeCommandBuffers);
+    WSI_GET_CB(GetBufferMemoryRequirements);
++   WSI_GET_CB(GetFenceFdKHR);
+    WSI_GET_CB(GetFenceStatus);
+    WSI_GET_CB(GetImageDrmFormatModifierPropertiesEXT);
+    WSI_GET_CB(GetImageMemoryRequirements);
+@@ -1394,9 +1395,13 @@ wsi_common_queue_present(const struct wsi_device *wsi,
+       }
+ 
+       if (swapchain->fences[image_index] == VK_NULL_HANDLE) {
++         const VkExportFenceCreateInfo fence_export_info = {
++            .sType = VK_STRUCTURE_TYPE_EXPORT_FENCE_CREATE_INFO,
++            .handleTypes = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT,
++         };
+          const VkFenceCreateInfo fence_info = {
+             .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+-            .pNext = NULL,
++            .pNext = wsi->signal_dma_buf_with_fence ? &fence_export_info : NULL,
+             .flags = VK_FENCE_CREATE_SIGNALED_BIT,
+          };
+          result = wsi->CreateFence(device, &fence_info,
+@@ -1529,7 +1534,8 @@ wsi_common_queue_present(const struct wsi_device *wsi,
+                .sType = VK_STRUCTURE_TYPE_WSI_MEMORY_SIGNAL_SUBMIT_INFO_MESA,
+                .memory = image->memory,
+             };
+-            __vk_append_struct(&submit_info, &mem_signal);
++            if (!wsi->signal_dma_buf_with_fence)
++               __vk_append_struct(&submit_info, &mem_signal);
+          }
+       }
+ 
+@@ -1548,6 +1554,10 @@ wsi_common_queue_present(const struct wsi_device *wsi,
+             result = wsi_signal_dma_buf_from_semaphore(swapchain, image);
+             if (result != VK_SUCCESS)
+                goto fail_present;
++         } else if (wsi->signal_dma_buf_with_fence && image->dma_buf_fd >= 0) {
++            result = wsi_signal_dma_buf_from_fence(swapchain, image, fence);
++            if (result != VK_SUCCESS)
++               goto fail_present;
+          }
+ #else
+          assert(!has_signal_dma_buf);
+diff --git a/src/vulkan/wsi/wsi_common.h b/src/vulkan/wsi/wsi_common.h
+index fee7090..dd5cbad 100644
+--- a/src/vulkan/wsi/wsi_common.h
++++ b/src/vulkan/wsi/wsi_common.h
+@@ -179,6 +179,11 @@ struct wsi_device {
+ 
+    bool sw;
+ 
++   /* Whether what a present waits for goes into the image's dma-buf as the sync file of the
++    * submission's fence, for a device whose semaphores become no sync files.
++    */
++   bool signal_dma_buf_with_fence;
++
+    /* Set to true if the implementation is ok with linear WSI images. */
+    bool wants_linear;
+ 
+@@ -259,6 +264,7 @@ struct wsi_device {
+    WSI_CB(FreeMemory);
+    WSI_CB(FreeCommandBuffers);
+    WSI_CB(GetBufferMemoryRequirements);
++   WSI_CB(GetFenceFdKHR);
+    WSI_CB(GetFenceStatus);
+    WSI_CB(GetImageDrmFormatModifierPropertiesEXT);
+    WSI_CB(GetImageMemoryRequirements);
+diff --git a/src/vulkan/wsi/wsi_common_drm.c b/src/vulkan/wsi/wsi_common_drm.c
+index 9835f8f..39b2c7c 100644
+--- a/src/vulkan/wsi/wsi_common_drm.c
++++ b/src/vulkan/wsi/wsi_common_drm.c
+@@ -152,6 +152,30 @@ wsi_prepare_signal_dma_buf_from_semaphore(struct wsi_swapchain *chain,
+    return result;
+ }
+ 
++VkResult
++wsi_signal_dma_buf_from_fence(const struct wsi_swapchain *chain,
++                              const struct wsi_image *image,
++                              VkFence fence)
++{
++   const VkFenceGetFdInfoKHR get_fd_info = {
++      .sType = VK_STRUCTURE_TYPE_FENCE_GET_FD_INFO_KHR,
++      .fence = fence,
++      .handleType = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT,
++   };
++   int sync_file_fd = -1;
++   VkResult result = chain->wsi->GetFenceFdKHR(chain->device, &get_fd_info, &sync_file_fd);
++   if (result != VK_SUCCESS)
++      return result;
++
++   /* No descriptor: the work is done. */
++   if (sync_file_fd < 0)
++      return VK_SUCCESS;
++
++   result = wsi_dma_buf_import_sync_file(image->dma_buf_fd, sync_file_fd);
++   close(sync_file_fd);
++   return result;
++}
++
+ VkResult
+ wsi_signal_dma_buf_from_semaphore(const struct wsi_swapchain *chain,
+                                   const struct wsi_image *image)
+diff --git a/src/vulkan/wsi/wsi_common_private.h b/src/vulkan/wsi/wsi_common_private.h
+index 849bdc6..2c7f852 100644
+--- a/src/vulkan/wsi/wsi_common_private.h
++++ b/src/vulkan/wsi/wsi_common_private.h
+@@ -339,6 +339,10 @@ VkResult
+ wsi_prepare_signal_dma_buf_from_semaphore(struct wsi_swapchain *chain,
+                                           const struct wsi_image *image);
+ VkResult
++wsi_signal_dma_buf_from_fence(const struct wsi_swapchain *chain,
++                              const struct wsi_image *image,
++                              VkFence fence);
++VkResult
+ wsi_signal_dma_buf_from_semaphore(const struct wsi_swapchain *chain,
+                                   const struct wsi_image *image);
+ VkResult

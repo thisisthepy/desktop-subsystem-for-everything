@@ -73,7 +73,8 @@ static bool place(struct bpf_jit_kept *kept)
 	/* Where it begins in the first page is not told. */
 	hole = min_t(u32, size - (kept->len + sizeof(*kept->header)),
 		     PAGE_SIZE - sizeof(*kept->header));
-	kept->place = sizeof(*kept->header) + (get_random_u32_below(hole) & ~15U);
+	kept->place = round_up(sizeof(*kept->header) +
+			       get_random_u32_below(hole - (HOSTED_JIT_ALIGN - 1)), HOSTED_JIT_ALIGN);
 	return true;
 }
 

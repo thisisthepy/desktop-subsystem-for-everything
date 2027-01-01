@@ -811,8 +811,7 @@ fn w_fr8_a_file_is_read_by_its_record_alone() {
         let bytes = place.bytes(&volume).unwrap();
         assert_eq!(bytes.len() as u64, node.len);
         assert!((0..).zip(&bytes).all(|(at, it)| *it == byte(node.id, at)));
-        assert_eq!(place.has_room(node.len), node.len > 0);
-        assert!(!place.has_room(node.len + 1));
+        assert_eq!(place.room(), node.len);
         // It was another file's before, or will be.
         assert_eq!(Place::read(&volume, at, sequence + 1).unwrap(), None);
         lens.push(node.len);

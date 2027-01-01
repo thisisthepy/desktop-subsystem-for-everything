@@ -1,0 +1,161 @@
+diff --git a/host/vulkan/VkCommonOperations.cpp b/host/vulkan/VkCommonOperations.cpp
+index 3ecf145..defd8dc 100644
+--- a/host/vulkan/VkCommonOperations.cpp
++++ b/host/vulkan/VkCommonOperations.cpp
+@@ -1299,7 +1299,13 @@ std::unique_ptr<VkEmulation> VkEmulation::create(VulkanDispatch* gvk,
+ 
+     emulation->mInstanceSupportsGetPhysicalDeviceProperties2 =
+         getPhysicalDeviceProperties2Supported;
+-    emulation->mInstanceSupportsExternalMemoryCapabilities = externalMemoryCapabilitiesSupported;
++    // DSA: Vulkan 1.1 has these in its core too. Dozen lists no such extension, and was taken for a
++    // driver that shares no memory: every image of a guest's app had memory of its own, and what
++    // was read of its ColorBuffer was black.
++    emulation->mInstanceSupportsExternalMemoryCapabilities = dsx::instanceHasExternalMemory(
++        emulation->mVulkanInstanceVersion, getPhysicalDeviceProperties2Supported,
++        externalMemoryCapabilitiesSupported);
++    emulation->mInstanceListsExternalMemoryCapabilities = externalMemoryCapabilitiesSupported;
+     emulation->mInstanceSupportsExternalSemaphoreCapabilities =
+         externalSemaphoreCapabilitiesSupported;
+     emulation->mInstanceSupportsExternalFenceCapabilities = externalFenceCapabilitiesSupported;
+@@ -2127,7 +2133,8 @@ bool VkEmulation::supportsGetPhysicalDeviceProperties2() const {
+ }
+ 
+ bool VkEmulation::supportsExternalMemoryCapabilities() const {
+-    return mInstanceSupportsExternalMemoryCapabilities;
++    // DSA: asked to enable the extension on an app's instance, which fails where none is listed.
++    return mInstanceListsExternalMemoryCapabilities;
+ }
+ 
+ bool VkEmulation::supportsExternalSemaphoreCapabilities() const {
+diff --git a/host/vulkan/VkCommonOperations.h b/host/vulkan/VkCommonOperations.h
+index 56a1607..90db5af 100644
+--- a/host/vulkan/VkCommonOperations.h
++++ b/host/vulkan/VkCommonOperations.h
+@@ -742,6 +742,8 @@ class VkEmulation {
+     bool mInstanceSupportsPhysicalDeviceIDProperties = false;
+     bool mInstanceSupportsGetPhysicalDeviceProperties2 = false;
+     bool mInstanceSupportsExternalMemoryCapabilities = false;
++    // DSA: whether the extension is listed; Vulkan 1.1 has its calls without it.
++    bool mInstanceListsExternalMemoryCapabilities = false;
+     bool mInstanceSupportsExternalSemaphoreCapabilities = false;
+     bool mInstanceSupportsExternalFenceCapabilities = false;
+     bool mInstanceSupportsSurface = false;
+diff --git a/host/vulkan/VkDecoderGlobalState.cpp b/host/vulkan/VkDecoderGlobalState.cpp
+index 10c1d63..3c2a387 100644
+--- a/host/vulkan/VkDecoderGlobalState.cpp
++++ b/host/vulkan/VkDecoderGlobalState.cpp
+@@ -3506,7 +3506,9 @@ class VkDecoderGlobalState::Impl {
+             pImportSemaphoreFdInfo->flags,
+             VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT_KHR,
+             handle,
+-            L"",
++            // DSA: none, as Vulkan asks beside a handle: a driver that is given a name opens the
++            // object by it (Mesa's Dozen).
++            nullptr,
+         };
+ 
+         return vk->vkImportSemaphoreWin32HandleKHR(device, &win32ImportInfo);
+@@ -5442,7 +5444,9 @@ class VkDecoderGlobalState::Impl {
+             0,
+             VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT,
+             static_cast<HANDLE>(NULL),
+-            L"",
++            // DSA: none, as Vulkan asks beside a handle: a driver that is given a name opens the
++            // object by it (Mesa's Dozen).
++            nullptr,
+         };
+ #else
+ 
+@@ -5540,6 +5544,17 @@ class VkDecoderGlobalState::Impl {
+                 }
+ #endif
+ 
++                // DSA: without external memory the allocation below would be memory of its own, which
++                // the app would draw into and nobody would read: its window stayed black. An app
++                // is told so instead, and may draw another way.
++                if (opaqueFd && !m_vkEmulation->supportsExternalMemoryImport() &&
++                    !dsx::ofTheSystem()) {
++                    ERR("vkAllocateMemory: the host's Vulkan driver shares no memory, so ColorBuffer "
++                        "%u cannot be an app's memory; the call fails.",
++                        importCbInfoPtr->colorBuffer);
++                    return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++                }
++
+                 if (opaqueFd && m_vkEmulation->supportsExternalMemoryImport()) {
+                     auto dupHandleInfo =
+                         m_vkEmulation->dupColorBufferExtMemoryHandle(importCbInfoPtr->colorBuffer);
+@@ -5915,6 +5930,27 @@ class VkDecoderGlobalState::Impl {
+         } else {
+             result = vk->vkAllocateMemory(device, &localAllocInfo, pAllocator, pMemory);
+             if (result != VK_SUCCESS) {
++                if (importCbInfoPtr) {
++                    // DSA: the app hears only the result.
++                    uint32_t handleTypes = 0;
++                    VkResult handleResult = VK_ERROR_EXTENSION_NOT_PRESENT;
++#ifdef _WIN32
++                    if (importWin32HandleInfo.handle && vk->vkGetMemoryWin32HandlePropertiesKHR) {
++                        VkMemoryWin32HandlePropertiesKHR handleProperties = {
++                            VK_STRUCTURE_TYPE_MEMORY_WIN32_HANDLE_PROPERTIES_KHR, nullptr, 0};
++                        handleResult = vk->vkGetMemoryWin32HandlePropertiesKHR(
++                            device, importWin32HandleInfo.handleType, importWin32HandleInfo.handle,
++                            &handleProperties);
++                        handleTypes = handleProperties.memoryTypeBits;
++                    }
++#endif
++                    dsaSayRefusedImport(importCbInfoPtr->colorBuffer, result, localAllocInfo,
++                                        memoryPropertyFlags,
++                                        shouldUseDedicatedAllocInfo ? localDedicatedAllocInfo.image
++                                                                    : VK_NULL_HANDLE,
++                                        dedicatedAllocInfoPtr != nullptr, handleResult,
++                                        handleTypes);
++                }
+                 return result;
+             }
+         }
+@@ -6029,6 +6065,46 @@ class VkDecoderGlobalState::Impl {
+         }
+     }
+ 
++    // DSA: says everything a driver compares when it refuses ColorBuffer `colorBuffer` as an app's
++    // memory: what was asked for, the ColorBuffer's own image, the image the memory is for, and
++    // which memory types the driver takes the handle for.
++    void dsaSayRefusedImport(uint32_t colorBuffer, VkResult result,
++                             const VkMemoryAllocateInfo& asked, VkMemoryPropertyFlags properties,
++                             VkImage image, bool guestNamedOne, VkResult handleResult,
++                             uint32_t handleTypes) {
++        const auto describe = [](const VkImageCreateInfo& info) {
++            char text[256];
++            snprintf(text, sizeof(text), "%ux%u, %s, tiling %d, usage 0x%x, flags 0x%x, sharing %d",
++                     info.extent.width, info.extent.height, string_VkFormat(info.format),
++                     static_cast<int>(info.tiling), info.usage, info.flags,
++                     static_cast<int>(info.sharingMode));
++            return std::string(text);
++        };
++        std::string own = "unknown";
++        unsigned long long ownSize = 0;
++        uint32_t ownType = 0;
++        bool ownDedicated = false;
++        if (const auto info = m_vkEmulation->getColorBufferInfo(colorBuffer)) {
++            own = describe(info->imageCreateInfoShallow);
++            ownSize = info->memory.size;
++            ownType = info->memory.typeIndex;
++            ownDedicated = info->memory.dedicatedAllocation;
++        }
++        std::string apps = guestNamedOne ? "one that is not used" : "none";
++        if (image != VK_NULL_HANDLE) {
++            std::lock_guard<std::mutex> lock(mMutex);
++            auto* info = android::base::find(mImageInfo, image);
++            apps = info ? describe(info->imageCreateInfoShallow) : "unknown";
++        }
++        ERR("vkAllocateMemory: the driver refused ColorBuffer %u as an app's memory: %s. Asked for "
++            "%llu bytes of type %u (properties 0x%x). The ColorBuffer: %s, %llu bytes of type %u, "
++            "%s to its image. The app's image: %s. The handle: %s, memory types 0x%x.",
++            colorBuffer, string_VkResult(result),
++            static_cast<unsigned long long>(asked.allocationSize), asked.memoryTypeIndex, properties,
++            own.c_str(), ownSize, ownType, ownDedicated ? "dedicated" : "not dedicated",
++            apps.c_str(), string_VkResult(handleResult), handleTypes);
++    }
++
+     // Whether the guest maps the graphics memory shared with it for `device`.
+     bool dsaDeviceMapsSharedMemory(VkDevice device) {
+         std::lock_guard<std::mutex> lock(mMutex);

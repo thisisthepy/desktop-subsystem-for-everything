@@ -208,6 +208,12 @@ enum GuestStreamKind {
   GUEST_STREAM_KIND_COMMANDS = 0;
   // The pipe it keeps open for as long as it lives.
   GUEST_STREAM_KIND_PROCESS = 1;
+  // Not a program but the guest's kernel itself, which lends the renderer memory on it: the
+  // kernel's own pieces of the graphics memory the guest's programs map.
+  GUEST_STREAM_KIND_MEMORY = 2;
+  // The graphics commands of an app, which may use its own pictures alone and shows none. Those of
+  // GUEST_STREAM_KIND_COMMANDS are of the guest's own system.
+  GUEST_STREAM_KIND_APP = 3;
 }
 
 // Window manager to renderer: a program of the guest connected, and the renderer serves it
@@ -224,6 +230,13 @@ message GuestStream {
 // Renderer to window manager: the renderer has the connection. One it never says this of goes
 // to the next renderer.
 message GuestStreamTaken {
+  uint64 stream = 1;
+}
+
+// Renderer to window manager: a connection it had taken ended. The pipe a program keeps for as
+// long as it lives (GUEST_STREAM_KIND_PROCESS) says so that the program is done with the renderer,
+// which may end once none is left.
+message GuestStreamEnded {
   uint64 stream = 1;
 }
 
@@ -315,6 +328,15 @@ message PixelFrame {
 // of what it holds for it.
 message ForgetDisplay {
   uint32 display_id = 1;
+}
+
+// Window manager to renderer: the frames of display `display_id` start `rows` rows below the top
+// of its textures from now on, and those rows are clear: the host's window has a title bar there
+// that the guest does not draw. The sizes in TargetRequest and FrameDone count them. A renderer
+// starts with none, and ForgetDisplay takes them away.
+message DisplayTop {
+  uint32 display_id = 1;
+  uint32 rows = 2;
 }
 
 // Window manager to renderer: how much memory do you hold? With `give_back`, the renderer
@@ -417,5 +439,7 @@ message Envelope {
     GuestStream guest_stream = 20;
     GuestStreamTaken guest_stream_taken = 21;
     GraphicsHolders graphics_holders = 22;
+    DisplayTop display_top = 23;
+    GuestStreamEnded guest_stream_ended = 24;
   }
 }

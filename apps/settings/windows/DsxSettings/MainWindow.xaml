@@ -4,10 +4,10 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
     xmlns:l="clr-namespace:Dsx.Settings"
-    Title="{l:Text App_Title}"
-    Width="820"
-    Height="720"
-    MinWidth="520"
+    Title="{Binding WindowTitle, Mode=OneWay}"
+    Width="1040"
+    Height="760"
+    MinWidth="640"
     MinHeight="360"
     FontFamily="{StaticResource TextFont}"
     WindowStartupLocation="Manual"
@@ -24,37 +24,27 @@
         </Grid.RowDefinitions>
 
         <!-- Dims, and leaves the accent colour, while another window has the focus. -->
-        <ui:TitleBar Title="{l:Text App_Title}" Grid.Row="0" Height="48" Style="{StaticResource WindowTitleBar}">
+        <ui:TitleBar Title="{Binding WindowTitle, Mode=OneWay}" Grid.Row="0" Height="48" Style="{StaticResource WindowTitleBar}">
             <ui:TitleBar.Icon>
+                <!-- 16 px wide, then 4 px here and the library's 12 px: the title starts on the labels' column. -->
                 <ui:ImageIcon Width="16" Height="16" Margin="0,0,4,0" Source="pack://application:,,,/Assets/logo.png"
                               Style="{StaticResource WindowTitleBarIcon}" />
             </ui:TitleBar.Icon>
         </ui:TitleBar>
 
-        <Grid Grid.Row="1" Style="{StaticResource PageHeader}">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="Auto" />
-                <ColumnDefinition Width="*" />
-            </Grid.ColumnDefinitions>
-            <ui:Button x:Name="BackButton" Width="36" Height="36" MinWidth="36" Padding="0" Margin="0,0,12,0"
-                       Appearance="Transparent" Icon="{ui:SymbolIcon ArrowLeft24}" Click="OnBack"
-                       ToolTip="{l:Text Back}" AutomationProperties.Name="{l:Text Back}"
-                       Visibility="{Binding IsInstance, Converter={StaticResource Visible}}" />
-            <TextBlock Grid.Column="1" l:Words.Text="{Binding Title, Mode=OneWay}" Style="{StaticResource PageTitle}" />
-        </Grid>
+        <!-- What went wrong, over whatever page is open. Without any it takes no room. -->
+        <StackPanel Grid.Row="1" Margin="{DynamicResource PageHeaderMargin}" MaxWidth="{StaticResource PageMaxWidth}"
+                    Visibility="{Binding HasNotice, Mode=OneWay, Converter={StaticResource Visible}}">
+            <ui:InfoBar Title="{l:Text Error_Title}" Severity="Error" IsClosable="True"
+                        IsOpen="{Binding HasError, Mode=TwoWay}" Message="{Binding Error, Mode=OneWay}" />
+            <ui:InfoBar Title="{l:Text Missing_Title}" Severity="Error" IsClosable="False"
+                        IsOpen="{Binding IsMissing, Mode=OneWay}" Message="{Binding Missing, Mode=OneWay}" />
+            <ui:InfoBar Title="{l:Text Unreachable_Title}" Severity="Warning" IsClosable="False"
+                        IsOpen="{Binding IsUnreachable, Mode=OneWay}" Message="{l:Text Unreachable_Text}" />
+        </StackPanel>
 
-        <ScrollViewer x:Name="Scroller" Grid.Row="2" VerticalScrollBarVisibility="Auto">
-            <StackPanel Style="{StaticResource PageContent}">
-                <ui:InfoBar Title="{l:Text Error_Title}" Severity="Error" IsClosable="True"
-                            IsOpen="{Binding HasError, Mode=TwoWay}" Message="{Binding Error, Mode=OneWay}" />
-                <ui:InfoBar Title="{l:Text Missing_Title}" Severity="Error" IsClosable="False"
-                            IsOpen="{Binding IsMissing, Mode=OneWay}" Message="{Binding Missing, Mode=OneWay}" />
-                <ui:InfoBar Title="{l:Text Unreachable_Title}" Severity="Warning" IsClosable="False"
-                            IsOpen="{Binding IsUnreachable, Mode=OneWay}" Message="{l:Text Unreachable_Text}" />
-                <l:InstancesView Visibility="{Binding IsList, Converter={StaticResource Visible}}" />
-                <l:InstanceView DataContext="{Binding Open, Mode=OneWay}"
-                                Visibility="{Binding DataContext.IsInstance, RelativeSource={RelativeSource AncestorType={x:Type l:MainWindow}}, Converter={StaticResource Visible}}" />
-            </StackPanel>
-        </ScrollViewer>
+        <l:InstancesView Grid.Row="2" Visibility="{Binding IsList, Converter={StaticResource Visible}}" />
+        <!-- The settings of the system that is open, or nothing. -->
+        <ContentControl x:Name="Pages" Grid.Row="2" Focusable="False" />
     </Grid>
 </ui:FluentWindow>

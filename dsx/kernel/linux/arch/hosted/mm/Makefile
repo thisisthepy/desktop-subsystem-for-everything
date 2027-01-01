@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only OR Apache-2.0
-obj-y := census.o direct.o init.o fault.o host.o iter.o leave.o own.o pressure.o ranges.o refused.o space.o uaccess.o
+obj-y := census.o direct.o init.o fault.o host.o iter.o leave.o own.o pressure.o ranges.o refused.o lines.o space.o tables.o uaccess.o word.o
 ifdef CONFIG_HOSTED_WASM
 # The kernel's memory is one run of bytes: nothing is mapped in it, and nothing in it faults. So the
 # records of all its pages are there from the start (asm/records.h).
@@ -15,26 +15,34 @@ obj-$(CONFIG_HOSTED_ARM64) += direct_arm64.o
 obj-$(CONFIG_HOSTED_LOCK_WAIT) += queue.o
 endif
 obj-$(CONFIG_HOSTED_ARM64) += code_arm64.o
-obj-$(CONFIG_HOSTED_TEST_MEMORY) += away_test.o folio_test.o lists_test.o records_test.o report_test.o
-obj-$(CONFIG_HOSTED_TEST_MEMORY) += refused_test.o small_test.o stacks_test.o shortage_test.o table_test.o
+obj-$(CONFIG_HOSTED_TEST_MEMORY) += aside_test.o away_test.o folio_test.o lists_test.o records_test.o report_test.o
+obj-$(CONFIG_HOSTED_TEST_SHORTAGE) += shortage_look.o
+obj-$(CONFIG_HOSTED_TEST_MEMORY) += refused_test.o lines_test.o let_go_slabs_test.o small_test.o stacks_test.o shortage_test.o table_test.o
 obj-$(CONFIG_HOSTED_TEST_MEMORY) += end_test.o leave_test.o move_test.o
 obj-$(CONFIG_HOSTED_TEST_MEMORY) += own_test.o iter_test.o entered_test.o
 ifdef CONFIG_HOSTED_DOOR
-obj-$(CONFIG_HOSTED_TEST_MEMORY) += direct_test.o shown_test.o
+obj-$(CONFIG_HOSTED_TEST_MEMORY) += direct_test.o shown_test.o takes_test.o
 endif
 ifdef CONFIG_HOSTED_TEST_SPENT
 obj-$(CONFIG_HOSTED_TEST_MEMORY) += space_test.o gather_test.o
 endif
+ifndef CONFIG_HOSTED_WASM
+# In WebAssembly nothing faults, and no page is missing.
+obj-$(CONFIG_HOSTED_TEST_MEMORY) += word_test.o
+endif
 obj-$(CONFIG_HOSTED_TEST_PAGE) += page_said_test.o
 obj-$(CONFIG_HOSTED_TEST_PAGES_USED) += used.o
 CFLAGS_used.o := -DCONFIG_HOSTED_TEST_PAGES_USED=1 -DCONFIG_DEBUG_LIST=1 -DCONFIG_LIST_HARDENED=1
+obj-y += aside.o
 obj-$(CONFIG_CROSS_MEMORY_ATTACH) += process_vm.o
 obj-$(CONFIG_PAGE_REPORTING) += away.o let_go.o lists.o report.o shortage.o small.o stacks.o
-obj-$(CONFIG_HOSTED_PROCESS_STATES) += state.o
+obj-$(CONFIG_HOSTED_STATES) += state.o
+obj-$(CONFIG_HOSTED_SAID_STATES) += state_said.o
 obj-$(CONFIG_HOSTED_TEST_PROCESS_STATES) += state_test.o
-# The compile check builds both in a kernel without the option too.
-CFLAGS_state_test.o := -DCONFIG_HOSTED_PROCESS_STATES=1
-CFLAGS_state.o := -DCONFIG_HOSTED_PROCESS_STATES=1
+# The compile check builds these in a kernel without the option too.
+CFLAGS_state_test.o := -DCONFIG_HOSTED_STATES=1
+CFLAGS_state_said.o := -DCONFIG_HOSTED_STATES=1
+CFLAGS_state.o := -DCONFIG_HOSTED_STATES=1
 obj-$(CONFIG_HOSTED_TEST_RESIDENT) += resident.o
 ifeq ($(CONFIG_ANDROID_BINDER_IPC),y)
 obj-$(CONFIG_HOSTED_PROCESS_STATES) += calls.o

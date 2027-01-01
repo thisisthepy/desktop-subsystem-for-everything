@@ -29,8 +29,14 @@ dsw-system = { path = "../../system" }
 dsw-volume = { path = "../../volume" }
 # What the kernel's maker gives on the web alone.
 dsx-api = { path = "../../../../dsx/api" }
+dsx-base = { path = "../../../../dsx/base" }
 dsx-files = { path = "../../../../dsx/files" }
 dsx-memory = { path = "../../../../dsx/memory" }
+# What the guest says of its windows, and how a connection to it is used.
+dsx-guest-windows = { path = "../../../../dsx/protocol/guest_windows" }
+dsx-transport = { path = "../../../../dsx/protocol/transport" }
+# What a window hears of the user's keyboard and mouse, in the words that it has for that.
+dsx-window = { path = "../../../../dsx/window" }
 dsx-syscall = { path = "../../../../dsx/syscall", features = ["compartment-on-linux"] }
 
 [target.'cfg(windows)'.dependencies]

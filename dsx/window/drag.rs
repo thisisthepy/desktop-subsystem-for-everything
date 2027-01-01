@@ -15,6 +15,7 @@
 
 use std::io::{self, Read};
 
+use dsx_hal::clipboard_formats::HostFormat;
 use dsx_protocol::control;
 use dsx_protocol::host_api::types;
 
@@ -368,6 +369,30 @@ pub trait DragOutService: Send + Sync {
     /// Asks, on a connection of its own, whether an app drags out at `out`: its offer, with the
     /// connection that reads its files and ends it, or `None` when nothing is dragged.
     fn drag_out(&self, out: DragOut) -> Result<Option<OfferedDrag>, DragOutError>;
+}
+
+/// What a drop does, or did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DropAction {
+    #[default]
+    None,
+    Copy,
+    Move,
+    /// The app asks its user.
+    Ask,
+}
+
+/// What an app of a guest whose apps are desktop apps drags, for the host's other programs. They
+/// are given its content in their own forms when they take the drop, and its files where the host
+/// has them.
+pub trait DraggedOut: Send {
+    fn formats(&self) -> Vec<HostFormat>;
+    /// The whole paths of its files on the host.
+    fn files(&self) -> Vec<String>;
+    /// The content in `format`, in the guests' form. It is asked for while a program waits.
+    fn read(&mut self, format: HostFormat) -> Option<Vec<u8>>;
+    /// The drag is over, and this was done with it.
+    fn ended(&mut self, action: DropAction);
 }
 
 #[cfg(test)]

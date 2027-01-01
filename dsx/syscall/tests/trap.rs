@@ -310,8 +310,18 @@ fn looked_at_from_outside(kernel: &Channel, results_at: u64) {
     guest_thread::waiting(kernel, |it| {
         assert!(it.set_extended(&bytes));
         let (now, its) = it.extended().unwrap();
-        assert_eq!((&now[last.clone()], its), (&bytes[last], parts));
+        assert_eq!((&now[last.clone()], its), (&bytes[last.clone()], parts));
         assert!(!it.set_extended(&bytes[..100]));
+        // Bits of MXCSR that no processor has, a part that none has, and a form that is none: the
+        // host's kernel would end the thread's way back with them.
+        if cfg!(target_arch = "x86_64") {
+            for (at, len) in [(24, 4), (512, 8), (520, 1)] {
+                let mut broken = bytes.clone();
+                broken[at..at + len].fill(0xff);
+                assert!(!it.set_extended(&broken), "{len} bytes at {at}");
+            }
+            assert_eq!(it.extended().unwrap().0[last.clone()], bytes[last.clone()]);
+        }
         assert!(it.set_extended(&state.0));
     });
     // Each of them is a call to the host when the kernel's process makes it.

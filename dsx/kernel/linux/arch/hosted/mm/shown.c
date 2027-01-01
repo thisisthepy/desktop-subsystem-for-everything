@@ -12,17 +12,16 @@
  * What is not in them, for whatever reason, is no error: the code leaves its compartment at the touch
  * and goes on in the kernel's process, where it is mapped.
  *
- * A processor may remember what it looked up. On x86-64 it does so only until its thread is back in the
- * program: the way in and the way out both change to other tables, and no entry outlives that. So a
- * mapping is forgotten everywhere once each processor that ran a program's thread has taken an interrupt,
- * since the kernel takes one of a processor only after that processor's thread left the kernel's code in
- * its compartment.
+ * A processor may remember what it looked up. The kernel's tables have a number of their own (an ASID, a
+ * PCID), and what was looked up in them outlives the way out. Only code in a compartment can have the
+ * processors forget what belongs to that compartment. So each flush has a number, and a thread that enters
+ * the kernel's code when there was one since then forgets first (hosted_shown_visit()). One that entered
+ * before is out once its processor took an interrupt: the kernel takes one of a processor only after that
+ * processor's thread left the kernel's code in its compartment.
  *
- * On ARM64 the kernel's tables have a number of their own, and what was looked up in them outlives the way
- * out. Only code in a compartment can have the processors forget what belongs to that compartment. So each
- * flush has a number, and a thread that enters the kernel's code when there was one since its compartment
- * last forgot does that first (hosted_shown_visit()). One that entered before is out once its processor
- * took the interrupt.
+ * On ARM64 one thread has every processor of its compartment forget, so the last flush that was heard of is
+ * the compartment's. On x86-64 a thread has only the processor forget that it is on, so it is the thread's:
+ * the host has a processor forget everything when a thread comes to it that was not the last one there.
  */
 
 #include <linux/atomic.h>
@@ -35,6 +34,7 @@
 #include <linux/slab.h>
 #include <linux/smp.h>
 
+#include <asm/carries.h>
 #include <asm/direct.h>
 #include <asm/door.h>
 #include <asm/host.h>
@@ -71,14 +71,12 @@ static unsigned long begins __ro_after_init;
 /* How many mappings were cleared, and how many of them no processor remembers. */
 static atomic_long_t cleared = ATOMIC_LONG_INIT(0);
 static atomic_long_t forgotten = ATOMIC_LONG_INIT(0);
-#ifdef CONFIG_HOSTED_ARM64
 /* How many flushes began. */
 static atomic_long_t flushes = ATOMIC_LONG_INIT(0);
-#endif
 
 int __init hosted_shown_start(void)
 {
-	unsigned long count = (VMALLOC_END - VMALLOC_START) >> PUD_SHIFT;
+	unsigned long count = (VMALLOC_END - VMALLOC_START) >> HOSTED_SHOWN_WHOLE_SHIFT;
 	unsigned long *tables;
 
 	if (!hosted_host->inside)
@@ -97,7 +95,7 @@ int __init hosted_shown_start(void)
 /* The entry for the page at `address`, or NULL without a table for it. */
 static unsigned long *entry_of(unsigned long address, bool make)
 {
-	unsigned long *table = shown + ((address - VMALLOC_START) >> PMD_SHIFT);
+	unsigned long *table = shown + ((address - VMALLOC_START) >> HOSTED_SHOWN_TABLE_SHIFT);
 	unsigned long is = READ_ONCE(*table);
 
 	if (!is) {
@@ -117,7 +115,7 @@ static unsigned long *entry_of(unsigned long address, bool make)
 		}
 	}
 	return (unsigned long *)__va((is & SHOWN_PLACE) - begins) +
-	       ((address >> PAGE_SHIFT) & (PTRS_PER_PTE - 1));
+	       ((address >> PAGE_SHIFT) & (HOSTED_SHOWN_ENTRIES - 1));
 }
 
 void hosted_shown_set(unsigned long address, pte_t pte)
@@ -154,30 +152,32 @@ void hosted_shown_clear(unsigned long address)
 static bool may_remember(int cpu, void *unused)
 {
 	/* After the entry was cleared: a thread that begins later reads the tables later. */
-	return cpu_curr_snapshot(cpu)->mm;
+	return cpu_curr_snapshot(cpu)->mm || hosted_carrier(cpu);
 }
 
 static void nothing(void *unused)
 {
 }
 
-#ifdef CONFIG_HOSTED_ARM64
 void hosted_shown_visit(void)
 {
-	mm_context_t *context = &current->mm->context;
+#ifdef CONFIG_HOSTED_ARM64
+	long *forgot = &current->mm->context.forgot;
+#else
+	long *forgot = &hosted_door_here()->forgot;
+#endif
 	long flush;
 
 	if (!shown)
 		return;
 	/* With what was cleared before that flush began. */
 	flush = atomic_long_read_acquire(&flushes);
-	if (READ_ONCE(context->forgot) == flush)
+	if (READ_ONCE(*forgot) == flush)
 		return;
 	/* Another thread that sees the number skips this, so it is written once it is so. */
-	if (hosted_direct_forget(&current->thread.door.state))
-		smp_store_release(&context->forgot, flush);
+	if (hosted_direct_forget(HOSTED_DIRECT_TOLD))
+		smp_store_release(forgot, flush);
 }
-#endif
 
 void hosted_shown_flush(void)
 {
@@ -190,11 +190,9 @@ void hosted_shown_flush(void)
 	was = atomic_long_read_acquire(&forgotten);
 	if (was - upto >= 0)
 		return;
-#ifdef CONFIG_HOSTED_ARM64
 	/* After the entries were cleared, and before it is seen who runs. */
 	atomic_long_inc_return(&flushes);
-#endif
-	/* The caller's own processor forgets by this. */
+	/* The caller's own processor forgets at its next visit. */
 	hosted_go_outside();
 	on_each_cpu_cond(may_remember, nothing, NULL, true);
 	while (was - upto < 0 && !atomic_long_try_cmpxchg_release(&forgotten, &was, upto))

@@ -1,0 +1,45 @@
+[package]
+name = "dsx-renderer"
+version = "0.1.0"
+description = "The graphics renderer as a program of its own, and the window manager's side that starts it"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+dsx-base.workspace = true
+# What the renderer counts, which GPU it is asked for, and the guest's graphics memory.
+dsx-hal.workspace = true
+# The connections of the guest's programs, which the window manager takes and hands over.
+dsx-process.workspace = true
+dsx-protocol.workspace = true
+dsx-transport.workspace = true
+# The windows' textures, which the frames go into.
+dsx-window.workspace = true
+# A Vulkan driver's manifest is JSON.
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+# The renderer's entry points.
+dsx-gfx-sys.workspace = true
+# The memory the guest's kernel lends, and where its pages are committed.
+dsx-kernel.workspace = true
+dsx-memory.workspace = true
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    # The Vulkan drivers a GPU's display driver registers.
+    "Wdk_Graphics_Direct3D",
+    "Win32_Globalization",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_Storage_Packaging_Appx",
+] }

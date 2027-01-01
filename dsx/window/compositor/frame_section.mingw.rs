@@ -158,12 +158,39 @@ impl FrameView {
     /// Writes `bytes` at the start of the section. False, and nothing written, when they do
     /// not fit.
     pub fn write(&self, bytes: &[u8]) -> bool {
-        if bytes.len() > self.view.len {
+        self.write_below(0, bytes)
+    }
+
+    /// Writes `bytes` after `above` bytes of zeros at the start of the section. False, and nothing
+    /// written, when they do not fit.
+    pub fn write_below(&self, above: usize, bytes: &[u8]) -> bool {
+        let fits = above.checked_add(bytes.len());
+        if fits.is_none_or(|all| all > self.view.len) {
             return false;
         }
         // SAFETY: within the mapped view; the window manager reads it only after the frame is
         // said to be there.
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.view.base, bytes.len()) };
+        unsafe {
+            std::ptr::write_bytes(self.view.base, 0, above);
+            let below = self.view.base.add(above);
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), below, bytes.len());
+        }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn x_fr9_a_frame_read_back_leaves_the_rows_of_the_hosts_title_bar_clear() {
+        let section = FrameSection::new(16).unwrap();
+        let view = FrameView::map(section.handle()).unwrap();
+        assert!(view.write(&[7; 16]));
+        assert!(view.write_below(4, &[1, 2, 3, 4]));
+        assert_eq!(section.read(9).unwrap(), [0, 0, 0, 0, 1, 2, 3, 4, 7]);
+        assert!(!view.write_below(section.bytes() * 1024, &[1]));
+        assert!(!view.write_below(usize::MAX, &[1]));
     }
 }

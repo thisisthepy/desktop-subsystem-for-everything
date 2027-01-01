@@ -26,6 +26,8 @@
 
 #include <asm/pgtable.h>
 
+#include <asm/branches.h>
+
 #include "bpf_jit.h"
 
 /* The processor's registers, by their numbers in its instructions. */
@@ -207,10 +209,53 @@ static void pop(struct jit *jit, u8 reg)
 	put(jit, 0x58 | (reg & 7), 1);
 }
 
-static void call(struct jit *jit, u64 function)
+/*
+ * This code is too far from the kernel's for a jump to the functions that the kernel's own branches go by
+ * (asm/branches.h). Where the processor may foresee one, it goes by no instruction that is foreseen.
+ */
+static bool plain_branches(void)
 {
-	mov_imm64(jit, N_AX, function);
-	put(jit, 0xd0ff, 2);
+	return hosted_branches[0] == HOSTED_BRANCHES_PLAIN;
+}
+
+/* Whether a return is the processor's own, as it is in the kernel's functions for the same processor. */
+static bool plain_returns(void)
+{
+	return plain_branches() || hosted_branches[0] == HOSTED_BRANCHES_UNFORESEEN;
+}
+
+/* What follows is in the upper half of a cache line. The code begins where one does. */
+static void to_upper_half(struct jit *jit)
+{
+	while (!(jit->at & 32))
+		put(jit, 0x90, 1);			/* nop */
+}
+
+/* A far return to the address in a register, with the selector that the code has. */
+static void go_far(struct jit *jit, u8 to)
+{
+	push(jit, to);
+	push(jit, to);
+	put(jit, 0x08244c8c, 4);			/* mov %cs, 8(%rsp) */
+	put(jit, 0xcb48, 2);				/* lretq: selects_here() in kernel/door_x86_64.c knows it */
+	put(jit, 0xcc, 1);				/* int3 */
+}
+
+/* To the address in a register, where that is not to be foreseen: as BRANCH in lib/branches_x86_64.S. */
+static void go_unforeseen(struct jit *jit, u8 to)
+{
+	if (!plain_returns()) {
+		go_far(jit, to);
+		return;
+	}
+	put(jit, 0xe8, 1);				/* call 1f */
+	put(jit, 7, 4);
+	put(jit, 0x90f3, 2);				/* 2: pause */
+	put(jit, 0xe8ae0f, 3);				/* lfence */
+	put(jit, 0xf9eb, 2);				/* jmp 2b */
+	op_mem(jit, 0, true, OP_STORE, to, N_SP, 0);	/* 1: mov to, (%rsp) */
+	put(jit, 0xc3, 1);				/* ret */
+	put(jit, 0xcc, 1);				/* int3 */
 }
 
 /* A jump, on a condition or always (`cc` below 0), to a place in the code. */
@@ -235,6 +280,24 @@ static void land(struct jit *jit, u32 from)
 	struct jit distance = { .out = jit->out, .at = from - 4 };
 
 	put(&distance, jit->at - from, 4);
+}
+
+static void call(struct jit *jit, u64 function)
+{
+	u32 over, far;
+
+	mov_imm64(jit, N_AX, function);
+	if (plain_branches()) {
+		to_upper_half(jit);
+		put(jit, 0xd0ff, 2);			/* call *%rax */
+		return;
+	}
+	over = jump_ahead(jit, -1);
+	far = jit->at;
+	go_unforeseen(jit, N_AX);
+	land(jit, over);
+	put(jit, 0xe8, 1);				/* call */
+	put(jit, far - (jit->at + 4), 4);
 }
 
 /*
@@ -274,7 +337,14 @@ static void put_back(struct jit *jit)
 static void leave(struct jit *jit)
 {
 	put_back(jit);
+	if (!plain_returns()) {
+		pop(jit, SPARE);
+		go_far(jit, SPARE);
+		return;
+	}
+	to_upper_half(jit);
 	put(jit, 0xc3, 1);				/* ret */
+	put(jit, 0xcc, 1);				/* int3 */
 }
 
 /*
@@ -301,7 +371,12 @@ static void tail_call(struct jit *jit)
 	op_mem(jit, 0, true, OP_LOAD, SPARE, SPARE, offsetof(struct bpf_prog, bpf_func));
 	op_imm(jit, true, EXT_IMM_ADD, SPARE, JUMPED_IN);
 	put_back(jit);
-	put(jit, 0xe3ff41, 3);				/* jmp *%r11 */
+	if (plain_branches()) {
+		to_upper_half(jit);
+		put(jit, 0xe3ff41, 3);			/* jmp *%r11 */
+	} else {
+		go_unforeseen(jit, SPARE);
+	}
 	land(jit, outside);
 	land(jit, many);
 	land(jit, none);

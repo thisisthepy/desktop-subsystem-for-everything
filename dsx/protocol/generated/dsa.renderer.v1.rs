@@ -133,6 +133,14 @@ pub struct GuestStreamTaken {
     #[prost(uint64, tag = "1")]
     pub stream: u64,
 }
+/// Renderer to window manager: a connection it had taken ended. The pipe a program keeps for as
+/// long as it lives (GUEST_STREAM_KIND_PROCESS) says so that the program is done with the renderer,
+/// which may end once none is left.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct GuestStreamEnded {
+    #[prost(uint64, tag = "1")]
+    pub stream: u64,
+}
 /// Renderer to window manager: display `display_id` has a new frame in a color buffer of
 /// `width` x `height` pixels; where does it go? The renderer waits for the Target with the
 /// same `request`.
@@ -260,6 +268,17 @@ pub struct ForgetDisplay {
     #[prost(uint32, tag = "1")]
     pub display_id: u32,
 }
+/// Window manager to renderer: the frames of display `display_id` start `rows` rows below the top
+/// of its textures from now on, and those rows are clear: the host's window has a title bar there
+/// that the guest does not draw. The sizes in TargetRequest and FrameDone count them. A renderer
+/// starts with none, and ForgetDisplay takes them away.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct DisplayTop {
+    #[prost(uint32, tag = "1")]
+    pub display_id: u32,
+    #[prost(uint32, tag = "2")]
+    pub rows: u32,
+}
 /// Window manager to renderer: how much memory do you hold? With `give_back`, the renderer
 /// first gives back the memory it is not using (no task window is shown).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
@@ -366,7 +385,7 @@ pub struct GraphicsHolders {
 pub struct Envelope {
     #[prost(
         oneof = "envelope::Body",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24"
     )]
     pub body: ::core::option::Option<envelope::Body>,
 }
@@ -418,6 +437,10 @@ pub mod envelope {
         GuestStreamTaken(super::GuestStreamTaken),
         #[prost(message, tag = "22")]
         GraphicsHolders(super::GraphicsHolders),
+        #[prost(message, tag = "23")]
+        DisplayTop(super::DisplayTop),
+        #[prost(message, tag = "24")]
+        GuestStreamEnded(super::GuestStreamEnded),
     }
 }
 /// The protocol version. CURRENT goes up when the meaning of existing messages changes.
@@ -709,6 +732,12 @@ pub enum GuestStreamKind {
     Commands = 0,
     /// The pipe it keeps open for as long as it lives.
     Process = 1,
+    /// Not a program but the guest's kernel itself, which lends the renderer memory on it: the
+    /// kernel's own pieces of the graphics memory the guest's programs map.
+    Memory = 2,
+    /// The graphics commands of an app, which may use its own pictures alone and shows none. Those of
+    /// GUEST_STREAM_KIND_COMMANDS are of the guest's own system.
+    App = 3,
 }
 impl GuestStreamKind {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -719,6 +748,8 @@ impl GuestStreamKind {
         match self {
             Self::Commands => "GUEST_STREAM_KIND_COMMANDS",
             Self::Process => "GUEST_STREAM_KIND_PROCESS",
+            Self::Memory => "GUEST_STREAM_KIND_MEMORY",
+            Self::App => "GUEST_STREAM_KIND_APP",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -726,6 +757,8 @@ impl GuestStreamKind {
         match value {
             "GUEST_STREAM_KIND_COMMANDS" => Some(Self::Commands),
             "GUEST_STREAM_KIND_PROCESS" => Some(Self::Process),
+            "GUEST_STREAM_KIND_MEMORY" => Some(Self::Memory),
+            "GUEST_STREAM_KIND_APP" => Some(Self::App),
             _ => None,
         }
     }

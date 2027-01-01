@@ -4,7 +4,10 @@
 use std::path::Path;
 
 use dsl_base_protocol::settings::{user_name, ROOT};
-use dsl_integration_protocol::{DistributionMemory, DistributionState, OpenShell};
+use dsl_integration_protocol::{
+    AttachedDisk, DistributionMemory, DistributionState, OpenShell, Variable,
+};
+use dsx_process::console::TerminalInput;
 use dsx_process::session::SessionState;
 use dsx_process::shell_client::{self, ShellReply, ShellStream};
 use dsx_process::terminal::ShellSpec;
@@ -14,12 +17,15 @@ use crate::choosing::{default_id, named};
 use crate::distros::display_name;
 use crate::first_user::{GIVEN_UP, NAME_NOT_TAKEN};
 use crate::integration::opener;
-use crate::integration::shares::Chosen;
+use crate::integration::passed::passed;
 use crate::integration::shell_folder::{Folder, Places};
 use crate::own_settings::{self, Setting};
 use crate::starting::{self, Service};
+use crate::systems::{desktop_of, kernel_of};
+use crate::windows::paths::Paths;
 use crate::{
-    command_line, data_files, disk_use, features, first_user, install, layout, terminal_window,
+    command_line, data_files, disk_use, disks, features, first_user, install, layout, ssh,
+    terminal_window,
 };
 
 /// The words after `dsl shell`.
@@ -62,7 +68,7 @@ impl<'a> ShellWords<'a> {
 /// The folder the shell starts in: what `--cd` names, and else the current folder, or the home
 /// with a line that says why.
 fn start_folder(state: &Path, id: &str, cd: Option<&str>) -> Result<Folder, String> {
-    let places = Places::of(&Chosen::read(state, id));
+    let places = Places::of(state, id);
     if let Some(cd) = cd {
         return places.chosen(cd);
     }
@@ -87,6 +93,7 @@ fn shell_of(id: &str, user: &str, command: String, spec: &ShellSpec, folder: Fol
         pty: spec.pty,
         folder: folder.at,
         folder_or_home: folder.or_home,
+        variables: Vec::new(),
     }
 }
 
@@ -102,7 +109,31 @@ pub fn shell(state: &Path, asked: &ShellWords<'_>) -> Result<i32, String> {
         first_user::wait(state, &id)?;
     }
     let command = asked.command.map(command_line::line).unwrap_or_default();
-    run_here(state, &id, &user, command, folder)
+    let paths = Paths::new(state);
+    let value_of = |name: &str| std::env::var(name).ok();
+    let (variables, wrong) = passed(value_of, |path| paths.to_guest(&id, path));
+    for why in wrong {
+        eprintln!("dsl: {why}");
+    }
+    run_here(state, &id, &user, command, folder, variables)
+}
+
+/// Is the distribution `id` for one connection of the host's SSH, whose bytes are this program's input and
+/// output, and gives the code its server ends with.
+pub fn ssh(state: &Path, id: &str) -> Result<i32, String> {
+    let id = named(state, Some(id))?;
+    // Nobody can be asked here: this program's input is SSH's.
+    if first_user::is_needed(state, &id) {
+        return Err(format!(
+            "{id} has no default user yet: open it once with `dsl shell -d {id}`"
+        ));
+    }
+    run_here(state, &id, "", ssh::server(state)?, home(), Vec::new())
+}
+
+/// Has root of the distribution `id` run `command` in this terminal, and gives the code it ends with.
+pub fn run_as_root(state: &Path, id: &str, command: String) -> Result<i32, String> {
+    run_here(state, id, ROOT, command, home(), Vec::new())
 }
 
 fn run_here(
@@ -111,10 +142,13 @@ fn run_here(
     user: &str,
     command: String,
     folder: Folder,
+    variables: Vec<Variable>,
 ) -> Result<i32, String> {
     data_files::tell_if_carried(state, id);
     let spec = shell_client::here(Vec::new());
-    let connection = opener::shell(state, shell_of(id, user, command, &spec, folder))?;
+    let mut asked = shell_of(id, user, command, &spec, folder);
+    asked.variables = variables;
+    let connection = opener::shell(state, asked)?;
     shell_client::run(connection, spec.pty)
 }
 
@@ -125,11 +159,13 @@ pub fn start(state: &Path, name: Option<&str>) -> Result<(), String> {
     opener::start(state, &id)
 }
 
-/// Ends one distribution, the default one without a name, and returns once it is off. With the
-/// last one DSL ends too.
+/// Ends one distribution and its desktops, the default one without a name, and returns once it is off.
+/// With the last one DSL ends too.
 pub fn stop(state: &Path, name: Option<&str>, force: bool) -> Result<(), String> {
     let id = named(state, name)?;
-    opener::stop(state, &id, force)?;
+    for id in install::read_installed(state).all_of(&id) {
+        opener::stop(state, &id, force)?;
+    }
     wait_if_over(state)
 }
 
@@ -165,19 +201,30 @@ pub fn set_default_user(state: &Path, id: &str, user: &str) -> Result<(), String
 }
 
 fn is_up(state: &Path, id: &str) -> Result<bool, String> {
+    Ok(state_of(state, id)? == Some(DistributionState::Running))
+}
+
+/// Whether nothing of the distribution `id` runs, nor is about to.
+pub fn is_off(state: &Path, id: &str) -> Result<bool, String> {
+    let now = state_of(state, id)?;
+    Ok(now.is_none_or(|now| now == DistributionState::Stopped))
+}
+
+/// How the distribution `id` is; `None` when DSL does not run, or has nothing to say of it.
+fn state_of(state: &Path, id: &str) -> Result<Option<DistributionState>, String> {
     let now = opener::watch_distributions(state)?.and_then(|mut told| told.next());
     let mut now = now.into_iter().flatten();
-    Ok(now.any(|one| one.id == id && one.state() == DistributionState::Running))
+    Ok(now.find(|one| one.id == id).map(|one| one.state()))
 }
 
 /// An error when the distribution has no such user, or no shell opens for them.
 fn look_for(state: &Path, id: &str, user: &str) -> Result<(), String> {
-    said(state, id, user, "exit").map(drop)
+    said(state, id, user, "exit", None).map(drop)
 }
 
 /// What `command` says when root of the distribution runs it.
 pub fn said_to_root(state: &Path, id: &str, command: &str) -> Result<String, String> {
-    match said(state, id, ROOT, command)? {
+    match said(state, id, ROOT, command, None)? {
         (0, text) => Ok(String::from_utf8_lossy(&text).into_owned()),
         (code, _) => Err(format!("`{command}` ended with {code} in {id}")),
     }
@@ -186,7 +233,15 @@ pub fn said_to_root(state: &Path, id: &str, command: &str) -> Result<String, Str
 /// The most that is read of what a command says.
 const MOST: usize = 4 << 20;
 
-fn said(state: &Path, id: &str, user: &str, command: &str) -> Result<(i32, Vec<u8>), String> {
+/// What `command` says and the code it ends with, when `user` of the distribution runs it and it reads
+/// `typed`.
+fn said(
+    state: &Path,
+    id: &str,
+    user: &str,
+    command: &str,
+    typed: Option<&[u8]>,
+) -> Result<(i32, Vec<u8>), String> {
     let spec = ShellSpec {
         command: Vec::new(),
         rows: 0,
@@ -195,6 +250,11 @@ fn said(state: &Path, id: &str, user: &str, command: &str) -> Result<(i32, Vec<u
     };
     let asked = shell_of(id, user, command.to_owned(), &spec, home());
     let mut shell = ShellStream::new(opener::shell(state, asked)?);
+    if let Some(typed) = typed {
+        let input = shell.input()?;
+        input.write(typed)?;
+        input.end()?;
+    }
     let mut text = Vec::new();
     loop {
         match shell.reply()? {
@@ -220,9 +280,19 @@ fn home() -> Folder {
     }
 }
 
-/// Opens a terminal window that asks for the default user of the distribution `id`, for the
-/// settings app.
-pub fn set_up_user(state: &Path, id: &str) -> Result<(), String> {
+/// Keeps that the first settings of the distribution `id`, or of DSL itself without one, were gone through or
+/// left for later, so that the settings app does not open them by itself again.
+pub fn guided(state: &Path, id: Option<&str>) -> Result<(), String> {
+    let id = id.map(|id| named(state, Some(id))).transpose()?;
+    layout::make_folder(state).map_err(|why| format!("{}: {why}", state.display()))?;
+    let path = layout::guided(state, id.as_deref());
+    dsx_files::file_write::replace_on_disk(&path, b"", "new")
+        .map_err(|why| format!("{}: {why}", path.display()))
+}
+
+/// Opens a terminal window with a shell in the distribution `id`, which asks for its default user when
+/// there is none, for the settings app.
+pub fn open_terminal(state: &Path, id: &str) -> Result<(), String> {
     let id = named(state, Some(id))?;
     // One that does not start is told here, and not in a window that closes at once.
     opener::start(state, &id)?;
@@ -235,7 +305,30 @@ pub fn set_up_user(state: &Path, id: &str) -> Result<(), String> {
 pub fn add_user(state: &Path, id: &str, user: &str) -> Result<i32, String> {
     let id = named(state, Some(id))?;
     let command = add_user_line(&user_name(user)?);
-    run_here(state, &id, ROOT, command, home())
+    run_here(state, &id, ROOT, command, home(), Vec::new())
+}
+
+/// Makes a user as [`add_user`] does, whose password is given and not typed in a terminal, and gives the
+/// code that ended with. `user` is a name of [`first_user::is_new_name`].
+pub fn add_user_with(state: &Path, id: &str, user: &str, password: &str) -> Result<i32, String> {
+    if password.is_empty() || password.contains(['\n', '\r', '\0']) {
+        return Err("a password is one line that is not empty".to_owned());
+    }
+    let typed = format!("{user}:{password}\n");
+    let line = add_user_with_line(user);
+    said(state, id, ROOT, &line, Some(typed.as_bytes())).map(|(code, _)| code)
+}
+
+/// `chpasswd` reads the name and the password. Nothing else gets what is typed, and the line has none of it:
+/// every program of the distribution may read the words another one was started with.
+fn add_user_with_line(user: &str) -> String {
+    format!(
+        "shell=/bin/bash; [ -x $shell ] || shell=/bin/sh; \
+         useradd -m -s $shell {user} < /dev/null || exit {NAME_NOT_TAKEN}; \
+         for group in adm cdrom sudo dip plugdev wheel; do \
+         if grep -q \"^$group:\" /etc/group; then usermod -a -G $group {user} < /dev/null; fi; done; \
+         chpasswd || {{ userdel -r {user} < /dev/null > /dev/null 2>&1; exit {GIVEN_UP}; }}"
+    )
 }
 
 fn add_user_line(user: &str) -> String {
@@ -266,6 +359,8 @@ struct How {
     state: &'static str,
     problem: String,
     memory: Option<DistributionMemory>,
+    /// The disks of the host that it was given.
+    disks: Vec<AttachedDisk>,
 }
 
 /// How each distribution is, without starting anything.
@@ -288,13 +383,16 @@ fn how(state: &Path) -> Result<Vec<How>, String> {
             state: known.map_or("stopped", |one| crate::settings::word(one.state())),
             problem: known.map(|one| one.problem.clone()).unwrap_or_default(),
             memory: used.iter().find(|one| one.id == *id).cloned(),
+            disks: known.map(|one| one.disks.clone()).unwrap_or_default(),
         }
     };
     Ok(installed.ids().iter().map(one).collect())
 }
 
-/// What `dsl status` says: how DSL is, and each distribution. It starts nothing.
-pub fn status(state: &Path, as_json: bool) -> Result<String, String> {
+/// What `dsl status` says: how DSL is, and each distribution, or `only` one with its desktops. It starts
+/// nothing.
+pub fn status(state: &Path, only: Option<&str>, as_json: bool) -> Result<String, String> {
+    let only = only.map(|id| named(state, Some(id))).transpose()?;
     let now = match Service::connect(state)? {
         Some(mut service) => service.status()?,
         None => None,
@@ -311,16 +409,21 @@ pub fn status(state: &Path, as_json: bool) -> Result<String, String> {
         }
         None => ("stopped", starting::last_end(state)),
     };
-    let how = how(state)?;
+    let mut how = how(state)?;
+    // Counting the files of the others would be for nothing.
+    how.retain(|one| {
+        only.as_deref()
+            .is_none_or(|id| kernel_of(&one.id) == kernel_of(id))
+    });
     let default = default_id(state);
     let disk = |id: &str| {
         let folder = layout::distribution(state, id);
         disk_use::taken(&folder).map_err(|why| format!("{}: {why}", folder.display()))
     };
+    let is_desktop = |one: &&How| desktop_of(&one.id).is_some();
     if as_json {
-        let mut distributions = Vec::new();
-        for one in &how {
-            distributions.push(json!({
+        let about = |one: &How| -> Result<Value, String> {
+            Ok(json!({
                 "id": one.id,
                 "name": display_name(&one.id),
                 "state": one.state,
@@ -335,7 +438,16 @@ pub fn status(state: &Path, as_json: bool) -> Result<String, String> {
                     "file_kb": used.file_kb,
                 })),
                 "disk_bytes": disk(&one.id)?,
-            }));
+                "disks": disks::shown(&one.disks),
+            }))
+        };
+        let mut distributions = Vec::new();
+        for one in how.iter().filter(|one| !is_desktop(one)) {
+            let its = how.iter().filter(is_desktop);
+            let its = its.filter(|desktop| kernel_of(&desktop.id) == one.id);
+            let mut distribution = about(one)?;
+            distribution["desktops"] = its.map(about).collect::<Result<Vec<_>, _>>()?.into();
+            distributions.push(distribution);
         }
         let all: Value = json!({
             "state": word,
@@ -362,8 +474,11 @@ pub fn status(state: &Path, as_json: bool) -> Result<String, String> {
             ),
             None => String::new(),
         };
+        // One that the user made has no other name than its id.
+        let name = Some(display_name(&one.id)).filter(|name| *name != one.id);
+        let name = name.map(|name| format!("{name}, ")).unwrap_or_default();
         lines.push(format!(
-            "{mark} {:<16} {:<8} {}, {memory}disk {}",
+            "{mark} {:<16} {:<8} {name}{}, {memory}disk {}",
             one.id,
             one.state,
             match first_user::shown_settings(state, &one.id).default_user {
@@ -372,6 +487,13 @@ pub fn status(state: &Path, as_json: bool) -> Result<String, String> {
             },
             size(disk(&one.id)?)
         ));
+        for given in &one.disks {
+            let at = match given.places.is_empty() {
+                true => format!("/dev/{}", given.name),
+                false => given.places.join(", "),
+            };
+            lines.push(format!("  {} at {at}", given.disk));
+        }
     }
     Ok(lines.join("\n"))
 }
@@ -478,7 +600,7 @@ mod tests {
         let state = two("status");
         crate::choosing::set_default(&state, "b").unwrap();
         set_default_user(&state, "a", "ana").unwrap();
-        let said: Value = serde_json::from_str(&status(&state, true).unwrap()).unwrap();
+        let said: Value = serde_json::from_str(&status(&state, None, true).unwrap()).unwrap();
         assert_eq!(said["state"], "stopped");
         let [a, b] = [0, 1].map(|at| said["distributions"][at].clone());
         assert_eq!((&a["id"], &a["state"]), (&json!("a"), &json!("stopped")));
@@ -490,13 +612,40 @@ mod tests {
         assert_eq!(b["default_user"], Value::Null);
         assert_eq!(a["memory"], Value::Null);
         assert!(a["disk_bytes"].is_u64());
-        let said = status(&state, false).unwrap();
+        let said = status(&state, None, false).unwrap();
         assert!(said.contains("* b") && said.contains("  a"), "{said}");
+        // A desktop with a file system of its own is one of its distribution's.
+        std::fs::create_dir_all(layout::distribution(&state, "a+zorin-18-core")).unwrap();
+        std::fs::write(layout::installed(&state), "a\nb\na+zorin-18-core\n").unwrap();
+        let said: Value = serde_json::from_str(&status(&state, None, true).unwrap()).unwrap();
+        assert_eq!(said["distributions"].as_array().unwrap().len(), 2);
+        let desktops = |at: usize| said["distributions"][at]["desktops"].as_array().unwrap();
+        assert_eq!(desktops(0)[0]["id"], "a+zorin-18-core");
+        assert!(desktops(1).is_empty());
+        let only = status(&state, Some("a"), true).unwrap();
+        let only: Value = serde_json::from_str(&only).unwrap();
+        assert_eq!(only["distributions"], json!([said["distributions"][0]]));
         // Ending one that is off does nothing.
         stop(&state, Some("a"), false).unwrap();
         stop_all_by_force(&state).unwrap();
         assert!(stop(&state, Some("c"), false).is_err());
         assert!(!layout::ended(&state).exists() && !layout::log(&state).exists());
+        std::fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
+    fn l_fr2_the_status_has_each_distributions_name() {
+        let state = two("names");
+        std::fs::create_dir_all(layout::distribution(&state, "ubuntu-26.04")).unwrap();
+        std::fs::write(layout::installed(&state), "a\nubuntu-26.04\n").unwrap();
+        let said = status(&state, None, false).unwrap();
+        let line = |id: &str| said.lines().find(|line| line.contains(id)).unwrap();
+        assert!(
+            line("ubuntu-26.04").contains(" Ubuntu 26.04 LTS, "),
+            "{said}"
+        );
+        assert!(line("* a").contains("stopped  no user yet"), "{said}");
+        assert!(!said.contains("Server"), "{said}");
         std::fs::remove_dir_all(state).unwrap();
     }
 
@@ -522,6 +671,47 @@ mod tests {
             line.matches(r"'a;b'\''c'").count(),
         );
         assert!(all == quoted && quoted > 0, "{line}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn l_fr11_a_password_that_is_given_is_read_by_chpasswd_alone() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::{Command, Stdio};
+
+        let state = two("given");
+        let write = |name: &str, text: &str| {
+            let place = state.join(name);
+            std::fs::write(&place, format!("#!/bin/sh\n{text}\n")).unwrap();
+            std::fs::set_permissions(&place, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        for name in ["useradd", "usermod", "userdel"] {
+            write(name, "echo \"$* $(cat)\" > \"$0.told\"");
+        }
+        let path = format!("{}:{}", state.display(), std::env::var("PATH").unwrap());
+        let run = || {
+            let mut started = Command::new("/bin/sh")
+                .args(["-c", &add_user_with_line("ana")])
+                .env("PATH", &path)
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut typed = started.stdin.take().unwrap();
+            typed.write_all(b"ana:a pass:word\n").unwrap();
+            drop(typed);
+            started.wait().unwrap().code()
+        };
+        let told = |name: &str| std::fs::read_to_string(state.join(format!("{name}.told")));
+        write("chpasswd", "cat > \"$0.told\"");
+        assert_eq!(run(), Some(0));
+        assert_eq!(told("chpasswd").unwrap(), "ana:a pass:word\n");
+        assert_eq!(told("useradd").unwrap(), "-m -s /bin/bash ana \n");
+        assert!(told("userdel").is_err());
+        write("chpasswd", "exit 1");
+        assert_eq!(run(), Some(GIVEN_UP));
+        assert_eq!(told("userdel").unwrap(), "-r ana \n");
+        std::fs::remove_dir_all(state).unwrap();
     }
 
     /// The line with programs of the test's in place of the distribution's. Its `passwd` ignores

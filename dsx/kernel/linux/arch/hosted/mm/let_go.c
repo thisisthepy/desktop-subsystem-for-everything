@@ -31,6 +31,14 @@
  * has them as well, in the file that the disk is. The pages of files stay, and with them the inodes
  * that have some, and no pass comes later. A file that is looked at again is read from its folder
  * again.
+ *
+ * What a file system uses as it is in the host's cache is no page of the kernel's, but a record of it is, and
+ * keeps its inode. In either way those go first that no program has in its memory (fs/pieces.c), so that
+ * their inodes can go with the others.
+ *
+ * Each processor keeps a slab of every kind of object that it made, so that it makes and frees the next
+ * without a lock, and each kind keeps a few that are empty. They go as well at each word of the host,
+ * after the objects did, and come again with the next object that is made.
  */
 
 #include <linux/blkdev.h>
@@ -48,6 +56,7 @@
 #include <linux/printk.h>
 #include <linux/sched.h>
 #include <linux/shrinker.h>
+#include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/swap.h>
 #include <linux/vmstat.h>
@@ -59,6 +68,7 @@
 
 #include "../../../fs/internal.h"
 #include "../../../mm/internal.h"
+#include "../../../mm/slab.h"
 
 /* What can be let go of when memory is short: mm/shrinker.c, which has no header for it. */
 extern struct list_head shrinker_list;
@@ -179,6 +189,16 @@ static void drop_files(struct super_block *sb, void *pass)
 }
 
 /*
+ * Whose list is looked at after that of `memcg`, NULL for the first and after the last. A group of programs has
+ * lists of its own only where the kernel counts its own memory by group. Where it does not (cgroup.memory=nokmem)
+ * all of them have one, which is looked at once: a second look would find no marks left, and what was used would go.
+ */
+static struct mem_cgroup *next_list(struct mem_cgroup *memcg)
+{
+	return mem_cgroup_kmem_disabled() ? NULL : mem_cgroup_iter(NULL, memcg, NULL);
+}
+
+/*
  * A name holds its inode, which nobody can have used either when its last name went just now. The
  * look above took place before that, and there may be no other.
  */
@@ -188,13 +208,13 @@ static void drop_inodes(struct super_block *sb, void *gone)
 	unsigned long *count = gone;
 
 	for_each_online_node(look.nid) {
-		look.memcg = mem_cgroup_iter(NULL, NULL, NULL);
+		look.memcg = next_list(NULL);
 		do {
 			look.nr_to_scan = list_lru_shrink_count(&sb->s_inode_lru, &look);
 			if (look.nr_to_scan)
 				*count += prune_icache_sb(sb, &look);
 			cond_resched();
-		} while ((look.memcg = mem_cgroup_iter(NULL, look.memcg, NULL)));
+		} while ((look.memcg = next_list(look.memcg)));
 	}
 }
 
@@ -211,7 +231,7 @@ static void drop_names_of(struct super_block *sb, void *gone)
 	unsigned long *count = gone, left;
 
 	for_each_online_node(look.nid) {
-		look.memcg = mem_cgroup_iter(NULL, NULL, NULL);
+		look.memcg = next_list(NULL);
 		do {
 			left = list_lru_shrink_count(&sb->s_dentry_lru, &look);
 			while (left) {
@@ -220,7 +240,7 @@ static void drop_names_of(struct super_block *sb, void *gone)
 				*count += prune_dcache_sb(sb, &look);
 				cond_resched();
 			}
-		} while ((look.memcg = mem_cgroup_iter(NULL, look.memcg, NULL)));
+		} while ((look.memcg = next_list(look.memcg)));
 	}
 }
 
@@ -246,7 +266,7 @@ static void drop_objects(struct shrinker *it)
 	unsigned long left, most = it->batch ?: NAMES_AT_ONCE;
 
 	for_each_online_node(look.nid) {
-		look.memcg = mem_cgroup_iter(NULL, NULL, NULL);
+		look.memcg = next_list(NULL);
 		do {
 			left = it->count_objects(it, &look);
 			if (left == SHRINK_EMPTY)
@@ -262,7 +282,7 @@ static void drop_objects(struct shrinker *it)
 				mem_cgroup_iter_break(NULL, look.memcg);
 				break;
 			}
-		} while ((look.memcg = mem_cgroup_iter(NULL, look.memcg, NULL)));
+		} while ((look.memcg = next_list(look.memcg)));
 	}
 }
 
@@ -302,12 +322,56 @@ static void drop_blocks(struct super_block *sb, void *pass)
 		drop_unused(sb->s_bdev->bd_mapping, pass);
 }
 
+/*
+ * What the slab allocator keeps for the objects that the processors make next. Only a processor that
+ * keeps some is woken for it. Says how many pages went.
+ */
+static unsigned long drop_slabs(void)
+{
+	unsigned long before, after;
+	struct kmem_cache *cache;
+	bool counted;
+
+	/* What waits for its readers to be done is freed first, or its slabs would stay. */
+	kvfree_rcu_barrier();
+	rcu_barrier();
+	before = global_node_page_state_pages(NR_SLAB_RECLAIMABLE_B) +
+		 global_node_page_state_pages(NR_SLAB_UNRECLAIMABLE_B);
+	mutex_lock(&slab_mutex);
+	list_for_each_entry(cache, &slab_caches, list) {
+		/* It stays in the list for as long as it is held. The allocator's own two are never counted. */
+		counted = cache->refcount > 0;
+		if (counted)
+			cache->refcount++;
+		mutex_unlock(&slab_mutex);
+		kmem_cache_shrink(cache);
+		cond_resched();
+		mutex_lock(&slab_mutex);
+		if (!counted)
+			continue;
+		if (cache->refcount == 1) {
+			/* Whoever made it was done with it meanwhile. The others go the next time. */
+			mutex_unlock(&slab_mutex);
+			kmem_cache_destroy(cache);
+			goto out;
+		}
+		cache->refcount--;
+	}
+	mutex_unlock(&slab_mutex);
+out:
+	after = global_node_page_state_pages(NR_SLAB_RECLAIMABLE_B) +
+		global_node_page_state_pages(NR_SLAB_UNRECLAIMABLE_B);
+	return before > after ? before - after : 0;
+}
+
 static void drop_only_names(void)
 {
 	unsigned long gone = 0, inodes = 0;
 	struct pass pass = {};
-	u64 start = ktime_get_ns();
+	u64 start;
 
+	hosted_pieces_rest();
+	start = ktime_get_ns();
 	iterate_supers(drop_names_of, &gone);
 	iterate_supers(drop_inodes, &inodes);
 	/* A processor's lists hold the blocks that it looked for last, and pages that just came. */
@@ -315,6 +379,10 @@ static void drop_only_names(void)
 	iterate_supers(drop_blocks, &pass);
 	pr_info("hosted_let_go: nobody looks: dropped %lu names, %lu inodes and %lu pages of disks' blocks nothing used, in %llu us\n",
 		gone, inodes, pass.gone, (ktime_get_ns() - start) / NSEC_PER_USEC);
+	start = ktime_get_ns();
+	gone = drop_slabs();
+	pr_info("hosted_let_go: %lu pages of slabs that nothing used went, in %llu us\n", gone,
+		(ktime_get_ns() - start) / NSEC_PER_USEC);
 	/* The pages they were in are free now. */
 	hosted_small_let_go();
 }
@@ -328,6 +396,7 @@ static bool drop(bool is_last)
 	struct pass pass = { .is_last = is_last };
 	unsigned long gone = 0, inodes = 0;
 
+	hosted_pieces_rest();
 	/* Pages that were read just now wait on lists of the processors, which hold them. */
 	lru_add_drain_all();
 	iterate_supers(drop_files, &pass);
@@ -341,6 +410,7 @@ static bool drop(bool is_last)
 	/* /proc/vmstat says how often. */
 	count_vm_event(DROP_PAGECACHE);
 	count_vm_event(DROP_SLAB);
+	drop_slabs();
 	hosted_small_let_go();
 	return pass.kept;
 }

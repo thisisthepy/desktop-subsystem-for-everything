@@ -5,7 +5,7 @@
 use crate::tree::Tree;
 
 /// The most `/etc/passwd` is read of.
-const MOST: usize = 4 * 1024 * 1024;
+pub const MOST: usize = 4 * 1024 * 1024;
 
 /// Who the user is when the one the host names is not there.
 pub const ROOT: &str = "root";

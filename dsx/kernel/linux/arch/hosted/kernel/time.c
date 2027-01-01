@@ -42,6 +42,7 @@
 #include <linux/workqueue.h>
 #include <vdso/datapage.h>
 
+#include <asm/carries.h>
 #include <asm/direct.h>
 #include <asm/door.h>
 #include <asm/host.h>
@@ -192,7 +193,7 @@ static u64 hosted_counter_read(struct clocksource *clock)
 
 		if (likely(cycles != HOSTED_NO_CYCLES))
 			return cycles;
-		WRITE_ONCE(current->thread.door.clock, 1);
+		WRITE_ONCE(hosted_door_here()->clock, 1);
 		hosted_go_outside();
 	}
 	return hosted_counter_outside();
@@ -333,6 +334,21 @@ static bool asked_by_word(unsigned long *asks, u64 due)
 }
 
 /*
+ * The time is before what the host sleeps until, and is in its word: all that is left to do is to wake it, which
+ * the program's process does as for a processor. A task that sleeps and wakes in its compartment starts its
+ * processor's tick again each time, and would leave for that. False when the host is to be called.
+ */
+static bool rings_timer(u64 due)
+{
+#ifdef CONFIG_HOSTED_DOOR
+	return due && hosted_host->carries && hosted_is_inside() &&
+	       hosted_ring(hosted_host->carries);
+#else
+	return false;
+#endif
+}
+
+/*
  * Each processor has its timer, which goes off once, when that processor asks. Nothing ticks
  * by itself, so a kernel with nothing to do asks for nothing and the host process sleeps.
  */
@@ -340,7 +356,9 @@ static int hosted_timer_next(unsigned long nanoseconds, struct clock_event_devic
 {
 	unsigned long *asks = hosted_host->timer_asks;
 
-	if (!asks || !asked_by_word(asks, due_by_counter(asks, timer->next_event, nanoseconds)))
+	u64 due = asks ? due_by_counter(asks, timer->next_event, nanoseconds) : 0;
+
+	if (!asked_by_word(asks, due) && !rings_timer(due))
 		hosted_host->timer(nanoseconds);
 	return 0;
 }

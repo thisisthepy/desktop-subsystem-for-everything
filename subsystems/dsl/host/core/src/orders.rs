@@ -1,4 +1,4 @@
-//! What the service tells the guest's kernel while it runs, over the input of the kernel's
+//! What the service tells a guest's kernel while it runs, over the input of the kernel's
 //! program: each line is an order of the core's, and the end of the input is the guest's power
 //! button.
 
@@ -7,7 +7,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use dsx_process::orders::KernelOrders;
 
-/// The kernel of this service, before, while and after it runs.
+/// The way to one kernel, before, while and after it runs.
 #[derive(Default)]
 pub struct Kernel {
     orders: KernelOrders,
@@ -45,12 +45,18 @@ impl Kernel {
     pub fn let_go(&self) {
         let _ = self.orders.let_go();
     }
+
+    /// The user opened an app, so the guest starts a program next. One that does not run yet starts
+    /// many before it.
+    pub fn app_opens(&self) {
+        let _ = self.orders.opens_one();
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dsx_process::orders::Order;
+    use dsx_process::orders::{Order, Quiet};
     use std::io;
     use std::sync::Arc;
 
@@ -86,10 +92,23 @@ mod tests {
         kernel.runs(input.clone());
         assert_eq!(input.orders(), []);
         kernel.let_go();
-        assert_eq!(input.orders(), [Some(Order::LetGo)]);
+        assert_eq!(input.orders(), [Some(Order::LetGo(Quiet::Rests))]);
         kernel.press();
         kernel.let_go();
-        assert_eq!(input.orders(), [Some(Order::LetGo)]);
+        assert_eq!(input.orders(), [Some(Order::LetGo(Quiet::Rests))]);
+    }
+
+    #[test]
+    fn x_fr23_an_app_that_the_user_opens_is_told_to_a_kernel_that_runs() {
+        let (kernel, input) = (Kernel::default(), Input::default());
+        kernel.app_opens();
+        kernel.runs(input.clone());
+        assert_eq!(input.orders(), []);
+        kernel.app_opens();
+        assert_eq!(input.orders(), [Some(Order::Opens(None))]);
+        kernel.press();
+        kernel.app_opens();
+        assert_eq!(input.orders().len(), 1);
     }
 
     #[test]

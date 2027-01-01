@@ -211,6 +211,10 @@ pub fn add_to_software(all: &mut Settings, release: &Release) {
         about.text(name, &release.build.to_string());
     }
     about.text("DisplayVersion", release.name);
+    // A part that editions share has a product key in it, which is the one of the edition with the most rights: a system
+    // without a key of its own takes it, and becomes that edition. No key comes from here, and whoever has one gives it
+    // to the guest.
+    about.take_key("DefaultProductKey");
     // The first program looks here for where it is.
     about.text("SystemRoot", r"C:\Windows");
     about.text("PathName", r"C:\Windows");
@@ -293,6 +297,20 @@ mod tests {
         // Which edition it is, and nothing that is a key or a licence.
         assert_eq!(system.at(PRODUCT).unwrap().values.len(), 2);
         assert_eq!(software.at(ABOUT).unwrap().values.len(), 1);
+    }
+
+    #[test]
+    fn w_fr4_a_new_system_has_no_product_key() {
+        let mut software = Settings::default();
+        let about = r"Microsoft\Windows NT\CurrentVersion";
+        let shared = software.key(&format!(r"{about}\DefaultProductKey"));
+        shared.text("ProductId", "of another edition");
+        add_to_software(&mut software, &release::SUPPORTED[0]);
+        let about = software.at(about).unwrap();
+        assert!(about.at("DefaultProductKey").is_none());
+        for name in ["ProductId", "DigitalProductId", "DigitalProductId4"] {
+            assert_eq!(about.value(name), None, "{name}");
+        }
     }
 
     #[test]

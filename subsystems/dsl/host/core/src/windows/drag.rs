@@ -2,7 +2,7 @@
 //! says where its own drags are, another program's of the host. The host's side of it: which guest
 //! is told what, as the pointer moves and the button goes up.
 
-use dsl_windows_protocol::types::{drag_step::Step, DragAction, DragOver};
+use dsx_guest_windows::types::{drag_step::Step, DragAction, DragOver};
 
 /// What a guest is told: the guest, its number of the offer, and the step.
 pub type Told = (u32, u32, Step);
@@ -16,6 +16,8 @@ pub struct Drag {
     /// The guest whose app began it, and its number of the offer; no guest ([`Drag::HOSTS`]) for
     /// one of another program.
     holder: (u32, u32),
+    /// What whoever began it allows, bit n for `DragAction` n.
+    allows: u32,
     /// The guest it is over, and the number it knows the offer by.
     over: Option<(u32, u32)>,
     dropped: bool,
@@ -24,16 +26,44 @@ pub struct Drag {
 
 impl Drag {
     /// The holder of a drag that another program of the host began.
-    #[cfg(target_os = "linux")]
     pub const HOSTS: (u32, u32) = (0, 0);
 
     pub fn begun(holder: (u32, u32)) -> Drag {
         Drag {
             holder,
+            allows: 1 << DragAction::Copy as u32 | 1 << DragAction::Move as u32,
             over: None,
             dropped: false,
             ended: false,
         }
+    }
+
+    /// The same drag, of which a drop is a copy: a program of the host's that let go of what is
+    /// dragged does not hear that an app took it for good.
+    #[cfg(windows)]
+    pub fn that_copies(self) -> Drag {
+        Drag {
+            allows: 1 << DragAction::Copy as u32,
+            ..self
+        }
+    }
+
+    /// Whether it is over a window of the guest whose app began it.
+    #[cfg(windows)]
+    pub fn is_at_home(&self) -> bool {
+        self.over.is_some_and(|(over, _)| over == self.holder.0)
+    }
+
+    /// Another program of the host did this with it, or it was given up over one. Nothing when it
+    /// was dropped on a guest before.
+    #[cfg(windows)]
+    pub fn ended_at_host(&mut self, action: DragAction) -> Vec<Told> {
+        if self.dropped || self.ended {
+            return Vec::new();
+        }
+        let mut told = self.left();
+        told.push(self.finished(action));
+        told
     }
 
     /// Nothing is left to do of it.
@@ -85,7 +115,7 @@ impl Drag {
                 window_id,
                 x,
                 y,
-                actions: 1 << DragAction::Copy as u32 | 1 << DragAction::Move as u32,
+                actions: self.allows,
             };
             told.push((guest, number, Step::Over(over)));
         }
@@ -200,6 +230,36 @@ mod tests {
         let none = Step::Finished(DragAction::None as i32);
         assert_eq!(nowhere.let_go(), [(1, 40, none)]);
         assert!(nowhere.is_over());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn l_fr5_a_drag_that_another_program_took_ends_with_what_it_did() {
+        let copied = Step::Finished(DragAction::Copy as i32);
+        let mut drag = Drag::begun(HOLDER);
+        drag.moved(Some((1, 5, (1.0, 2.0))), |_| Some(40));
+        assert!(drag.is_at_home());
+        let told = drag.ended_at_host(DragAction::Copy);
+        assert_eq!(words(told[..1].to_vec()), [(1, 40, "left")]);
+        assert_eq!(told[1], (1, 40, copied));
+        assert!(drag.is_over());
+
+        // Dropped on another guest it ends when that says so, and the desktop's word changes nothing.
+        let mut dropped = Drag::begun(HOLDER);
+        dropped.moved(Some((2, 5, (1.0, 2.0))), |_| Some(7));
+        assert!(!dropped.is_at_home());
+        dropped.let_go();
+        assert!(dropped.ended_at_host(DragAction::Copy).is_empty());
+        assert_eq!(dropped.said(2, 7, &copied), [(1, 40, copied)]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn l_fr5_a_drag_of_another_program_is_a_copy() {
+        let mut drag = Drag::begun(Drag::HOSTS).that_copies();
+        let told = drag.moved(Some((2, 5, (1.0, 2.0))), |_| Some(7));
+        assert!(matches!(told[..],
+            [(2, 7, Step::Over(over))] if over.actions == 1 << DragAction::Copy as u32));
     }
 
     #[test]

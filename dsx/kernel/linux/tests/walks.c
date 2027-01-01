@@ -235,6 +235,16 @@ static void has(const char *pages, word from, word to, int written, const char *
 	}
 }
 
+static void fails_at(const char *what, word used, word is)
+{
+	say("walks: ");
+	say_number(used);
+	say(" pages were written in order, and ");
+	say_number(is);
+	say(" are there\n");
+	fail(what);
+}
+
 static void in_order(void)
 {
 	word all = 32 * MIB / PAGE, written, unused = 0;
@@ -776,6 +786,43 @@ static char *map_both(word pages)
 	return (char *)must(call(MMAP, 0, (long)(pages * PAGE), READ_WRITE, MAP_BOTH, -1, 0), "no shared memory");
 }
 
+/* Writes `pages` in order, has what came beside that go back, and writes on. */
+static void goes_on(char *pages, const char *what)
+{
+	word all = 32 * MIB / PAGE, used = all / 2, more;
+
+	writes(pages, 0, used);
+	/* A run may end just there. */
+	while (there(pages, all) < used + 64)
+		if (used++ < all / 2 + 100)
+			writes(pages, used - 1, used);
+		else
+			fails_at("a walk brought too little before a rest", used, there(pages, all));
+	/* These are there already: the kernel does not hear of them. */
+	writes(pages, used, used + 30);
+	used += 30;
+	in_front(0);
+	until_gone(pages + used * PAGE, all - used, "what a walk brought and nobody used did not go back");
+	in_front(1);
+	for (more = 0; there(pages, all) < used + 64; more++, used++)
+		if (more < 100)
+			writes(pages, used, used + 1);
+		else
+			fails_at(what, used, there(pages, all));
+	has(pages, 0, used, 1, "a walk that went on after a rest lost some");
+	unmap(pages, all);
+}
+
+/*
+ * The host's memory may be short at any time, and what a walk brought goes back while its program is in the middle
+ * of it. The walk goes on where the program is, and does not begin anew.
+ */
+static void goes_on_after_a_rest(void)
+{
+	goes_on(map(32 * MIB / PAGE), "a walk began anew after a rest");
+	goes_on(map_both(32 * MIB / PAGE), "a walk through shared memory began anew after a rest");
+}
+
 /*
  * Memory that a process shares with its children comes in runs too. Whoever has it sees the same pages, also
  * those that a walk of another process brought and nobody wrote, and what nobody used goes back.
@@ -807,7 +854,7 @@ static void shared(void)
 		if (used++ < all / 2 + 300)
 			writes(pages, used - 1, used);
 		else
-			fail("a walk through shared memory brought too little");
+			fails_at("a walk through shared memory brought too little", used, there(pages, all));
 	/* A Linux host answers it, by what it has given memory to: walks.sh asks for none there. */
 	say("walks: of 60 pages of shared memory that came and that nobody touched ");
 	say_number(in_memory(pages + (used + 2) * PAGE, 60));
@@ -1067,6 +1114,7 @@ void begin(const word *stack)
 	goes_on_with_another(0);
 	goes_on_with_another(1);
 	parts();
+	goes_on_after_a_rest();
 	shared();
 	leaves_shared();
 	reads_a_file();

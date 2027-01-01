@@ -1,5 +1,8 @@
 //! What a subsystem's program says of its installed systems, and the words that change them.
 
+use std::collections::BTreeMap;
+use std::path::Path;
+
 use serde::Deserialize;
 
 use crate::texts::Texts;
@@ -12,12 +15,93 @@ pub struct Report {
     /// The subsystem runs, and did not answer its own program.
     pub unreachable: bool,
     pub instances: Vec<Instance>,
+    /// What can be installed.
+    #[serde(default)]
+    pub offered: Vec<Offered>,
+    /// Whether the first settings were gone through or left for later. A program that says nothing of them
+    /// is of before.
+    #[serde(default = "yes")]
+    pub guided: bool,
+    /// The name that is offered for the first user of a system.
+    #[serde(default)]
+    pub offered_user: String,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Report {
     pub fn parse(line: &str) -> Option<Report> {
         serde_json::from_str(line).ok()
     }
+}
+
+/// A system that can be installed: how many bytes come to this computer for it, whether the rest of it comes
+/// piece by piece, and what it begins with.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Offered {
+    pub id: String,
+    pub name: String,
+    pub default: bool,
+    pub download: u64,
+    pub in_pieces: bool,
+    pub first: Instance,
+}
+
+/// What a system takes of this computer, as `status <id> --json` says it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Usage {
+    #[serde(rename = "disk_bytes")]
+    pub disk: u64,
+    /// None while it does not run.
+    pub memory: Option<Memory>,
+    /// The desktops that have files and programs of their own.
+    pub desktops: Vec<Part>,
+}
+
+/// In KiB. What several programs share is counted once.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Memory {
+    pub private_kb: u64,
+    pub shared_kb: u64,
+    pub anonymous_kb: u64,
+    pub file_kb: u64,
+}
+
+impl Memory {
+    pub fn all_kb(&self) -> u64 {
+        self.private_kb + self.shared_kb
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Part {
+    pub name: String,
+    #[serde(rename = "disk_bytes")]
+    pub disk: u64,
+    pub memory: Option<Memory>,
+}
+
+impl Usage {
+    pub fn parse(printed: &str) -> Result<Usage, String> {
+        #[derive(Deserialize)]
+        struct Answer {
+            distributions: Vec<Usage>,
+        }
+        let answer: Answer = serde_json::from_str(printed).map_err(|why| why.to_string())?;
+        let mut all = answer.distributions.into_iter();
+        all.next()
+            .ok_or_else(|| "the system is not there".to_owned())
+    }
+}
+
+/// The version of the kernel in what `--version` prints; empty when it is not there.
+pub fn kernel_of(printed: &str) -> &str {
+    let mut lines = printed.lines();
+    lines
+        .find_map(|line| line.strip_prefix("kernel "))
+        .unwrap_or_default()
 }
 
 /// One installed system.
@@ -37,6 +121,101 @@ pub struct Instance {
     /// None for a system that was installed whole.
     #[serde(default)]
     pub features: Option<Features>,
+    /// Those it has, and those it can have.
+    #[serde(default)]
+    pub desktops: Vec<Desktop>,
+    /// Where its files are.
+    #[serde(default)]
+    pub location: String,
+    /// The most that its files may take, in bytes.
+    #[serde(default)]
+    pub limit: Option<u64>,
+    /// Whether its first settings were gone through or left for later.
+    #[serde(default = "yes")]
+    pub guided: bool,
+    /// The disks of the computer's that it has while it runs.
+    #[serde(default)]
+    pub disks: Vec<AttachedDisk>,
+}
+
+/// A disk of the computer's, or the file of one, that the user gave a system.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct AttachedDisk {
+    pub disk: String,
+    pub name: String,
+    pub places: Vec<String>,
+}
+
+impl AttachedDisk {
+    /// Where the system has it: what of it is mounted, or the disk itself.
+    pub fn place(&self) -> String {
+        match self.places.is_empty() {
+            true => format!("/dev/{}", self.name),
+            false => self.places.join(", "),
+        }
+    }
+
+    /// The words that have the computer have it back.
+    pub fn detach(&self) -> Vec<String> {
+        words(&["unmount", &self.disk])
+    }
+}
+
+/// A desktop of a system, whose kernel it shares. One that keeps the system's programs is a part of it, and
+/// any other has files and a state of its own.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Desktop {
+    pub id: String,
+    pub name: String,
+    pub recommended: bool,
+    pub added: bool,
+    pub keeps_programs: bool,
+    /// Empty for one that is a part of its system or is not added.
+    pub state: String,
+    pub problem: String,
+    /// What has to be known of it before it is added, by the language.
+    #[serde(default)]
+    pub notice: Option<BTreeMap<String, String>>,
+}
+
+impl Desktop {
+    /// Whose programs it has, and what the subsystem's program says of it in the app's language, or in
+    /// English.
+    pub fn about(&self, texts: &Texts) -> String {
+        let own = texts.get(match self.keeps_programs {
+            true => "Desktop_Same",
+            false => "Desktop_Apart",
+        });
+        let notice = self.notice.as_ref();
+        let notice = notice.and_then(|all| all.get(texts.language()).or_else(|| all.get("en")));
+        match notice {
+            Some(notice) => format!("{own}\n{notice}"),
+            None => own,
+        }
+    }
+
+    /// How it is, and whether the programs that are installed in the system are in it: that is known
+    /// before it is added.
+    pub fn text(&self, texts: &Texts) -> String {
+        let mut lines = Vec::new();
+        if self.added && self.state.is_empty() {
+            lines.push(texts.get("Desktop_Added"));
+        } else if self.added {
+            lines.push(texts.get(&format!("State_{}", self.state)));
+        } else if self.recommended {
+            lines.push(texts.get("Desktop_Recommended"));
+        }
+        if !self.problem.is_empty() {
+            lines.push(self.problem.clone());
+        }
+        lines.push(self.about(texts));
+        lines.join("\n")
+    }
+
+    /// Whether its files are deleted with it, which the user is told before.
+    pub fn deletes_files(&self) -> bool {
+        self.added && !self.keeps_programs
+    }
 }
 
 /// What a system comes with, piece by piece: its features, and how they go.
@@ -133,6 +312,64 @@ impl Instance {
         }
     }
 
+    /// The settings of a page, by their names. One that no page names is on the first page, so that a newer
+    /// program's is not lost.
+    pub fn options_of(&self, page: Page) -> Vec<Setting> {
+        let its = |one: &&Setting| Page::of_option(&one.name) == page;
+        self.options.iter().filter(its).cloned().collect()
+    }
+
+    /// The most that its files may take, as it is typed; empty without a limit.
+    pub fn limit_text(&self) -> String {
+        match self.limit {
+            None => String::new(),
+            Some(limit) if limit % (1 << 30) == 0 => format!("{}GB", limit >> 30),
+            Some(limit) if limit % (1 << 20) == 0 => format!("{}MB", limit >> 20),
+            Some(limit) => limit.to_string(),
+        }
+    }
+
+    /// The words that limit its files to what was typed; `None` when that is the limit already.
+    pub fn limit_to(&self, typed: &str) -> Option<Vec<String>> {
+        let typed = typed.trim();
+        let limit = if typed.is_empty() { "none" } else { typed };
+        (typed != self.limit_text()).then(|| words(&["limit", &self.id, limit]))
+    }
+
+    /// The folder of its own that it has in `folder`.
+    pub fn place_in(&self, folder: &str) -> String {
+        Path::new(folder).join(&self.id).display().to_string()
+    }
+
+    /// The words that take its files there.
+    pub fn move_to(&self, folder: &str) -> Vec<String> {
+        words(&["move", &self.id, &self.place_in(folder)])
+    }
+
+    /// The words that write all its files to a file, compressed as the end of its name says.
+    pub fn back_up(&self, file: &str) -> Vec<String> {
+        let name = file.to_lowercase();
+        let mut all = words(&["export", &self.id, file]);
+        if name.ends_with(".gz") || name.ends_with(".tgz") {
+            all.push("--gzip".to_owned());
+        } else if name.ends_with(".xz") {
+            all.push("--xz".to_owned());
+        }
+        // The page asked the user first when it runs.
+        all.push("--stop".to_owned());
+        all
+    }
+
+    /// The words that start it, shut it down, remove it, open a terminal in it, say what it takes, or keep
+    /// that its first settings were gone through.
+    pub fn simply(&self, what: &str) -> Vec<String> {
+        words(&[what, &self.id])
+    }
+
+    pub fn usage(&self) -> Vec<String> {
+        words(&["status", &self.id, "--json"])
+    }
+
     /// The words that make this system the one that opens when none is named.
     pub fn make_default(&self) -> Vec<String> {
         words(&["set-default", &self.id])
@@ -168,6 +405,11 @@ impl Instance {
             if adds { "add" } else { "remove" },
             name,
         ])
+    }
+
+    /// The words that add a desktop, or remove it.
+    pub fn desktop(&self, id: &str, adds: bool) -> Vec<String> {
+        words(&["desktop", &self.id, if adds { "add" } else { "remove" }, id])
     }
 
     /// The words that remove every feature that came by itself.
@@ -289,6 +531,85 @@ impl Port {
         }
         let taken = texts.fill("Port_Taken", &[&self.host_port.to_string()]);
         format!("{who}\n{taken}")
+    }
+}
+
+/// The pages of a system, in the order the sidebar lists them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    General,
+    Desktops,
+    User,
+    Folders,
+    Network,
+    Features,
+    Storage,
+    Memory,
+    Updates,
+    About,
+}
+
+impl Page {
+    pub const ALL: [Page; 10] = [
+        Page::General,
+        Page::Desktops,
+        Page::User,
+        Page::Folders,
+        Page::Network,
+        Page::Features,
+        Page::Storage,
+        Page::Memory,
+        Page::Updates,
+        Page::About,
+    ];
+
+    /// Its title, by its text's key.
+    pub fn title(self) -> &'static str {
+        match self {
+            Page::General => "Page_General",
+            Page::Desktops => "Desktops_Title",
+            Page::User => "Page_User",
+            Page::Folders => "Folders_Title",
+            Page::Network => "Page_Network",
+            Page::Features => "Features_Title",
+            Page::Storage => "Page_Storage",
+            Page::Memory => "Page_Memory",
+            Page::Updates => "Page_Updates",
+            Page::About => "Page_About",
+        }
+    }
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            Page::General => "go-home-symbolic",
+            Page::Desktops => "video-display-symbolic",
+            Page::User => "avatar-default-symbolic",
+            Page::Folders => "folder-symbolic",
+            Page::Network => "network-wired-symbolic",
+            Page::Features => "view-app-grid-symbolic",
+            Page::Storage => "drive-harddisk-symbolic",
+            Page::Memory => "drive-harddisk-solidstate-symbolic",
+            Page::Updates => "software-update-available-symbolic",
+            Page::About => "help-about-symbolic",
+        }
+    }
+
+    /// Whether it has anything for this system.
+    pub fn is_shown(self, instance: &Instance) -> bool {
+        match self {
+            Page::Desktops => !instance.desktops.is_empty(),
+            Page::Features => instance.features.is_some() || !instance.options_of(self).is_empty(),
+            _ => true,
+        }
+    }
+
+    fn of_option(name: &str) -> Page {
+        match name {
+            "default-user" => Page::User,
+            "host-name" | "hosts-file" | "resolv-conf" | "proxy" => Page::Network,
+            "cuda-runtime" => Page::Features,
+            _ => Page::General,
+        }
     }
 }
 

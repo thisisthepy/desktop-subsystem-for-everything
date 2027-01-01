@@ -12,11 +12,13 @@
 # on: a stable release is X.Y.0, a pre-release X.Y.Z with Z above 0. Its section in CHANGELOG.md has
 # to have the day of the release, or the first job fails: a section without it is a draft.
 #
-# It needs no secret. So nothing it publishes is signed, and what it publishes does not update
-# itself: `dsl update` answers that the build names no list of releases. The notes say both. Once
-# the owner has made the key that signs the lists of releases, the list has to be written, signed
-# and published here, and the key's public half and the address of the lists given to the build
-# (DSL_UPDATE_KEYS and DSL_UPDATE_LISTS, subsystems/dsl/host/core/src/update.rs).
+# No file it publishes is signed with a publisher's certificate, and the notes say so.
+#
+# DSL updates itself from signed lists of releases (.github/scripts/release/program-lists.sh), and
+# one secret signs them: DSX_RELEASE_SIGNING_KEY, the owner's. With it, the builds are given its
+# public half and the address of the lists, and the lists are published after the release. Without
+# it no list is written or published, the run warns of it, `dsl update` answers that the build
+# names no list of releases, and the notes say so.
 #
 # Which hosts are in a release is said in .github/scripts/release/assets.sh. The Installer build
 # builds the installers of the others too, and one of those that fails holds no release back.
@@ -83,25 +85,62 @@ jobs:
           VERSION: ${{ inputs.version }}
         run: bash .github/scripts/release/release-notes.sh section "$VERSION" CHANGELOG.md
 
+  # The builds trust the lists of one key, so its public half is known before them.
+  updates:
+    name: Read the key of the lists of releases
+    needs: channel
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      keys: ${{ steps.key.outputs.keys }}
+      lists: ${{ steps.key.outputs.lists }}
+    env:
+      HAS_KEY: ${{ secrets.DSX_RELEASE_SIGNING_KEY != '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Keep the Rust build between runs
+        if: env.HAS_KEY == 'true'
+        uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: dsx -> target
+          key: dsx-release
+
+      # Without the secret in the environment: what builds a dependency runs code of its own.
+      - name: Build the program that writes the lists
+        if: env.HAS_KEY == 'true'
+        working-directory: dsx
+        run: cargo build --release --locked -p dsx-api --bin dsx-release
+
+      - name: Say whose lists this release's DSL takes
+        id: key
+        env:
+          DSX_RELEASE_SIGNING_KEY: ${{ secrets.DSX_RELEASE_SIGNING_KEY }}
+        run: bash .github/scripts/release/program-lists.sh keys dsx/target/release/dsx-release
+
   build:
     name: Build
-    needs: channel
+    needs: [channel, updates]
     uses: ./.github/workflows/build-installers.yml
     with:
       version: ${{ inputs.version }}
+      update_keys: ${{ needs.updates.outputs.keys }}
+      update_lists: ${{ needs.updates.outputs.lists }}
+      update_channel: ${{ needs.channel.outputs.channel }}
 
   publish:
     name: Publish the release
-    needs: [channel, build]
+    needs: [channel, updates, build]
     # An installer that is not in the release may have failed. One that is in it and is missing
     # fails the first step that looks for it, before anything is published.
-    if: ${{ !cancelled() && needs.channel.result == 'success' }}
+    if: ${{ !cancelled() && needs.channel.result == 'success' && needs.updates.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: write
     env:
       VERSION: ${{ inputs.version }}
+      KEYS: ${{ needs.updates.outputs.keys }}
     steps:
       - uses: actions/checkout@v4
 
@@ -125,9 +164,33 @@ jobs:
       - name: Write the checksums
         run: bash .github/scripts/release/assets.sh sums --version "$VERSION" .scratch/release
 
+      - name: Keep the Rust build between runs
+        if: env.KEYS != ''
+        uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: dsx -> target
+          key: dsx-release
+
+      - name: Build the program that writes the lists
+        if: env.KEYS != ''
+        working-directory: dsx
+        run: cargo build --release --locked -p dsx-api --bin dsx-release
+
+      # Before the release, so that nothing is published when they cannot be written.
+      - name: Write and sign the lists of releases
+        if: env.KEYS != ''
+        env:
+          DSX_RELEASE_SIGNING_KEY: ${{ secrets.DSX_RELEASE_SIGNING_KEY }}
+          DSL_UPDATE_KEYS: ${{ needs.updates.outputs.keys }}
+          CHANNEL: ${{ needs.channel.outputs.channel }}
+        run: >-
+          bash .github/scripts/release/program-lists.sh write dsx/target/release/dsx-release
+          "$VERSION" "$CHANNEL" .scratch/release .scratch/lists
+
       - name: Write the notes
         run: |
-          bash .github/scripts/release/release-notes.sh notes "$VERSION" CHANGELOG.md .scratch/release > .scratch/notes.md
+          updates=(); [[ -z "$KEYS" ]] || updates=(--updates)
+          bash .github/scripts/release/release-notes.sh notes "$VERSION" CHANGELOG.md .scratch/release ${updates[@]+"${updates[@]}"} > .scratch/notes.md
           cat .scratch/notes.md
 
       - name: Publish
@@ -149,3 +212,10 @@ jobs:
           [[ "$CHANNEL" != prerelease ]] || flags=(--prerelease)
           gh release create "$tag" .scratch/release/* --target "$GITHUB_SHA" --title "DSX $tag" \
             --notes-file .scratch/notes.md ${flags[@]+"${flags[@]}"}
+
+      # After the release: a list names files that are there.
+      - name: Publish the lists of releases
+        if: env.KEYS != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/release/program-lists.sh publish .scratch/lists

@@ -7,10 +7,12 @@
 #include <linux/align.h>
 #include <linux/init.h>
 #include <linux/kernel.h>
+#include <linux/mm.h>
 #include <linux/ptrace.h>
 #include <linux/sched.h>
 #include <linux/unaligned.h>
 
+#include <asm/direct.h>
 #include <asm/door.h>
 #include <asm/host.h>
 #include <asm/inside.h>
@@ -31,6 +33,7 @@ void __init hosted_door_finds(void)
 	asm("cpuid" : "+a" (a), "=b" (b), "+c" (c), "=d" (d));
 	hosted_inside_smap = b & FEATURE_SMAP;
 	hosted_inside_window = WINDOW;
+	hosted_signal_finds();
 }
 
 /* The bits of the processor's error code of a page fault. */
@@ -42,6 +45,17 @@ unsigned int hosted_door_access(unsigned long code)
 	return code & FAULT_WRITE ? HOSTED_ACCESS_WRITE :
 	       code & FAULT_FETCH ? HOSTED_ACCESS_EXECUTE :
 				    HOSTED_ACCESS_READ;
+}
+
+/* The code of hosted_go_outside(), as of the few instructions that it is on this processor. */
+static bool goes_out(unsigned long ip)
+{
+	return ip - (unsigned long)hosted_go_outside < 64;
+}
+
+bool hosted_door_went(unsigned long ip)
+{
+	return goes_out(ip) || ip - (unsigned long)hosted_direct_out < 32;
 }
 
 /*
@@ -58,7 +72,7 @@ unsigned long hosted_door_caller(const unsigned long *words)
 	for (at = 0; at < 8 && values + at < end; at++) {
 		unsigned long value = READ_ONCE(values[at]);
 
-		if (core_kernel_text(value))
+		if (core_kernel_text(value) && !goes_out(value))
 			return value;
 	}
 	return words[HOSTED_DOOR_IP];
@@ -74,12 +88,31 @@ void hosted_door_rest(struct thread_struct *thread, const unsigned long *words)
 #define FLAGS_KEPT	0xcd5UL
 #define FLAGS_FIXED	0x202UL
 
+/* lretq, by its two bytes. */
+#define FAR_RETURN	0xcb48
+
+/*
+ * BPF's code may return by a far return, and writes the selector that it has for that just before
+ * (net/bpf_jit_x86_64.c). When it left in between, that is ring 0's, and this process goes on with its own. The
+ * kernel's own far returns are among hosted_direct_ways, or at the end of a call.
+ */
+static void selects_here(unsigned long ip, unsigned long sp)
+{
+	unsigned short here;
+
+	if (!is_vmalloc_addr((void *)ip) || get_unaligned((const u16 *)ip) != FAR_RETURN)
+		return;
+	asm("movw %%cs, %0" : "=r" (here));
+	put_unaligned((unsigned long)here, (unsigned long *)(sp + 8));
+}
+
 /* As the host leaves the registers of code that an interrupt broke off (interrupt_x86_64.S). */
 struct pt_regs *hosted_door_record(const unsigned long *words, unsigned long ip, unsigned long sp)
 {
 	unsigned long flags = words[HOSTED_DOOR_FLAGS];
 	struct pt_regs *record;
 
+	selects_here(ip, sp);
 	put_unaligned(ip, (unsigned long *)(sp - 8));
 	put_unaligned((flags & FLAGS_KEPT) | FLAGS_FIXED, (unsigned long *)(sp - 16));
 	record = (struct pt_regs *)ALIGN_DOWN(sp - 16 - sizeof(*record), 16);

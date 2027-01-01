@@ -9,6 +9,9 @@ use crate::texts::Texts;
 #[derive(Debug, Deserialize)]
 struct Answer {
     newer: Option<String>,
+    /// An update shuts something down, which may be another user's.
+    #[serde(default)]
+    stops: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -31,6 +34,8 @@ pub struct Update {
     version: String,
     /// Distributions run, which an update shuts down.
     runs: bool,
+    /// The program said that an update shuts something down.
+    stops: bool,
 }
 
 impl Update {
@@ -59,7 +64,7 @@ impl Update {
             Step::Newest => texts.get("Update_None"),
             Step::Newer(version) => {
                 let newer = texts.fill("Update_New", &[version]);
-                match self.runs {
+                match self.shuts_down() {
                     true => format!("{newer}\n{}", texts.get("Update_Stops")),
                     false => newer,
                 }
@@ -71,20 +76,25 @@ impl Update {
 
     /// What the button does. It says so when it shuts distributions down.
     pub fn button(&self, texts: &Texts) -> String {
-        texts.get(match (&self.step, self.runs) {
+        texts.get(match (&self.step, self.shuts_down()) {
             (Step::Newer(_) | Step::Updating(_), true) => "Update_StopDo",
             (Step::Newer(_) | Step::Updating(_), false) => "Update_Do",
             _ => "Update_Check",
         })
     }
 
+    fn shuts_down(&self) -> bool {
+        self.runs || self.stops
+    }
+
     /// The words the button has the subsystem's program run; `None` while it does something.
     pub fn press(&mut self) -> Option<Vec<String>> {
+        let shuts_down = self.shuts_down();
         let words: &[&str] = match &self.step {
             Step::Checking | Step::Updating(_) => return None,
             Step::Newer(version) => {
                 self.step = Step::Updating(version.clone());
-                match self.runs {
+                match shuts_down {
                     true => &["update", "--stop"],
                     // Should one have started meanwhile, the program refuses.
                     false => &["update"],
@@ -102,8 +112,14 @@ impl Update {
     pub fn done(&mut self, ended: Result<String, String>) {
         self.step = match (&self.step, ended) {
             (Step::Checking, Ok(printed)) => match serde_json::from_str::<Answer>(&printed) {
-                Ok(Answer { newer: Some(newer) }) => Step::Newer(newer),
-                Ok(Answer { newer: None }) => Step::Newest,
+                Ok(Answer {
+                    newer: Some(newer),
+                    stops,
+                }) => {
+                    self.stops = stops;
+                    Step::Newer(newer)
+                }
+                Ok(Answer { newer: None, .. }) => Step::Newest,
                 Err(why) => Step::Failed("Update_Unchecked", why.to_string()),
             },
             (Step::Checking, Err(why)) => Step::Failed("Update_Unchecked", why),

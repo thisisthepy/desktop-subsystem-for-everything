@@ -244,10 +244,22 @@ pub fn opens() -> std::sync::Arc<dyn dsx_kernel::localhost::Opens> {
 /// 0 when the host's service started it. A program outside does not find the event as `Local\` of
 /// any session: it opens the whole name with `NtOpenEvent`.
 pub fn tell_memory_when_asked(tell: Box<dyn Fn() + Send>) {
+    when_asked("memory", tell);
+}
+
+/// Calls `tell` whenever the event `dsx-kernel-tasks-<process id>` is set, which is found as the one for
+/// the memory is ([`tell_memory_when_asked`]).
+#[cfg(feature = "settle-dump")]
+pub fn tell_tasks_when_asked(tell: Box<dyn Fn() + Send>) {
+    when_asked("tasks", tell);
+}
+
+/// Calls `tell` whenever the event `dsx-kernel-<what>-<process id>` is set.
+fn when_asked(what: &str, tell: Box<dyn Fn() + Send>) {
     use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
     use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
 
-    let name: Vec<u16> = format!("Local\\dsx-kernel-memory-{}", std::process::id())
+    let name: Vec<u16> = format!("Local\\dsx-kernel-{what}-{}", std::process::id())
         .encode_utf16()
         .chain([0])
         .collect();
@@ -255,14 +267,14 @@ pub fn tell_memory_when_asked(tell: Box<dyn Fn() + Send>) {
     let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) };
     if event.is_null() {
         eprintln!(
-            "the memory of the guest cannot be asked for: {}",
+            "the {what} of the guest cannot be asked for: {}",
             std::io::Error::last_os_error()
         );
         return;
     }
     let event = event as usize;
     let told = std::thread::Builder::new()
-        .name("kernel memory report".into())
+        .name(format!("kernel {what} report"))
         .spawn(move || {
             // SAFETY: the handle stays open as long as the process.
             while unsafe { WaitForSingleObject(event as _, INFINITE) } == WAIT_OBJECT_0 {
@@ -270,6 +282,6 @@ pub fn tell_memory_when_asked(tell: Box<dyn Fn() + Send>) {
             }
         });
     if let Err(why) = told {
-        eprintln!("the memory of the guest cannot be asked for: {why}");
+        eprintln!("the {what} of the guest cannot be asked for: {why}");
     }
 }

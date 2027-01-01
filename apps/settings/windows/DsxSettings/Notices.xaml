@@ -1,0 +1,15 @@
+<UserControl
+    x:Class="Dsx.Settings.Notices"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+    xmlns:l="clr-namespace:Dsx.Settings">
+    <!-- WinFsp shows the systems' files in Explorer. Its notice is its author's own words, so it is not
+         translated. -->
+    <StackPanel>
+        <TextBlock Text="WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos"
+                   Style="{StaticResource Note}" Margin="1,0,0,0" />
+        <ui:HyperlinkButton Content="https://github.com/winfsp/winfsp" NavigateUri="https://github.com/winfsp/winfsp"
+                            Padding="0,4" FontSize="12" />
+    </StackPanel>
+</UserControl>

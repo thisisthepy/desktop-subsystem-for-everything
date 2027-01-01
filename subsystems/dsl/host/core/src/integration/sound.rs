@@ -1,4 +1,4 @@
-//! Which app each sound of the guest is of. Each distribution's sound server says what its
+//! Which app each sound of a kernel's guest is of. The sound server of each system there says what its
 //! streams are; the kernel's process, which plays them, is told of all of them together, and the
 //! volume the user gives an app in the host's mixer goes to the distribution the app is of.
 
@@ -41,7 +41,7 @@ impl Known {
     }
 }
 
-/// What the distributions play.
+/// What the systems of one kernel play.
 #[derive(Default)]
 pub struct Sound(Mutex<Known>);
 

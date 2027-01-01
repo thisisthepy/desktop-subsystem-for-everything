@@ -3,7 +3,8 @@
 #
 #   build-packages.sh --version <x.y.z[-dev.n]> --arch amd64|arm64 --out <folder>
 #                     --programs <folder> --kernel <vmlinux> --first-files <cpio>
-#                     --licenses <folder of notices.py> [--settings <dsx-settings>]
+#                     --x-server <folder of guest/x11/server.sh> --licenses <folder of notices.py>
+#                     [--settings <dsx-settings>]
 #                     [--pieces <folder of the lists of system-pieces.sh>]
 #
 # Both install the same:
@@ -22,7 +23,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=../../../../../dsx/setup/packages.linux.sh
 . "$here/../../../../../dsx/setup/packages.linux.sh"
 package=desktop-subsystem-for-linux
-version= arch= out= programs= kernel= first_files= licenses= settings= pieces=
+version= arch= out= programs= kernel= first_files= x_server= licenses= settings= pieces=
 
 die() { echo "build-packages.sh: $*" >&2; exit 1; }
 
@@ -35,6 +36,7 @@ while [[ $# -gt 0 ]]; do
         --programs) programs="$2" ;;
         --kernel) kernel="$2" ;;
         --first-files) first_files="$2" ;;
+        --x-server) x_server="$2" ;;
         --licenses) licenses="$2" ;;
         --settings) settings="$2" ;;
         --pieces) pieces="$2" ;;
@@ -62,13 +64,19 @@ done
 [[ "$(od -An -tu2 -j18 -N2 "$kernel" | tr -d ' ')" = "$machine" ]] || die "$kernel is not a kernel for $arch"
 install -m 0644 "$kernel" "$stage/usr/lib/dsl/bin/vmlinux"
 install -m 0644 "$first_files" "$stage/usr/lib/dsl/bin/dsl-first-files.cpio"
+# The X server for the distributions without one of their own.
+for file in Xwayland xkbcomp xkb/rules/evdev dri/swrast_dri.so; do
+    [[ -s "$x_server/$file" ]] || die "the package would be without x-server/$file"
+done
+cp -r "$x_server" "$stage/usr/lib/dsl/bin/x-server"
+chmod -R u=rwX,go=rX "$stage/usr/lib/dsl/bin/x-server"
 # The lists of the distributions that come in pieces.
 [[ -z "$pieces" ]] || install -m 0644 "$pieces"/*.pieces "$stage/usr/lib/dsl/bin/"
 ln -s ../lib/dsl/bin/dsl "$stage/usr/bin/dsl"
 install -m 0755 "$here/give-privileges.sh" "$here/../unix/every-user.sh" \
     "$here/../unix/install-update.sh" "$stage/usr/lib/dsl/packaging/"
 install -m 0644 "$here/../apparmor/dsl-container" "$stage/etc/apparmor.d/"
-for text in NOTICE.txt LICENSE.txt gpl-2.0.txt lgpl-2.1.txt glibc.txt crates.txt rust-library.html guest-libraries.txt; do
+for text in NOTICE.txt LICENSE.txt gpl-2.0.txt lgpl-2.1.txt glibc.txt crates.txt rust-library.html guest-libraries.txt x-server.txt; do
     [[ -s "$licenses/$text" ]] || die "the package would be without $text"
     install -m 0644 "$licenses/$text" "$stage/usr/share/doc/$package/"
 done
@@ -81,7 +89,7 @@ if [[ -n "$settings" ]]; then
     [[ -s "$settings" ]] || die "the package would be without the settings app"
     bash "$here/settings-app.sh" "$settings" "$stage"
     settings_needs=", libgtk-4-1, libadwaita-1-0"
-    settings_files="$(cd "$stage" && find usr/share/applications usr/share/icons -type f | sed 's|^|/|')"
+    settings_files="$(cd "$stage" && find usr/share/applications usr/share/icons usr/share/metainfo -type f | sed 's|^|/|')"
 fi
 
 # The C library the programs were linked with is the oldest they start with.

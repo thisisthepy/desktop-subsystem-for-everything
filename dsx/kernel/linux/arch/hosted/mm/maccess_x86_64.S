@@ -23,7 +23,7 @@ SYM_FUNC_START(hosted_touch_copy)
 SYM_INNER_LABEL(hosted_try_begin, SYM_L_GLOBAL)
 	rep movsb
 	xorl	%eax, %eax
-	ret
+	RET
 SYM_FUNC_END(hosted_touch_copy)
 
 /*
@@ -38,8 +38,8 @@ SYM_FUNC_START(hosted_touch_cmpxchg)
 SYM_INNER_LABEL(hosted_try_end, SYM_L_GLOBAL)
 	movl	%eax, (%rsi)
 	xorl	%eax, %eax
-	ret
+	RET
 SYM_INNER_LABEL(hosted_try_failed, SYM_L_GLOBAL)
 	movl	$-EFAULT, %eax
-	ret
+	RET
 SYM_FUNC_END(hosted_touch_cmpxchg)

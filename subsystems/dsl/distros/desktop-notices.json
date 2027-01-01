@@ -1,0 +1,18 @@
+{
+  "wildos-0.1": {
+    "en": "It is a beta, of which its publisher makes a new version every few days. Its Windows mode needs a virtual machine and does not work here, and neither do its encryption of the disk, its restore points and its settings of the kernel and of the USB ports, which are this computer's.",
+    "ko": "베타이며, 만든 곳에서 며칠마다 새 버전을 냅니다. Windows 모드는 가상 머신이 필요해 여기서는 되지 않습니다. 디스크 암호화, 복원 지점, 커널과 USB 포트 설정도 이 컴퓨터가 맡는 것이어서 되지 않습니다.",
+    "ja": "ベータ版で、提供元が数日ごとに新しいバージョンを出しています。Windows モードは仮想マシンが必要なため、ここでは動きません。ディスクの暗号化、復元ポイント、カーネルと USB ポートの設定も、このコンピューターの役割なので動きません。",
+    "zh-CN": "这是测试版，发布者每隔几天就会推出新版本。它的 Windows 模式需要虚拟机，在这里无法使用。磁盘加密、还原点以及内核和 USB 端口的设置由此计算机负责，因此也无法使用。",
+    "zh-TW": "這是測試版，發行者每隔幾天就會推出新版本。它的 Windows 模式需要虛擬機器，在這裡無法使用。磁碟加密、還原點以及核心和 USB 連接埠的設定由這部電腦負責，因此也無法使用。",
+    "es": "Es una versión beta, de la que su editor publica una nueva cada pocos días. Su modo Windows necesita una máquina virtual y aquí no funciona. Tampoco funcionan el cifrado del disco, los puntos de restauración ni los ajustes del kernel y de los puertos USB, que corresponden a este equipo.",
+    "fr": "C’est une version bêta, dont l’éditeur publie une nouvelle version tous les quelques jours. Son mode Windows nécessite une machine virtuelle et ne fonctionne pas ici. Le chiffrement du disque, les points de restauration et les réglages du noyau et des ports USB, qui relèvent de cet ordinateur, ne fonctionnent pas non plus.",
+    "de": "Es ist eine Betaversion, von der der Herausgeber alle paar Tage eine neue Version veröffentlicht. Der Windows-Modus braucht eine virtuelle Maschine und funktioniert hier nicht. Auch die Verschlüsselung des Datenträgers, die Wiederherstellungspunkte und die Einstellungen für Kernel und USB-Anschlüsse funktionieren nicht, weil dafür dieser Computer zuständig ist.",
+    "pt-BR": "É uma versão beta, da qual o desenvolvedor lança uma nova a cada poucos dias. O modo Windows precisa de uma máquina virtual e não funciona aqui. A criptografia do disco, os pontos de restauração e as configurações do kernel e das portas USB, que cabem a este computador, também não funcionam.",
+    "ru": "Это бета-версия, новые выпуски которой выходят каждые несколько дней. Режиму Windows нужна виртуальная машина, поэтому здесь он не работает. Не работают также шифрование диска, точки восстановления и настройки ядра и портов USB: за них отвечает этот компьютер.",
+    "it": "È una versione beta, di cui l’editore pubblica una nuova versione ogni pochi giorni. La modalità Windows richiede una macchina virtuale e qui non funziona. Non funzionano nemmeno la crittografia del disco, i punti di ripristino e le impostazioni del kernel e delle porte USB, che spettano a questo computer.",
+    "vi": "Đây là bản beta, được nhà phát hành ra phiên bản mới vài ngày một lần. Chế độ Windows của nó cần máy ảo nên không dùng được ở đây. Tính năng mã hóa đĩa, điểm khôi phục và các thiết lập nhân, cổng USB cũng không dùng được vì thuộc về máy tính này.",
+    "id": "Ini versi beta, yang versi barunya dirilis penerbitnya setiap beberapa hari. Mode Windows-nya memerlukan mesin virtual dan tidak berfungsi di sini. Enkripsi disk, titik pemulihan, serta pengaturan kernel dan port USB juga tidak berfungsi karena merupakan urusan komputer ini.",
+    "tr": "Bu bir beta sürümüdür ve yayıncısı birkaç günde bir yeni sürüm çıkarır. Windows modu sanal makine gerektirir ve burada çalışmaz. Disk şifrelemesi, geri yükleme noktaları ile çekirdek ve USB bağlantı noktası ayarları da bu bilgisayara ait olduğundan çalışmaz."
+  }
+}

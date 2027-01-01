@@ -8,8 +8,9 @@ obj-y += straight.o
 endif
 obj-$(CONFIG_HOSTED_DISK) += disk.o pieces.o room.o
 ifeq ($(CONFIG_HOSTED_DISK)$(CONFIG_HOSTED_TEST_MEMORY),yy)
-obj-y += marks_test.o
+obj-y += marks_test.o rest_test.o
 endif
+obj-$(CONFIG_HOSTED_LATER) += later.o
 obj-$(CONFIG_HOSTED_DATA) += checkpoint.o data.o given.o handles.o left.o locked.o order.o plain.o limit.o taken.o
 obj-$(CONFIG_HOSTED_TEST_DATA_CALLS) += calls_test.o
 ifeq ($(CONFIG_HOSTED_DATA)$(CONFIG_HOSTED_TEST_MEMORY),yy)

@@ -1,4 +1,4 @@
-//! Finds a file in an installer's ISO 9660 image.
+//! Finds a file in an installer's ISO 9660 image, and the live system's user space.
 
 use std::io::{self, Read, Seek, SeekFrom};
 
@@ -6,6 +6,24 @@ use super::erofs::show;
 use super::wrong;
 
 const SECTOR: u64 = 2048;
+
+/// Where an ISO has the squashfs of its live system: Ubuntu's own way, and that of dracut, which Wild OS uses.
+const LIVE_SYSTEMS: [[&str; 2]; 2] = [
+    ["casper", "filesystem.squashfs"],
+    ["LiveOS", "squashfs.img"],
+];
+
+/// Where the squashfs of the live system begins in the ISO, and its length.
+pub fn live_system<R: Read + Seek>(iso: &mut R) -> io::Result<(u64, u64)> {
+    let mut why = None;
+    for path in LIVE_SYSTEMS {
+        match find(iso, &path) {
+            Ok(found) => return Ok(found),
+            Err(error) => why = why.or(Some(error)),
+        }
+    }
+    Err(why.expect("there is a place to look at"))
+}
 
 /// Where the file at `path` begins in the ISO, and its length. The names are compared without
 /// their case and version, as the ISO's own names have large letters.
@@ -117,5 +135,20 @@ mod tests {
         assert!(find(&mut iso, &["casper"]).is_err());
         assert!(find(&mut iso, &["casper", "none"]).is_err());
         assert!(find(&mut Cursor::new(vec![0; 40_000]), &path).is_err());
+        assert_eq!(live_system(&mut iso).unwrap(), (20 * 2048, 5));
+    }
+
+    #[test]
+    fn x_fr39_the_live_system_of_wild_os_is_found_where_dracut_has_it() {
+        let mut iso = vec![0u8; 21 * 2048];
+        let mut put = |at: usize, bytes: &[u8]| iso[at..at + bytes.len()].copy_from_slice(bytes);
+        put(16 * 2048, b"\x01CD001");
+        put(16 * 2048 + 156, &entry(b"\0", 18, 2048, true));
+        put(18 * 2048, &entry(b"LIVEOS", 19, 2048, true));
+        put(19 * 2048, &entry(b"SQUASHFS.IMG;1", 20, 7, false));
+        assert_eq!(live_system(&mut Cursor::new(&iso)).unwrap(), (20 * 2048, 7));
+        // One that has neither.
+        iso[18 * 2048..19 * 2048].fill(0);
+        assert!(live_system(&mut Cursor::new(&iso)).is_err());
     }
 }

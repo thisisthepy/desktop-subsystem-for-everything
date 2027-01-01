@@ -51,6 +51,8 @@ fn find(name: &str, version: i32, per_thread: bool) -> Result<crate::Export, u32
             _ => Err(NO_SYMBOL),
         },
         Err(true) => Err(OLD_VERSION),
+        // NVIDIA's runtime asks for a function without a name too, which there is nothing to say of.
+        Err(false) if name.is_empty() => Err(NO_SYMBOL),
         Err(false) => {
             LINES.say_once(
                 name,
@@ -257,10 +259,23 @@ table!(DEVICES: 0xB105_41E1, [
 
 /// The driver's proof to NVIDIA's runtime that it is NVIDIA's. It is asked of the host's driver,
 /// which is. Nothing here makes one up.
+///
+/// The runtime does not say what it makes of the proof, and one that refuses it ends with an error
+/// whose words name no reason. So the person is told what it may be before it happens.
 unsafe extern "C" fn integrity(version: u32, seconds: u64, result: *mut u8) -> i32 {
+    static HEARD: std::sync::Once = std::sync::Once::new();
+    HEARD.call_once(|| match crate::packages::unknown() {
+        Some(line) => LINES.say_once("integrity", &line),
+        None => LINES.say_once("integrity", crate::service::heard().unwrap_or(REFUSES)),
+    });
     // SAFETY: the caller's pointer, with room for 16 bytes.
     unsafe { wire::integrity(version, seconds, result) }
 }
+
+const REFUSES: &str = "this program's CUDA runtime checks whether libcuda.so.1 is NVIDIA's own. \
+    Here it is this subsystem's, which asks NVIDIA's driver on the host. If the program now fails \
+    with \"integrity checks failed\" (error 103) or finds no GPU, the runtime refused it, and the \
+    program cannot use the GPU here. Neither the GPU nor its driver is at fault";
 
 table!(INTEGRITY: 0xD408_2055, [0 1 2], { 1 => integrity });
 

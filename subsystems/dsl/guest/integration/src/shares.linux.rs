@@ -247,6 +247,8 @@ fn make(root: &Path, tree: &Root, name: &str, seen: Seen) -> io::Result<Made> {
         (c"fmode", "0755"),
         (c"dmode", "0755"),
         (c"records", &records.to_string_lossy()),
+        // Links are links, and one that names a place on a drive of the host leads to it below this.
+        (c"links", "/mnt"),
     ])?;
     let held = another(&placed)?;
     Ok(Made {
@@ -396,6 +398,85 @@ fn detach(folder: &File) -> io::Result<()> {
     }
 }
 
+/// Shows what is mounted at `from` in this program's namespace at the folder `at` too, in the distribution
+/// whose first program is `systemd`. The folder is made when it is not there, and is an empty one.
+pub fn show(systemd: i32, from: &Path, at: &str) -> io::Result<()> {
+    let tree = Root::open(Path::new(&format!("/proc/{systemd}/root")))?;
+    let device = mounted_at(from)?;
+    let mounts = std::fs::read_to_string(format!("/proc/{systemd}/mountinfo"))?;
+    if all_places(&mounts, &device).iter().any(|place| place == at) {
+        return Ok(());
+    }
+    let flags = libc::O_PATH | libc::O_DIRECTORY;
+    if tree.at(at, flags).is_err() {
+        make_folders(&tree, at, &user::or_root("", user::ROOT))?;
+    }
+    let target = tree.at(at, flags)?;
+    if std::fs::read_dir(path_of(&target))?.next().is_some() {
+        return Err(io::Error::other(format!(
+            "{at} is there already, and is not empty"
+        )));
+    }
+    let mount = another(&File::open(from)?.into())?;
+    within(systemd, || attach(&mount, &target))
+}
+
+/// Unmounts what is mounted at `from` in this program's namespace wherever the distribution has it whose first
+/// program is `systemd`. An error is of the kind [`io::ErrorKind::ResourceBusy`] while a program there uses
+/// it, and then it is mounted there still. The folder `at` goes with it when it is empty.
+pub fn unshow(systemd: i32, from: &Path, at: &str) -> io::Result<()> {
+    let device = mounted_at(from)?;
+    let mounts = std::fs::read_to_string(format!("/proc/{systemd}/mountinfo"))?;
+    for place in all_places(&mounts, &device) {
+        let place = CString::new(place)?;
+        within(systemd, || {
+            // SAFETY: a NUL-terminated path.
+            done(unsafe { libc::umount2(place.as_ptr(), libc::UMOUNT_NOFOLLOW) }.into()).map(drop)
+        })?;
+    }
+    let tree = Root::open(Path::new(&format!("/proc/{systemd}/root")))?;
+    if let Some((parent, name)) = at.rsplit_once('/') {
+        let parent = tree.at(parent, libc::O_PATH | libc::O_DIRECTORY)?;
+        // One with something in it stays.
+        let _ = std::fs::remove_dir(format!("{}/{name}", path_of(&parent)));
+    }
+    Ok(())
+}
+
+/// The number of the file system that is mounted at `at` in this program's namespace, as a `mountinfo` has it.
+/// What a file says of itself is another one with Btrfs.
+fn mounted_at(at: &Path) -> io::Result<String> {
+    let mounts = std::fs::read_to_string("/proc/self/mountinfo")?;
+    let place = at.to_str().and_then(|at| number_at(&mounts, at));
+    place.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("nothing is at {}", at.display()),
+        )
+    })
+}
+
+fn number_at(mounts: &str, at: &str) -> Option<String> {
+    let mut found = None;
+    for line in mounts.lines() {
+        let mut words = line.split(' ').skip(2);
+        let (number, place) = (words.next()?, words.nth(1).map(plain)?);
+        if place == at {
+            found = Some(number.to_owned());
+        }
+    }
+    found
+}
+
+/// Where `mounts` has anything of the file system `number`, the last one mounted first.
+fn all_places(mounts: &str, number: &str) -> Vec<String> {
+    let one = |line: &str| {
+        let mut words = line.split(' ').skip(2);
+        (words.next()? == number).then(|| words.nth(1).map(plain))?
+    };
+    mounts.lines().rev().filter_map(one).collect()
+}
+
 /// Has the kernel reach nothing of the mount's file system any more, wherever it is mounted and
 /// whoever has a file of it.
 fn shut_down(mount: &OwnedFd) -> io::Result<()> {
@@ -491,6 +572,17 @@ fn mount_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn l_fr16_a_disk_is_found_wherever_it_is_mounted() {
+        let mounts = "22 1 0:20 / / rw - overlay overlay rw\n\
+                      40 22 259:1 / /media/a\\040disk rw - ext4 /dev/sda1 rw\n\
+                      41 22 259:1 /x /srv/x rw - ext4 /dev/sda1 rw\n\
+                      42 22 259:2 / /media/other rw - ext4 /dev/sda2 rw\n";
+        assert_eq!(number_at(mounts, "/media/a disk").as_deref(), Some("259:1"));
+        assert_eq!(number_at(mounts, "/media"), None);
+        assert_eq!(all_places(mounts, "259:1"), ["/srv/x", "/media/a disk"]);
+    }
 
     #[test]
     fn x_fr21_the_places_of_a_folder_of_the_host_are_found() {

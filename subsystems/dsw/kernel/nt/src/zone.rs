@@ -156,7 +156,7 @@ mod tests {
 
     #[test]
     fn x_fr24_a_guest_that_is_there_already_gets_the_zone_that_the_host_has_now() {
-        let mut file = disk::for_a_start(&made::system()).unwrap();
+        let mut file = disk::for_a_start(&made::system(), disk::OnDisk::default()).unwrap();
         assert_eq!(Zone::default().changes(&file).unwrap(), []);
         let changes = zone().changes(&file).unwrap();
         for (at, bytes) in &changes {
@@ -178,7 +178,7 @@ mod tests {
 
     #[test]
     fn x_fr24_a_zone_without_room_changes_nothing() {
-        let file = disk::for_a_start(&made::system()).unwrap();
+        let file = disk::for_a_start(&made::system(), disk::OnDisk::default()).unwrap();
         let has = |name: &str| {
             let mut more = Settings::default();
             let key = more.key(&format!(r"ControlSet001\{KEY}"));

@@ -10,6 +10,11 @@ publish.workspace = true
 [lib]
 path = "lib.rs"
 
+# The project's side of the updates: what a release signs its program lists with.
+[[bin]]
+name = "dsx-release"
+path = "tools/dsx-release.rs"
+
 [dependencies]
 # The client's errors name the subsystem by its identity.
 dsx-base.workspace = true

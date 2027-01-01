@@ -114,6 +114,11 @@ impl Settings {
         names(path).try_fold(self, |key, name| key.keys.get(&name))
     }
 
+    /// Takes the key `name` out of these, with all that is in it. Whether it was there.
+    pub fn take_key(&mut self, name: &str) -> bool {
+        self.keys.remove(&Name(name.to_owned())).is_some()
+    }
+
     pub fn value(&self, name: &str) -> Option<&(u32, Vec<u8>)> {
         self.values.get(&Name(name.to_owned()))
     }

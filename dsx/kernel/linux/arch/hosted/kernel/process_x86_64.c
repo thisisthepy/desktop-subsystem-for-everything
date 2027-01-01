@@ -37,6 +37,20 @@ void hosted_fork_registers(struct thread_struct *thread, const struct kernel_clo
 	thread->debug_status = 0;
 }
 
+/* The four breakpoints of the processor are in the thread's own record. */
+void hosted_debug_dup(struct thread_struct *thread)
+{
+}
+
+void hosted_debug_none(struct thread_struct *thread)
+{
+	memset(thread->debug_given, 0, sizeof(thread->debug_given));
+}
+
+void hosted_debug_release(struct thread_struct *thread)
+{
+}
+
 /* A program takes the place of the one the task ran: its FS and GS bases go with it. */
 void hosted_thread_flush(struct task_struct *task)
 {

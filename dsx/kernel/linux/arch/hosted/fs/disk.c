@@ -43,7 +43,10 @@
  *   echo "read <name>=<folder>/<path>" > /sys/devices/platform/hosted/add
  *   echo "<name>" > /sys/devices/platform/hosted/remove
  *
- * where "write" adds a disk the guest may write and "grow" one that grows as well. A disk that is
+ * where "write" adds a disk the guest may write and "grow" one that grows as well. "attach" and
+ * "attach-read" add a disk that is somebody else's: the file of an image, in whatever format the
+ * host knows, or a device of the host's (HOSTED_DISK). It has the sectors that it was made with, since
+ * the places of its partitions are counted in them, no key and no DAX. A disk that is
  * removed is gone as if it had never been there: the host shows nothing of its file any more and
  * has it closed when the write returns, so the host may move or delete it. One that somebody still
  * uses is not removed (-EBUSY). Only a program with CAP_SYS_ADMIN outside every PID namespace may
@@ -93,6 +96,9 @@
 struct disk {
 	/* The host's number for the open file. */
 	unsigned long open;
+	/* The file is read and written in pieces of so many bytes: a page, or a sector of somebody else's disk. */
+	unsigned int unit;
+	bool foreign;
 	/* Its pages, for a disk that is only read. */
 	struct pieces pieces;
 	/* The keys of every page (data, tweaks), NULL for a disk the host has no key for. */
@@ -275,7 +281,7 @@ static int disk_crypt(struct disk *disk, char *bytes, unsigned long at, unsigned
 	return 0;
 }
 
-/* Moves `length` bytes, whole pages, between `bytes` and the disk's file at byte `at`. */
+/* Moves `length` bytes, whole units of the disk, between `bytes` and the disk's file at byte `at`. */
 static int disk_move(struct disk *disk, char *bytes, unsigned long at, unsigned long length,
 		     bool write)
 {
@@ -295,8 +301,8 @@ static int disk_move(struct disk *disk, char *bytes, unsigned long at, unsigned 
 			moved = hosted_host->file_read(open, from, bytes + done, some);
 		/* The host's volume was full after some of it: the next call says so. */
 		if (moved > 0)
-			done += round_down(moved, PAGE_SIZE);
-	} while (done < length && (moved == (long)some || (write && moved >= (long)PAGE_SIZE)));
+			done += round_down(moved, disk->unit);
+	} while (done < length && (moved == (long)some || (write && moved >= (long)disk->unit)));
 	if (done == length)
 		return 0;
 	/* A user's disk has a way out (room.c), and another's user hears of it. */
@@ -310,15 +316,16 @@ static int disk_move(struct disk *disk, char *bytes, unsigned long at, unsigned 
 
 /*
  * Whether every piece of `bio` begins at a page and is whole pages: the host's file then moves
- * them itself, past its cache.
+ * them itself, past its cache. Of somebody else's disk whole sectors are enough, wherever they begin.
  */
-static bool disk_whole_pages(struct bio *bio)
+static bool disk_whole_units(struct disk *disk, struct bio *bio)
 {
 	struct bvec_iter iter;
 	struct bio_vec part;
 
 	bio_for_each_bvec(part, bio, iter)
-		if (!PAGE_ALIGNED(bvec_virt(&part)) || !PAGE_ALIGNED(part.bv_len))
+		if (!IS_ALIGNED(part.bv_len, disk->unit) ||
+		    (!disk->foreign && !PAGE_ALIGNED(bvec_virt(&part))))
 			return false;
 	return true;
 }
@@ -388,7 +395,7 @@ static int disk_transfer(struct disk *disk, struct bio *bio, bool write)
 	struct bio_vec part;
 
 	/* What is written to a disk with a key goes through pages of its own, encrypted. */
-	if ((write && disk->cipher) || !disk_whole_pages(bio))
+	if ((write && disk->cipher) || !disk_whole_units(disk, bio))
 		return disk_bounce(disk, bio, write);
 	bio_for_each_bvec(part, bio, iter) {
 		char *bytes = bvec_virt(&part);
@@ -914,7 +921,7 @@ static struct disk *disk_named(const char *name)
 
 /* With disks_lock held. */
 static int disk_add(struct device *parent, const char *name, const char *path, bool writable,
-		    bool grows)
+		    bool grows, bool foreign)
 {
 	struct queue_limits limits = {
 		.physical_block_size	= PAGE_SIZE,
@@ -924,6 +931,7 @@ static int disk_add(struct device *parent, const char *name, const char *path, b
 	struct hosted_about about;
 	struct gendisk *gendisk;
 	struct disk *disk;
+	unsigned long how;
 	int error;
 
 	if (!*name || strlen(name) >= DISK_NAME_LEN || strchr(name, '/'))
@@ -934,17 +942,38 @@ static int disk_add(struct device *parent, const char *name, const char *path, b
 	if (!disk)
 		return -ENOMEM;
 	strscpy(disk->name, name, DISK_NAME_LEN);
-	error = file_find(path,
-			  writable ? HOSTED_READ | HOSTED_WRITE | HOSTED_DIRECT : HOSTED_READ, &about,
-			  &disk->open);
+	if (foreign)
+		how = writable ? HOSTED_READ | HOSTED_WRITE | HOSTED_DISK : HOSTED_READ | HOSTED_DISK;
+	else
+		how = writable ? HOSTED_READ | HOSTED_WRITE | HOSTED_DIRECT : HOSTED_READ;
+	error = file_find(path, how, &about, &disk->open);
 	if (error) {
 		kfree(disk);
 		return error;
 	}
+	disk->foreign = foreign;
+	disk->unit = PAGE_SIZE;
 	pieces_start(&disk->pieces, disk->open, about.size >> PAGE_SHIFT, disk->name);
-	if (!writable) {
+	if (foreign) {
+		long sector = hosted_host->file_sector(disk->open);
+
+		if (sector < SECTOR_SIZE || sector > PAGE_SIZE || !is_power_of_2(sector)) {
+			error = sector < 0 ? sector : -EINVAL;
+			goto end;
+		}
+		disk->unit = sector;
+		limits.logical_block_size = sector;
+		limits.dma_alignment = sector - 1;
+		if (writable)
+			limits.features |= BLK_FEAT_WRITE_CACHE | BLK_FEAT_FUA;
+	} else if (!writable) {
 		/* What it holds may come only as it is read. */
-		long come = hosted_host->file_comes(disk->open);
+		long come;
+
+		error = pieces_go_again(&disk->pieces);
+		if (error)
+			goto end;
+		come = hosted_host->file_comes(disk->open);
 
 		if (come < 0) {
 			error = come;
@@ -955,7 +984,9 @@ static int disk_add(struct device *parent, const char *name, const char *path, b
 		if (error)
 			goto end;
 	}
-	if (writable) {
+	if (foreign) {
+		/* It is read and written as whoever made it has it. */
+	} else if (writable) {
 		disk->cipher = disk_cipher(name);
 		if (IS_ERR(disk->cipher)) {
 			error = PTR_ERR(disk->cipher);
@@ -994,8 +1025,9 @@ static int disk_add(struct device *parent, const char *name, const char *path, b
 	gendisk->fops = &disk_operations;
 	gendisk->private_data = disk;
 	strscpy(gendisk->disk_name, name, DISK_NAME_LEN);
-	/* What is left after the last whole page is no part of the disk. */
-	set_capacity(gendisk, disk->pieces.pages << (PAGE_SHIFT - SECTOR_SHIFT));
+	/* What is left after the last whole page is no part of the disk, unless that is somebody else's. */
+	set_capacity(gendisk, foreign ? about.size >> SECTOR_SHIFT :
+				        disk->pieces.pages << (PAGE_SHIFT - SECTOR_SHIFT));
 	set_disk_ro(gendisk, !writable);
 	if (dax) {
 		error = dax_add_host(dax, gendisk);
@@ -1043,6 +1075,13 @@ static int disk_remove(const char *name)
 	list_del(&disk->among);
 	/* What was written went to the host's file as the last who had it open closed it. */
 	del_gendisk(gendisk);
+	/* Somebody else's disk may be pulled out of the computer next: it has all of it by then. */
+	if (disk->foreign && !get_disk_ro(gendisk)) {
+		int error = disk_sync(disk);
+
+		if (error)
+			pr_err("%s: what was written last may not be on it: %d\n", disk->name, error);
+	}
 	if (disk->dax) {
 		dax_remove_host(gendisk);
 		kill_dax(disk->dax);
@@ -1132,8 +1171,8 @@ static ssize_t add_store(struct device *device, struct device_attribute *attribu
 			 const char *text, size_t length)
 {
 	char *own, *path, *kind, *name;
+	bool grows, foreign, only_read;
 	int error = -EINVAL;
-	bool grows;
 
 	if (!may_change_disks())
 		return -EPERM;
@@ -1146,9 +1185,11 @@ static ssize_t add_store(struct device *device, struct device_attribute *attribu
 	kind = strsep(&path, " ");
 	name = strsep(&path, "=");
 	grows = !strcmp(kind, "grow");
-	if (path && (grows || !strcmp(kind, "write") || !strcmp(kind, "read"))) {
+	only_read = !strcmp(kind, "read") || !strcmp(kind, "attach-read");
+	foreign = !strcmp(kind, "attach") || !strcmp(kind, "attach-read");
+	if (path && (grows || only_read || foreign || !strcmp(kind, "write"))) {
 		mutex_lock(&disks_lock);
-		error = disk_add(device, name, path, strcmp(kind, "read"), grows);
+		error = disk_add(device, name, path, !only_read, grows, foreign);
 		mutex_unlock(&disks_lock);
 	}
 	kfree(own);
@@ -1205,7 +1246,7 @@ static int __init disks_init(void)
 
 		if (path)
 			error = disk_add(&parent->dev, name, path, asked[number].writable,
-					 asked[number].writable && disk_grows(name));
+					 asked[number].writable && disk_grows(name), false);
 		if (error)
 			pr_err("%s: no disk of %s: %d\n", name, path ?: "nothing", error);
 	}

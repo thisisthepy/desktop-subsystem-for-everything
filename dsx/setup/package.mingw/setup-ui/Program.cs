@@ -45,6 +45,9 @@ namespace Dsx.Setup
         /// it lacks.</summary>
         internal override bool OffersVirtualization => false;
 
+        /// <summary>A package of this kind installs no settings app.</summary>
+        internal override string SettingsProgram => null;
+
         internal override string SuccessText(LaunchAction action) =>
             action != LaunchAction.Uninstall ? Text.SuccessInstallText
             : Text.Kept == null ? Text.UninstalledText

@@ -1,0 +1,108 @@
+Subject: Open every buffer again with a renderer that started again
+
+A process remembers which gralloc buffers' ColorBuffers it has open with the host, and what its
+CPU last wrote into each, so that it opens and copies them once. A renderer that started again has
+none of them, but the driver still took every one for open: the new device imported ColorBuffers
+the host does not know, and pictures the CPU had written were not copied up again.
+
+When Vulkan has started over with a new connection, no reference counts as open any more and no
+upload as done. Each buffer is opened, and what the CPU wrote copied up, the next time it is used.
+The references' holders stay counted, since the objects of the lost device are still destroyed one
+by one.
+
+Applies after 0025 in patches/mesa/guest, on Mesa 224e91e39836d3ca31f80df2e0379e55c70574f8.
+---
+diff --git a/src/gfxstream/guest/android/GrallocMinigbm.cpp b/src/gfxstream/guest/android/GrallocMinigbm.cpp
+--- a/src/gfxstream/guest/android/GrallocMinigbm.cpp
++++ b/src/gfxstream/guest/android/GrallocMinigbm.cpp
+@@ -10,6 +10,7 @@
+ #include "ExtendedRenderControl.h"
+ #include "dsx_shared_color_buffer.h"
+ #include "dsx_cpu_readback.h"
++#include "dsx_lost_stream.h"
+ #include <gralloc_cb_bp.h>
+ 
+ #include <cros_gralloc/cros_gralloc_handle.h>
+@@ -124,6 +125,7 @@ void MinigbmGralloc::release(AHardwareBuffer* ahb) {
+             std::vector<dsx::ColorBufferRefs::Closed> closed;
+             {
+                 std::lock_guard<std::mutex> lock(mColorBufferMutex);
++                startOverLocked();
+                 const dsx::ColorBufferRefs::Closed dropped = mColorBufferRefs.drop(bufferId);
+                 if (dropped.hostHandle != 0) {
+                     closed.push_back(dropped);
+@@ -136,6 +138,17 @@ void MinigbmGralloc::release(AHardwareBuffer* ahb) {
+     }
+ }
+ 
++void MinigbmGralloc::startOverLocked() {
++    if (!mColorBufferRefs.startOver(dsx::StreamGenerations::current())) {
++        return;
++    }
++    // Before the first buffer is opened again, so no thread takes the new renderer's empty
++    // ColorBuffer for one that has the CPU's picture. Nothing takes mColorBufferMutex while it
++    // holds mUploadMutex.
++    std::lock_guard<std::mutex> lock(mUploadMutex);
++    mUploads.forgetAll();
++}
++
+ void MinigbmGralloc::closeLocked(const std::vector<dsx::ColorBufferRefs::Closed>& closed) {
+     if (closed.empty()) {
+         return;
+@@ -184,6 +197,7 @@ void MinigbmGralloc::closeReleasedBuffers() {
+     std::vector<dsx::ColorBufferRefs::Closed> closed;
+     {
+         std::lock_guard<std::mutex> lock(mColorBufferMutex);
++        startOverLocked();
+         sweepLocked(&closed);
+         closeLocked(closed);
+     }
+@@ -208,6 +222,7 @@ void MinigbmGralloc::dropHostHandle(uint32_t hostHandle) {
+     std::vector<dsx::ColorBufferRefs::Closed> closed;
+     {
+         std::lock_guard<std::mutex> lock(mColorBufferMutex);
++        startOverLocked();
+         const uint32_t bufferId = mColorBufferRefs.bufferOf(hostHandle);
+         if (bufferId == 0) {
+             return;
+@@ -280,6 +295,7 @@ uint32_t MinigbmGralloc::sharedHostHandle(const native_handle_t* handle, bool ho
+     // Held from the lookup to the reference being recorded, so two threads never both open
+     // the buffer, and a close decided on another thread is sent before this open (closeLocked).
+     std::lock_guard<std::mutex> lock(mColorBufferMutex);
++    startOverLocked();
+     uint32_t hostHandle = mColorBufferRefs.find(bufferId);
+     if (hostHandle == 0) {
+         auto* rcEnc = renderControl();
+@@ -512,6 +528,7 @@ int64_t MinigbmGralloc::uploadForGpu(AHardwareBuffer* ahb, const dsx::SharedStag
+         return 0;
+     }
+     cros_gralloc_handle const* cros_handle = reinterpret_cast<cros_gralloc_handle const*>(handle);
++    const uint32_t generation = dsx::StreamGenerations::current();
+     auto* rcEnc = renderControl();
+     const uint32_t hostHandle = getHostHandle(handle);
+     if (!rcEnc || hostHandle == 0) {
+@@ -615,7 +632,10 @@ int64_t MinigbmGralloc::uploadForGpu(AHardwareBuffer* ahb, const dsx::SharedStag
+         }
+         return -EIO;
+     }
+-    mUploads.uploaded(cros_handle->id, print);
++    // Sent to a renderer that has ended meanwhile, it says nothing about the new one.
++    if (dsx::StreamGenerations::current() == generation) {
++        mUploads.uploaded(cros_handle->id, print);
++    }
+     timespec now = {};
+     clock_gettime(CLOCK_MONOTONIC, &now);
+     dsx::UploadRate::Report report;
+diff --git a/src/gfxstream/guest/android/GrallocMinigbm.h b/src/gfxstream/guest/android/GrallocMinigbm.h
+--- a/src/gfxstream/guest/android/GrallocMinigbm.h
++++ b/src/gfxstream/guest/android/GrallocMinigbm.h
+@@ -82,6 +82,9 @@ class MinigbmGralloc : public Gralloc {
+     // and one more holder counted when `hold`, all under mColorBufferMutex. 0 when the host
+     // has no ColorBuffer for it.
+     uint32_t sharedHostHandle(const native_handle_t* handle, bool hold);
++    // When Vulkan started over with a renderer that started again, no reference is open with it
++    // and it has none of the uploads. Called with mColorBufferMutex held.
++    void startOverLocked();
+     // Adds to `closed` the references a due sweep takes out. Called with mColorBufferMutex
+     // held.
+     void sweepLocked(std::vector<dsx::ColorBufferRefs::Closed>* closed);

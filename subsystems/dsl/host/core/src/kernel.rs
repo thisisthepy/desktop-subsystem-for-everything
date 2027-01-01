@@ -1,10 +1,11 @@
-//! How DSL's one kernel process starts: `dsl-kernel` with DSL's kernel and
-//! the folders of every installed distribution.
+//! How the kernel's process of a distribution starts: `dsl-kernel` with DSL's kernel and the folders of
+//! that distribution.
 //!
-//! However many distributions are installed, there is one kernel process. DSL's first program
-//! in the guest (`dsl-init`) has the kernel make a disk of each distribution's files as that starts,
-//! mounts it and starts the distribution in namespaces of its own, with systemd as the first process
-//! there. The folders come and go while the kernel runs ([`crate::held`]). A distribution has its publisher's user space, a
+//! Each distribution that runs has a kernel process of its own. Only the desktops of one distribution
+//! share a kernel, also when they have a file system of their own ([`crate::systems`]). DSL's first
+//! program in the guest (`dsl-init`) has the kernel make a disk of each system's files as that starts,
+//! mounts it and starts the system in namespaces of its own, with systemd as the first process there.
+//! The folders come and go while the kernel runs ([`crate::held`]). A distribution has its publisher's user space, a
 //! disk which nobody writes and whose pages are the host's own cache of the file, and all that
 //! changed, in files of the host's ([`crate::data_files`]).
 
@@ -62,7 +63,7 @@ pub struct Distribution {
     pub old: Option<PathBuf>,
 }
 
-/// What the kernel process is started with.
+/// What a kernel's process is started with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
     /// `dsl-kernel`.
@@ -93,7 +94,7 @@ impl std::fmt::Display for NotStarted {
 /// The room of the kernel's command line, with the zero after it.
 const COMMAND_LINE: usize = 4096;
 
-/// What starts DSL's kernel process.
+/// What starts the process of one kernel.
 #[derive(Debug, Clone)]
 pub struct Start<'a> {
     /// `dsl-kernel`.
@@ -109,7 +110,7 @@ pub struct Start<'a> {
     pub memory_mb: u64,
     /// Whether the guest says on its console what it starts, for tests.
     pub report: bool,
-    /// The distributions whose files it has from the start.
+    /// The systems of its distribution, whose files it has from the start.
     pub distributions: &'a [Distribution],
     /// The folder of every distribution that the user chose no other place for.
     pub distributions_in: &'a Path,
@@ -122,7 +123,7 @@ pub struct Start<'a> {
     pub given: &'a Given,
 }
 
-/// The kernel process's arguments.
+/// The arguments of the kernel's process.
 pub fn plan(start: &Start<'_>) -> Result<Plan, NotStarted> {
     let mut arguments = vec![
         "--inside".to_owned(),
@@ -192,7 +193,7 @@ mod tests {
                 old: None,
             },
             Distribution {
-                id: "zorin-18-core".into(),
+                id: "ubuntu-26.04+zorin-18-core".into(),
                 system: "D:/dsl/zorin-18-core/system".into(),
                 data: "D:/dsl/zorin-18-core/files".into(),
                 old: Some("D:/dsl/zorin-18-core/data".into()),
@@ -222,7 +223,7 @@ mod tests {
     }
 
     #[test]
-    fn l_fr1_two_distributions_run_on_one_kernel_process() {
+    fn x_fr39_the_systems_of_one_distribution_run_on_one_kernel_process() {
         let distributions = distributions();
         let links = [("dsl-example".to_owned(), r"\\.\pipe\dsl-example".to_owned())];
         let given = Given {
@@ -266,9 +267,9 @@ mod tests {
             [
                 "system-ubuntu-26.04=D:/dsl/ubuntu-26.04/system",
                 "data-ubuntu-26.04=D:/dsl/ubuntu-26.04/files",
-                "system-zorin-18-core=D:/dsl/zorin-18-core/system",
-                "data-zorin-18-core=D:/dsl/zorin-18-core/files",
-                "old-zorin-18-core=D:/dsl/zorin-18-core/data",
+                "system-ubuntu-26.04+zorin-18-core=D:/dsl/zorin-18-core/system",
+                "data-ubuntu-26.04+zorin-18-core=D:/dsl/zorin-18-core/files",
+                "old-ubuntu-26.04+zorin-18-core=D:/dsl/zorin-18-core/data",
             ]
         );
         assert_eq!(of("--folder"), ["share-1=D:/work"]);

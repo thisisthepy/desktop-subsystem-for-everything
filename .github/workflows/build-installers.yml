@@ -22,8 +22,9 @@
 # until the project has a certificate: one that nobody can check would only look like a signature.
 # The packages for Linux and macOS are not signed.
 #
-# No build here knows a key that signs lists of releases, but for the test of an update, whose key
-# is made for it. So what this builds does not update itself, and `dsl update` says so.
+# No build here has a key that signs lists of releases. The Release gives it the public half of the
+# owner's key and the address of the lists, when there is one, and the test of an update a key made
+# for it. Without either what this builds does not update itself, and `dsl update` says so.
 name: Installer build
 
 on:
@@ -45,6 +46,20 @@ on:
         type: boolean
         required: false
         default: false
+      # For a release that has lists of releases: whose DSL takes, where they are, and the
+      # channel it is published on. Public values, all three.
+      update_keys:
+        type: string
+        required: false
+        default: ""
+      update_lists:
+        type: string
+        required: false
+        default: ""
+      update_channel:
+        type: string
+        required: false
+        default: ""
 
 concurrency:
   # A run in progress always finishes, and only the newest waiting run stays.
@@ -85,6 +100,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # A release with the key has its DSL take that key's lists (release.yml).
+      - name: Trust the lists of releases
+        if: inputs.update_keys != ''
+        shell: bash
+        env:
+          KEYS: ${{ inputs.update_keys }}
+          LISTS: ${{ inputs.update_lists }}
+          CHANNEL: ${{ inputs.update_channel }}
+        run: printf 'DSL_UPDATE_KEYS=%s\nDSL_UPDATE_LISTS=%s\nDSL_UPDATE_CHANNEL=%s\n' "$KEYS" "$LISTS" "$CHANNEL" >> "$GITHUB_ENV"
+
       - name: Add the ARM64 Rust target
         if: matrix.arch == 'arm64'
         run: rustup target add aarch64-pc-windows-msvc
@@ -116,6 +141,24 @@ jobs:
           name: dsl-cuda-libraries-${{ matrix.guest }}
           path: .scratch/guest/cuda
 
+      - name: Download the guest's graphics driver
+        uses: actions/download-artifact@v4
+        with:
+          name: dsl-graphics-driver-${{ matrix.guest }}
+          path: .scratch/guest/graphics
+
+      - name: Download the graphics renderer
+        uses: actions/download-artifact@v4
+        with:
+          name: dsl-renderer-${{ matrix.guest }}
+          path: .scratch/renderer
+
+      - name: Download the guest's X server
+        uses: actions/download-artifact@v4
+        with:
+          name: dsl-x-server-${{ matrix.guest }}
+          path: .scratch/guest/x-server
+
       - name: Install WiX 5
         run: dotnet tool install --global wix --version 5.0.2
 
@@ -146,7 +189,8 @@ jobs:
             $settings = if (Test-Path .scratch/settings-$version) { @{ Settings = ".scratch/settings-$version" } } else { @{} }
             subsystems/dsl/host/packaging/windows/build.ps1 @settings @signed -Version $version -Arch ${{ matrix.arch }} `
               -Kernel .scratch/guest/kernel/vmlinux -FirstFiles .scratch/guest/dsl-first-files.cpio `
-              -Cuda .scratch/guest/cuda
+              -Cuda .scratch/guest/cuda -Graphics .scratch/guest/graphics -Renderer .scratch/renderer `
+              -XServer .scratch/guest/x-server
           }
 
       # An installer with a part missing has to fail here, not on a user's computer.
@@ -158,7 +202,9 @@ jobs:
           $why = $null
           try {
             subsystems/dsl/host/packaging/windows/build.ps1 -Version 0.0.9 `
-              -Kernel .scratch/guest/kernel/vmlinux -FirstFiles .scratch/guest/dsl-first-files.cpio -Cuda .scratch/no-cuda
+              -Kernel .scratch/guest/kernel/vmlinux -FirstFiles .scratch/guest/dsl-first-files.cpio -Cuda .scratch/no-cuda `
+              -Graphics .scratch/guest/graphics -Renderer .scratch/renderer `
+              -XServer .scratch/guest/x-server
           } catch { $why = "$_" }
           if ($why -notmatch 'would be without cuda\\libnvidia-ml.so.1') { throw "the build said: $why" }
           exit 0
@@ -297,6 +343,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # A release with the key has its DSL take that key's lists (release.yml).
+      - name: Trust the lists of releases
+        if: inputs.update_keys != ''
+        shell: bash
+        env:
+          KEYS: ${{ inputs.update_keys }}
+          LISTS: ${{ inputs.update_lists }}
+          CHANNEL: ${{ inputs.update_channel }}
+        run: printf 'DSL_UPDATE_KEYS=%s\nDSL_UPDATE_LISTS=%s\nDSL_UPDATE_CHANNEL=%s\n' "$KEYS" "$LISTS" "$CHANNEL" >> "$GITHUB_ENV"
+
       - name: Install the tools
         run: |
           bash .github/scripts/ci/apt-update.sh -q
@@ -322,6 +378,12 @@ jobs:
         with:
           name: dsl-first-files-${{ matrix.guest }}
           path: .scratch/guest
+
+      - name: Download the guest's X server
+        uses: actions/download-artifact@v4
+        with:
+          name: dsl-x-server-${{ matrix.guest }}
+          path: .scratch/guest/x-server
 
       - name: Download the settings app
         if: hashFiles('apps/settings/linux/Cargo.toml') != ''
@@ -356,7 +418,7 @@ jobs:
             bash .github/scripts/installer/build-programs.sh "$version" "$programs" ".scratch/guest-process/$version/dsl-process"
             bash subsystems/dsl/host/packaging/linux/build-packages.sh --version "$version" --arch ${{ matrix.arch }} \
               --out ".scratch/packages-$version" --programs "$programs" --kernel .scratch/guest/kernel/vmlinux \
-              --first-files .scratch/guest/dsl-first-files.cpio --licenses .scratch/licenses "${settings[@]}"
+              --first-files .scratch/guest/dsl-first-files.cpio --x-server .scratch/guest/x-server --licenses .scratch/licenses "${settings[@]}"
           done
 
       # A package with a part missing has to fail here, not on a user's computer.
@@ -365,7 +427,7 @@ jobs:
           rm ".scratch/programs-$VERSION/dsl-open"
           if bash subsystems/dsl/host/packaging/linux/build-packages.sh --version 0.0.9 --arch ${{ matrix.arch }} \
               --out .scratch/packages-missing --programs ".scratch/programs-$VERSION" --kernel .scratch/guest/kernel/vmlinux \
-              --first-files .scratch/guest/dsl-first-files.cpio --licenses .scratch/licenses 2> why; then
+              --first-files .scratch/guest/dsl-first-files.cpio --x-server .scratch/guest/x-server --licenses .scratch/licenses 2> why; then
             echo "a package without dsl-open was built"; exit 1
           fi
           grep -F 'would be without dsl-open' why
@@ -425,6 +487,16 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: "13.0"
     steps:
       - uses: actions/checkout@v4
+
+      # A release with the key has its DSL take that key's lists (release.yml).
+      - name: Trust the lists of releases
+        if: inputs.update_keys != ''
+        shell: bash
+        env:
+          KEYS: ${{ inputs.update_keys }}
+          LISTS: ${{ inputs.update_lists }}
+          CHANNEL: ${{ inputs.update_channel }}
+        run: printf 'DSL_UPDATE_KEYS=%s\nDSL_UPDATE_LISTS=%s\nDSL_UPDATE_CHANNEL=%s\n' "$KEYS" "$LISTS" "$CHANNEL" >> "$GITHUB_ENV"
 
       - name: Keep the Rust build between runs
         uses: Swatinem/rust-cache@v2.9.3
@@ -505,7 +577,7 @@ jobs:
 
   # Only this image of the runners has Windows' whole driver kit.
   dsw-driver:
-    name: Build the driver of DSW's disk
+    name: Build the drivers of DSW's guest
     runs-on: windows-2022
     timeout-minutes: 15
     steps:
@@ -514,15 +586,17 @@ jobs:
       - name: Build and sign it for the guest
         shell: pwsh
         run: |
-          ./subsystems/dsw/guest/disk/build.ps1 -Out .scratch/driver
+          foreach ($part in 'disk', 'screen', 'input') {
+            & "./subsystems/dsw/guest/$part/build.ps1" -Out .scratch/driver
+          }
           $left = Get-ChildItem .scratch/driver | Where-Object Extension -in '.pfx', '.pvk', '.key'
           if ($left) { throw "a key was left: $($left.Name)" }
 
-      - name: Upload the driver
+      - name: Upload the drivers
         uses: actions/upload-artifact@v4
         with:
-          name: dsw-disk-driver
-          path: .scratch/driver/dswdisk.sys
+          name: dsw-drivers
+          path: .scratch/driver/*.sys
           if-no-files-found: error
           include-hidden-files: true
           retention-days: 1
@@ -544,7 +618,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: DSW, of: dsw, part: dsw-disk-driver, with: "-Driver .scratch/part/dswdisk.sys" }
+          - { name: DSW, of: dsw, part: dsw-drivers, with: "-Drivers .scratch/part" }
           - { name: DSG, of: dsg, part: dsg-kernel-x86_64, with: "-Kernel .scratch/part" }
     runs-on: windows-latest
     timeout-minutes: 45

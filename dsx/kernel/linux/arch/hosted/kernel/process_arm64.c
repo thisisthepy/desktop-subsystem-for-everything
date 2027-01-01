@@ -9,6 +9,7 @@
 #include <linux/sched/debug.h>
 #include <linux/sched/task.h>
 #include <linux/sched/task_stack.h>
+#include <linux/slab.h>
 #include <linux/string.h>
 
 #include <asm/processor.h>
@@ -16,7 +17,7 @@
 /*
  * The new thread returns 0 from the call that made it, on its own stack and with its own thread
  * pointer when the caller gave them; TPIDR2_EL0 begins at 0 with a new thread pointer, as on
- * ARM64's Linux. A debugger's breakpoints and watchpoints are the traced thread's.
+ * ARM64's Linux. A debugger's breakpoints and watchpoints are the traced thread's (hosted_debug_dup()).
  */
 void hosted_fork_registers(struct thread_struct *thread, const struct kernel_clone_args *args)
 {
@@ -27,13 +28,36 @@ void hosted_fork_registers(struct thread_struct *thread, const struct kernel_clo
 		thread->tp_value = args->tls;
 		thread->tp2_value = 0;
 	}
-	memset(thread->ptrace_bps, 0, sizeof(thread->ptrace_bps));
-	memset(thread->ptrace_wps, 0, sizeof(thread->ptrace_wps));
 	thread->fault_address = 0;
 	thread->fault_code = 0;
 	/* The maker's keys, which its code signed the stack with, on a host thread of its own. */
 	thread->keys_given = false;
 	thread->tagged_given = false;
+}
+
+bool hosted_debug_place(struct thread_struct *thread, gfp_t flags)
+{
+	if (!thread->debugged)
+		thread->debugged = kzalloc(sizeof(*thread->debugged), flags);
+	return thread->debugged;
+}
+
+void hosted_debug_dup(struct thread_struct *thread)
+{
+	thread->debugged = NULL;
+	thread->debug_any = false;
+}
+
+void hosted_debug_none(struct thread_struct *thread)
+{
+	if (thread->debugged)
+		memset(thread->debugged->given, 0, sizeof(thread->debugged->given));
+}
+
+void hosted_debug_release(struct thread_struct *thread)
+{
+	kfree(thread->debugged);
+	thread->debugged = NULL;
 }
 
 /*

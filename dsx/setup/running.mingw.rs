@@ -59,8 +59,8 @@ pub fn is_from(folder: &Path, image: &Path) -> bool {
             .is_some_and(|rest| rest.starts_with('\\'))
 }
 
-/// The programs that run from `folder` or below it, whoever started them.
-pub fn running_from(folder: &Path) -> Result<Vec<Program>, String> {
+/// Calls `each` with the number of every process there is and the name of its program's file.
+fn all(mut each: impl FnMut(u32, &str)) -> Result<(), String> {
     let failed = || {
         format!(
             "listing the programs that run: {}",
@@ -77,23 +77,45 @@ pub fn running_from(folder: &Path) -> Result<Vec<Program>, String> {
         dwSize: size_of::<PROCESSENTRY32W>() as u32,
         ..Default::default()
     };
-    let mut found = Vec::new();
     // SAFETY: the snapshot above, and an entry with its size.
     let mut more = unsafe { Process32FirstW(list.0, &mut entry) } != 0;
     while more {
-        let id = entry.th32ProcessID;
-        let rights = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE;
-        // SAFETY: gives a handle of this process's own, or none.
-        let process = unsafe { OpenProcess(rights, 0, id) };
-        if !process.is_null() && id != std::process::id() {
-            let process = OwnedHandle(process);
-            if let Some(image) = image_of(process.0).filter(|image| is_from(folder, image)) {
-                found.push(Program { id, image, process });
-            }
-        }
+        let name = &entry.szExeFile;
+        let length = name.iter().position(|unit| *unit == 0);
+        let name = String::from_utf16_lossy(&name[..length.unwrap_or(name.len())]);
+        each(entry.th32ProcessID, &name);
         // SAFETY: as above.
         more = unsafe { Process32NextW(list.0, &mut entry) } != 0;
     }
+    Ok(())
+}
+
+/// How many processes run a program whose file is called `name`, whoever started them. A user is told of
+/// another one's processes by their names alone.
+pub fn count(name: &str) -> Result<usize, String> {
+    let mut found = 0;
+    all(|_, own| found += usize::from(own.eq_ignore_ascii_case(name)))?;
+    Ok(found)
+}
+
+/// The programs that run from `folder` or below it, whoever started them.
+pub fn running_from(folder: &Path) -> Result<Vec<Program>, String> {
+    let mut found = Vec::new();
+    all(|id, _| {
+        let rights = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE;
+        // SAFETY: gives a handle of this process's own, or none.
+        let process = unsafe { OpenProcess(rights, 0, id) };
+        if process.is_null() {
+            return;
+        }
+        let process = OwnedHandle(process);
+        if id == std::process::id() {
+            return;
+        }
+        if let Some(image) = image_of(process.0).filter(|image| is_from(folder, image)) {
+            found.push(Program { id, image, process });
+        }
+    })?;
     Ok(found)
 }
 

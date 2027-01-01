@@ -13,6 +13,9 @@ path = "lib.rs"
 [features]
 # Says how often the kernel asks for what a boot is measured by. For builds made to be tested.
 counts = []
+# Windows: keeps for each processor where the kernel's code called the host from, for the report of one that stands
+# still. A build with debug assertions does so too.
+callers = []
 
 [dependencies]
 # The connections the host's programs in this process take from the guest, and the memory both

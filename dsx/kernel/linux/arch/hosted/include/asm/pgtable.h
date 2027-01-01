@@ -8,39 +8,53 @@
 /*
  * The page tables are the kernel's own record of an address space. No processor walks them:
  * a guest process's memory is what the host attached to its compartment, and the kernel
- * tells the host when the record changes. So the format of an entry is the kernel's to
- * choose. Four levels of 512 entries cover 48 bits: the 47 of an x86-64 process, and the 48 of
- * an ARM64 one.
+ * tells the host when the record changes. So the format of an entry and how many a table has are
+ * the kernel's to choose.
+ *
+ * A processor's table is a page, of 512 entries. A program has a little here and a little there, and most
+ * of such a table says nothing: at rest one of Android's had 86 entries on average, and all of them together took
+ * 20 MiB. A table of pages has 64 entries here, which is 512 bytes for each 256 KiB in which a program has
+ * something, and one of those tables has as many, for each 16 MiB. The levels above have 256 entries
+ * each. Together the five cover 48 bits: the 47 of an x86-64 process, and the 48 of an ARM64 one. Several
+ * tables of one address space lie in a page (mm/tables.c).
  */
 
-#include <asm-generic/pgtable-nop4d.h>
-
-#define PGDIR_SHIFT		39
+#define PGDIR_SHIFT		40
 #define PGDIR_SIZE		(_AC(1, UL) << PGDIR_SHIFT)
 #define PGDIR_MASK		(~(PGDIR_SIZE - 1))
-#define PTRS_PER_PGD		512
+#define PTRS_PER_PGD		256
 
-#define PUD_SHIFT		30
+#define P4D_SHIFT		32
+#define P4D_SIZE		(_AC(1, UL) << P4D_SHIFT)
+#define P4D_MASK		(~(P4D_SIZE - 1))
+#define PTRS_PER_P4D		256
+
+#define PUD_SHIFT		24
 #define PUD_SIZE		(_AC(1, UL) << PUD_SHIFT)
 #define PUD_MASK		(~(PUD_SIZE - 1))
-#define PTRS_PER_PUD		512
+#define PTRS_PER_PUD		256
 
-#define PMD_SHIFT		21
+#define PMD_SHIFT		18
 #define PMD_SIZE		(_AC(1, UL) << PMD_SHIFT)
 #define PMD_MASK		(~(PMD_SIZE - 1))
-#define PTRS_PER_PMD		512
+#define PTRS_PER_PMD		64
 
-/* A huge page is what one table's entry covers, as on x86-64 and ARM64 with 4 KiB pages: 2 MiB. */
+/* A huge page is what one table's entry covers. Nobody gets one unless it is asked for. */
 #define HPAGE_SHIFT		PMD_SHIFT
 #define HPAGE_SIZE		(_AC(1, UL) << HPAGE_SHIFT)
 #define HPAGE_MASK		(~(HPAGE_SIZE - 1))
 
-#define PTRS_PER_PTE		512
+#define PTRS_PER_PTE		64
+
+/* The least that a table takes, and what each begins at a multiple of. An entry's bits are below that. */
+#define HOSTED_TABLE_LEAST	_AC(512, UL)
+#define HOSTED_TABLE_MOST	_AC(2048, UL)
+#define HOSTED_TABLE_MASK	(~(HOSTED_TABLE_LEAST - 1))
 
 #ifdef CONFIG_HOSTED_ARM64
-#define USER_PTRS_PER_PGD	512
-#else
 #define USER_PTRS_PER_PGD	256
+#else
+#define USER_PTRS_PER_PGD	128
 #endif
 #define FIRST_USER_ADDRESS	0UL
 
@@ -126,6 +140,7 @@ extern unsigned long hosted_vmalloc_end;
 #define pte_ERROR(e)	pr_err("%s:%d: bad pte %016lx\n", __FILE__, __LINE__, pte_val(e))
 #define pmd_ERROR(e)	pr_err("%s:%d: bad pmd %016lx\n", __FILE__, __LINE__, pmd_val(e))
 #define pud_ERROR(e)	pr_err("%s:%d: bad pud %016lx\n", __FILE__, __LINE__, pud_val(e))
+#define p4d_ERROR(e)	pr_err("%s:%d: bad p4d %016lx\n", __FILE__, __LINE__, p4d_val(e))
 #define pgd_ERROR(e)	pr_err("%s:%d: bad pgd %016lx\n", __FILE__, __LINE__, pgd_val(e))
 
 /* Pages. */
@@ -236,9 +251,8 @@ static inline void pte_clear(struct mm_struct *mm, unsigned long address, pte_t 
 
 static inline void set_pmd(pmd_t *pmdp, pmd_t pmd)	{ *pmdp = pmd; }
 static inline void set_pud(pud_t *pudp, pud_t pud)	{ *pudp = pud; }
-static inline void set_p4d(p4d_t *p4dp, p4d_t p4d)	{ p4dp->pgd = p4d.pgd; }
-
-#define __p4d(x)		((p4d_t) { __pgd(x) })
+static inline void set_p4d(p4d_t *p4dp, p4d_t p4d)	{ *p4dp = p4d; }
+static inline void set_pgd(pgd_t *pgdp, pgd_t pgd)	{ *pgdp = pgd; }
 
 static inline int pmd_none(pmd_t pmd)		{ return pmd_val(pmd) == 0; }
 static inline int pmd_present(pmd_t pmd)
@@ -263,19 +277,44 @@ static inline int p4d_present(p4d_t p4d)	{ return p4d_val(p4d) & _PAGE_TABLE; }
 static inline int p4d_bad(p4d_t p4d)		{ return !p4d_present(p4d); }
 static inline void p4d_clear(p4d_t *p4dp)	{ set_p4d(p4dp, __p4d(0)); }
 
+static inline int pgd_none(pgd_t pgd)		{ return pgd_val(pgd) == 0; }
+static inline int pgd_present(pgd_t pgd)	{ return pgd_val(pgd) & _PAGE_TABLE; }
+static inline int pgd_bad(pgd_t pgd)		{ return !pgd_present(pgd); }
+static inline void pgd_clear(pgd_t *pgdp)	{ set_pgd(pgdp, __pgd(0)); }
+
 static inline unsigned long pmd_page_vaddr(pmd_t pmd)
 {
-	return (unsigned long)__va(pmd_val(pmd) & PAGE_MASK);
+	return (unsigned long)__va(pmd_val(pmd) & HOSTED_TABLE_MASK);
 }
+
+/* The table that a table's entry names, for who frees it or moves it. */
+#define pmd_pgtable(pmd)	((pgtable_t)pmd_page_vaddr(pmd))
 
 static inline pmd_t *pud_pgtable(pud_t pud)
 {
-	return __va(pud_val(pud) & PAGE_MASK);
+	return __va(pud_val(pud) & HOSTED_TABLE_MASK);
 }
 
 static inline pud_t *p4d_pgtable(p4d_t p4d)
 {
-	return __va(p4d_val(p4d) & PAGE_MASK);
+	return __va(p4d_val(p4d) & HOSTED_TABLE_MASK);
+}
+
+static inline unsigned long pgd_page_vaddr(pgd_t pgd)
+{
+	return (unsigned long)__va(pgd_val(pgd) & HOSTED_TABLE_MASK);
+}
+
+#define pgd_page(pgd)		pfn_to_page(pgd_val(pgd) >> PAGE_SHIFT)
+
+static inline unsigned long p4d_index(unsigned long address)
+{
+	return (address >> P4D_SHIFT) & (PTRS_PER_P4D - 1);
+}
+
+static inline p4d_t *p4d_offset(pgd_t *pgdp, unsigned long address)
+{
+	return (p4d_t *)pgd_page_vaddr(*pgdp) + p4d_index(address);
 }
 
 #define pmd_pfn(pmd)	(pmd_val(pmd) >> PAGE_SHIFT)
@@ -393,8 +432,23 @@ static inline pte_t pte_swp_clear_uffd_wp(pte_t pte)
 }
 #endif
 
+struct mm_struct;
 struct vm_area_struct;
 struct vm_fault;
+
+/*
+ * The table of `mm` in whose entries the tables of pages around `address` are, at the entry for that address.
+ * NULL where there is none: `next`, if it is not NULL, is then where another one may begin, or `end`.
+ */
+pmd_t *hosted_pmd_of(struct mm_struct *mm, unsigned long address, unsigned long end, unsigned long *next);
+
+/* What a huge page keeps for the time it is split: a table of pages, as others in a list (mm/tables.c). */
+#ifdef CONFIG_TRANSPARENT_HUGEPAGE
+#define __HAVE_ARCH_PGTABLE_DEPOSIT
+#define __HAVE_ARCH_PGTABLE_WITHDRAW
+void pgtable_trans_huge_deposit(struct mm_struct *mm, pmd_t *pmdp, pgtable_t pgtable);
+pgtable_t pgtable_trans_huge_withdraw(struct mm_struct *mm, pmd_t *pmdp);
+#endif
 
 /* The tables now say a page is there: attach it to the address space's compartments. */
 void update_mmu_cache_range(struct vm_fault *fault, struct vm_area_struct *vma,

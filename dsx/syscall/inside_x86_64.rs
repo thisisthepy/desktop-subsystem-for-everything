@@ -54,6 +54,10 @@ impl Entries for X64 {
         for (slot, place) in slots[1].iter_mut().zip((SLOTS..TOP).step_by(PAGE as usize)) {
             *slot = place | PRESENT | WRITABLE | NO_EXECUTE | ACCESSED | DIRTY;
         }
+        // The last entry leads to this very table: ring 0 has a page of the program's memory be behind one of the
+        // entries between, to write what is in it before the program has it. Ring 3 has no way to this one either.
+        slots[1][511] = last | PRESENT | WRITABLE | NO_EXECUTE | ACCESSED | DIRTY;
+        const { assert!(TOP - SLOTS < 256 * PAGE) };
         tables.extend(slots);
     }
 }
@@ -94,5 +98,27 @@ impl super::tests::Reads for X64 {
             }
         };
         Some((leads_to, Some(rights)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The kernel's code knows by itself where the table is that it puts a page into, and which entries are free.
+    #[test]
+    fn nfr4_the_table_of_the_slots_leads_to_itself_and_has_entries_free_for_the_kernels_code() {
+        let mut tables = vec![[0u64; 512]; 3];
+        X64::beside(&mut tables);
+        let place = |table: usize| TOP + table as u64 * PAGE;
+        let last = tables.len() - 1;
+        let rights = PRESENT | WRITABLE | NO_EXECUTE | ACCESSED | DIRTY;
+        assert_eq!(tables[last][511], place(last) | rights);
+        assert!(tables[last][256..511].iter().all(|&entry| entry == 0));
+        // By the entry of 1 GiB behind the one for the fixed pages, whose first table it is.
+        let fixed = tables.len() - 3;
+        assert_eq!(tables[fixed][1], X64::table(place(last - 1)));
+        assert_eq!(tables[last - 1][0], X64::table(place(last)));
+        assert_eq!(rights & USER, 0);
     }
 }

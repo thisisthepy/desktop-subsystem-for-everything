@@ -31,7 +31,11 @@
  * that may not be read, and one that the call before wrote. A debugger that has the thread at the start
  * of its call changes the list, and the call goes by what the debugger wrote.
  *
- * Last, as many threads as a large Android process has wait while another process stops them and
+ * Then as many threads as a large Android process has sleep, in a futex and in a poll, while two processes
+ * read what /proc says of each: the call it sleeps in, its state and where it waits. Every read ends and says
+ * the call, and the first process goes on meanwhile, with one of the threads that it wakes again and again.
+ *
+ * Last, those threads wait while another process stops them and
  * reads their registers and memory, and it says how long each of that took. No time is wrong here.
  * But the reader has to run on: each read is answered at once, so a kernel that has the reader's task
  * sleep and wakes it again for every call is what makes a crash report of many threads come too late.
@@ -54,6 +58,8 @@ typedef unsigned int half;
 #define MANY 160
 #define SMALL_STACK 8192
 #define READS 1000
+#define PROC_ROUNDS 5
+#define LONGEST 10000000000UL	/* that a wake may take, in ns: far more than any does */
 #define THIS_THREAD 1			/* RUSAGE_THREAD */
 #define USAGE_WORDS 18
 #define SLEPT 16			/* ru_nvcsw's word in a struct rusage */
@@ -65,6 +71,7 @@ typedef unsigned int half;
 #define NOT_THERE 1			/* SEGV_MAPERR */
 #define AGAIN (-11)
 #define NOT_ALLOWED (-1)
+#define NO_FILE (-2)
 #define NOT_READ (-5)
 #define NO_PROCESS (-3)
 #define BAD_ADDRESS (-14)
@@ -141,7 +148,7 @@ enum { READ = 0, WRITE = 1, SIGACTION = 13, NUMBER = 39, FORK = 57, EXIT = 60, W
        PTRACE = 101, USAGE = 98, READ_AT = 17, FUTEX = 202, CLOCK = 228, EXIT_ALL = 231, PIPE = 293,
        READ_OTHER = 310, WRITE_OTHER = 311, OPEN = 257, CLOSE = 3, MAP = 9,
        PROTECT = 10, UNMAP = 11, MEMORY_FILE = 319, TRUNCATE = 77, KILL = 62, READ_LIST = 19, WRITE_LIST = 20,
-       EXECVE = 59, MOUNT = 165, REBOOT = 169 };
+       EXECVE = 59, MOUNT = 165, REBOOT = 169, POLL = 271 };
 
 static long call_with(long number, long a, long b, long c, long d, long e, long f)
 {
@@ -287,7 +294,7 @@ enum { READ = 63, WRITE = 64, SIGACTION = 134, NUMBER = 172, EXIT = 93, WAIT4 = 
        PTRACE = 117, USAGE = 165, READ_AT = 67, FUTEX = 98, EXIT_ALL = 94, PIPE = 59, CLONE = 220, CLOCK = 113,
        READ_OTHER = 270, WRITE_OTHER = 271, OPEN = 56, CLOSE = 57, MAP = 222,
        PROTECT = 226, UNMAP = 215, MEMORY_FILE = 279, TRUNCATE = 46, KILL = 129, READ_LIST = 65, WRITE_LIST = 66,
-       EXECVE = 221, MOUNT = 40, REBOOT = 142 };
+       EXECVE = 221, MOUNT = 40, REBOOT = 142, POLL = 73 };
 
 static long call_with(long number, long a, long b, long c, long d, long e, long f)
 {
@@ -467,6 +474,9 @@ static struct own many[MANY];
 static char small_stacks[MANY][SMALL_STACK] __attribute__((aligned(PAGE)));
 static long many_numbers[MANY];
 static half read_all;
+/* The first of them is woken by the one and answers in the other. Every second of the rest polls the pipe. */
+static half ping, pong;
+static int polled[2];
 
 /* One line, in one write: the text and `count` numbers, four at most. */
 static void say(const char *what, const word *numbers_of, word count)
@@ -755,8 +765,22 @@ void work(struct own *own)
 		count_on(own, own - counting);
 		number = ~0U;
 	} else if (own >= many && own < many + MANY) {
-		while (!__atomic_load_n(&read_all, __ATOMIC_ACQUIRE))
-			call(FUTEX, (long)&read_all, WAIT_OWN, 0, 0);
+		struct { int file; short wanted, there; } poll = { polled[0], 1, 0 };
+
+		while (!__atomic_load_n(&read_all, __ATOMIC_ACQUIRE)) {
+			half seen = __atomic_load_n(&ping, __ATOMIC_ACQUIRE);
+
+			if (own != many && (own - many) % 2) {
+				call_with(POLL, (long)&poll, 1, 0, 0, 0, 0);
+			} else if (own != many) {
+				call(FUTEX, (long)&read_all, WAIT_OWN, 0, 0);
+			} else if (seen == pong) {
+				call(FUTEX, (long)&ping, WAIT_OWN, seen, 0);
+			} else {
+				__atomic_store_n(&pong, seen, __ATOMIC_RELEASE);
+				call(FUTEX, (long)&pong, WAKE_OWN, 1, 0);
+			}
+		}
 		number = ~0U;
 	}
 	switch (number / 2) {
@@ -1629,11 +1653,118 @@ static void read_many(long process)
 	say_times(took);
 }
 
+static char *put_text(char *at, const char *text)
+{
+	while (*text)
+		*at++ = *text++;
+	return at;
+}
+
+static char *put_number(char *at, word number)
+{
+	char digits[24];
+	word count = 0;
+
+	do
+		digits[count++] = (char)('0' + number % 10);
+	while (number /= 10);
+	while (count)
+		*at++ = digits[--count];
+	return at;
+}
+
+/*
+ * What /proc says in the file `name` of the thread `number` of `process`: the first number of it, or -1. A kernel
+ * without the names of its functions has no wchan.
+ */
+static long said_in(long process, long number, const char *name)
+{
+	char path[64], text[512], *at = path;
+	long file, length, value = 0;
+
+	at = put_number(put_text(at, "/proc/"), (word)process);
+	at = put_number(put_text(at, "/task/"), (word)number);
+	*put_text(put_text(at, "/"), name) = 0;
+	file = call(OPEN, -100, (long)path, 0, 0);
+	if (file == NO_FILE && name[0] == 'w')
+		return -1;
+	must(file, name);
+	length = must(call(READ, file, (long)text, sizeof(text), 0), name);
+	must(call(CLOSE, file, 0, 0, 0), "closing a file of a thread's failed:");
+	if (!length)
+		wrong("a file of a thread's says nothing:", number, 0);
+	if (text[0] < '0' || text[0] > '9')
+		return -1;
+	for (at = text; at < text + length && *at >= '0' && *at <= '9'; at++)
+		value = value * 10 + *at - '0';
+	return value;
+}
+
+static void read_proc(long process)
+{
+	word round, thread, began = now();
+
+	/* Each is on its way to sleep. */
+	for (thread = 1; thread < MANY; thread++)
+		while (said_in(process, many_numbers[thread], "syscall") < 0)
+			if (now() - began > LONGEST)
+				wrong("a thread that waits is in no call:", thread, 0);
+	for (round = 0; round < PROC_ROUNDS; round++) {
+		for (thread = 0; thread < MANY; thread++) {
+			long in = said_in(process, many_numbers[thread], "syscall");
+
+			/* The first one is woken meanwhile, and runs at times. */
+			if (thread && in != (thread % 2 ? POLL : FUTEX))
+				wrong("a thread that sleeps is said to be in another call:", thread, (word)in);
+			if (said_in(process, many_numbers[thread], "stat") != many_numbers[thread])
+				wrong("the state of a thread is another one's:", thread, 0);
+			said_in(process, many_numbers[thread], "status");
+			said_in(process, many_numbers[thread], "wchan");
+		}
+	}
+}
+
+static void read_what_proc_says(long own_number)
+{
+	long readers[2];
+	word at, left = 0, rounds = 0;
+
+	for (at = 0; at < 2; at++) {
+		readers[at] = must(copy_process(), "copying the process failed:");
+		if (!readers[at]) {
+			read_proc(own_number);
+			leave(ANSWER);
+		}
+		left++;
+	}
+	while (left) {
+		half asked = __atomic_add_fetch(&ping, 1, __ATOMIC_RELEASE), answered;
+		word began = now();
+		int status = 0;
+		long ended;
+
+		call(FUTEX, (long)&ping, WAKE_OWN, 1, 0);
+		while ((answered = __atomic_load_n(&pong, __ATOMIC_ACQUIRE)) != asked)
+			call(FUTEX, (long)&pong, WAIT_OWN, answered, 0);
+		if (now() - began > LONGEST)
+			wrong("a thread was woken late while /proc was read of it, in ns:", now() - began, 0);
+		ended = must(call(WAIT4, -1, (long)&status, NO_WAIT, 0), "waiting for who reads /proc failed:");
+		if (!ended)
+			continue;
+		rounds = ping;
+		if ((ended != readers[0] && ended != readers[1]) || status != ANSWER << 8)
+			wrong("who reads what /proc says of threads ended with:", status, ended);
+		left--;
+	}
+	say("two read what /proc says of threads that sleep, and one was woken so often meanwhile:", &rounds, 1);
+}
+
 static void read_while_waiting(long own_number)
 {
 	long process;
 	word at;
 
+	must(call(PIPE, (long)polled, 0, 0, 0), "a pipe failed:");
 	for (at = 0; at < MANY; at++) {
 		many[at].self = (word)&many[at];
 		/* Each stack's page is there: a page nobody wrote is not read from the process. */
@@ -1641,6 +1772,7 @@ static void read_while_waiting(long own_number)
 		many_numbers[at] = must(start_thread((word)small_stacks[at] + SMALL_STACK, &many[at]),
 					"starting one of many failed:");
 	}
+	read_what_proc_says(own_number);
 	process = must(copy_process(), "copying the process failed:");
 	if (!process) {
 		read_many(own_number);
@@ -1649,6 +1781,10 @@ static void read_while_waiting(long own_number)
 	ends_well(process, "the process that reads many threads ended with:");
 	__atomic_store_n(&read_all, 1, __ATOMIC_RELEASE);
 	call(FUTEX, (long)&read_all, WAKE_OWN, MANY, 0);
+	__atomic_add_fetch(&ping, 1, __ATOMIC_RELEASE);
+	call(FUTEX, (long)&ping, WAKE_OWN, 1, 0);
+	/* It stays there to be read, for all who poll. */
+	tell(polled);
 	all_gone(many, MANY);
 }
 

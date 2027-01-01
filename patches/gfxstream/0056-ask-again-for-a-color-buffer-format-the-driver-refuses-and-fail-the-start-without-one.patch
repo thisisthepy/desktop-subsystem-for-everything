@@ -1,0 +1,257 @@
+diff --git a/host/FrameBuffer.cpp b/host/FrameBuffer.cpp
+--- a/host/FrameBuffer.cpp
++++ b/host/FrameBuffer.cpp
+@@ -492,7 +492,13 @@ bool FrameBuffer::initialize(int width, int height, gfxstream::host::FeatureSet
+     GL_LOG("glvk interop final: %d", vulkanInteropSupported);
+     vkEmulationFeatures.glInteropSupported = vulkanInteropSupported;
+     if (fb->m_emulationVk && fb->m_features.Vulkan.enabled) {
+-        fb->m_emulationVk->initFeatures(std::move(vkEmulationFeatures));
++        // DSA: a device that cannot make a ColorBuffer fails the start, which the embedder
++        // reports, rather than stopping the renderer.
++        if (!fb->m_emulationVk->initFeatures(std::move(vkEmulationFeatures))) {
++            ERR("The Vulkan device cannot hold the guest's windows; the renderer does not "
++                "start on it.");
++            return false;
++        }
+ 
+         auto* display = fb->m_emulationVk->getDisplay();
+         if (display) {
+diff --git a/host/vulkan/VkCommonOperations.cpp b/host/vulkan/VkCommonOperations.cpp
+--- a/host/vulkan/VkCommonOperations.cpp
++++ b/host/vulkan/VkCommonOperations.cpp
+@@ -29,6 +29,9 @@
+ #include <unordered_set>
+ 
+ #include "VkDecoderGlobalState.h"
++#include <set>
++
++#include "dsx_color_buffer_formats.h"
+ #include "dsx_color_buffer_tiling.h"
+ #include "dsx_copy_bands.h"
+ #include "VkEmulatedPhysicalDeviceMemory.h"
+@@ -510,9 +513,38 @@ static bool formatRequiresYcbcrConversion(VkFormat format) {
+     }
+ }
+ 
++// DSA: asks again with less where the driver refuses the format as gfxstream asks for it:
++// without the create flags, then without the external memory handle type, then without both
++// (dsx_color_buffer_formats.h). The first query the driver takes is the one the format is made
++// with.
+ bool VkEmulation::populateImageFormatExternalMemorySupportInfo(VulkanDispatch* vk,
+                                                                VkPhysicalDevice physdev,
+                                                                ImageSupportInfo* info) {
++    const VkImageCreateFlags asked = info->createFlags;
++    info->dsaAskedCreateFlags = asked;
++    bool answered = false;
++    for (int i = 0; i < dsx::kFormatQueryCount; ++i) {
++        if (!dsx::formatQueryAsked(i, asked, mInstanceSupportsExternalMemoryCapabilities)) {
++            continue;
++        }
++        const dsx::FormatQuery& query = dsx::kFormatQueries[i];
++        info->createFlags = query.createFlags ? asked : 0;
++        info->supported = false;
++        info->supportsExternalMemory = false;
++        info->requiresDedicatedAllocation = false;
++        answered = dsaQueryImageFormat(vk, physdev, info, query.external) || answered;
++        if (info->supported) {
++            info->dsaWithoutExternal =
++                !query.external && mInstanceSupportsExternalMemoryCapabilities;
++            return true;
++        }
++    }
++    info->createFlags = asked;
++    return answered;
++}
++
++bool VkEmulation::dsaQueryImageFormat(VulkanDispatch* vk, VkPhysicalDevice physdev,
++                                      ImageSupportInfo* info, bool external) {
+     // Currently there is nothing special we need to do about
+     // VkFormatProperties2, so just use the normal version
+     // and put it in the format2 struct.
+@@ -525,7 +557,7 @@ bool VkEmulation::populateImageFormatExternalMemorySupportInfo(VulkanDispatch* v
+         outFormatProps,
+     };
+ 
+-    if (!mInstanceSupportsExternalMemoryCapabilities) {
++    if (!external) {
+         info->supportsExternalMemory = false;
+         info->requiresDedicatedAllocation = false;
+ 
+@@ -1549,6 +1581,31 @@ std::unique_ptr<VkEmulation> VkEmulation::create(VulkanDispatch* gvk,
+         emulation->populateImageFormatExternalMemorySupportInfo(ivk, emulation->mPhysicalDevice,
+                                                                 &emulation->mImageSupportInfo[i]);
+     }
++    // DSA: says once for each format what the driver took it only without, so a log shows why
++    // its ColorBuffers are not shared or not mutable (dsx_color_buffer_formats.h).
++    {
++        std::set<VkFormat> withoutExternal;
++        std::set<VkFormat> withoutFlags;
++        for (const auto& info : emulation->mImageSupportInfo) {
++            if (!info.supported) continue;
++            if (info.dsaWithoutExternal) withoutExternal.insert(info.format);
++            if (info.createFlags != info.dsaAskedCreateFlags) withoutFlags.insert(info.format);
++        }
++        for (VkFormat format : withoutFlags) {
++            WARN("ColorBuffer format %s: the driver takes it only without its create flags "
++                 "(mutable format, extended usage) for some tilings or usages; those images "
++                 "are made without them",
++                 string_VkFormat(format));
++        }
++        for (VkFormat format : withoutExternal) {
++            if (emulation->dsaFormatExportableLocked(format)) continue;
++            WARN("ColorBuffer format %s: the driver takes it only without the external memory "
++                 "handle type ColorBuffers are shared with (0x%x); its ColorBuffers are made "
++                 "without it, so the renderer starts, and an app's device that must import "
++                 "one is refused it with an error",
++                 string_VkFormat(format), emulation->getDefaultExternalMemoryHandleType());
++        }
++    }
+ 
+     if (!emulation->mDeviceInfo.hasGraphicsQueueFamily) {
+         VK_EMU_INIT_RETURN_OR_ABORT_ON_ERROR(ABORT_REASON_OTHER,
+@@ -1921,7 +1978,7 @@ std::unique_ptr<VkEmulation> VkEmulation::create(VulkanDispatch* gvk,
+     return emulation;
+ }
+ 
+-void VkEmulation::initFeatures(Features features) {
++bool VkEmulation::initFeatures(Features features) {
+     std::lock_guard<std::mutex> lock(mMutex);
+     INFO("Initializing VkEmulation features:");
+     INFO("    glInteropSupported: %s", features.glInteropSupported ? "true" : "false");
+@@ -1994,8 +2051,14 @@ void VkEmulation::initFeatures(Features features) {
+ 
+     auto representativeInfo = findRepresentativeColorBufferMemoryTypeIndexLocked();
+     if (!representativeInfo) {
+-        GFXSTREAM_ABORT(FatalError(ABORT_REASON_OTHER))
+-            << "Failed to find memory type for ColorBuffers.";
++        // DSA: no ColorBuffer can be made on this device, so no app could draw. The start fails
++        // with the reason, and the renderer keeps running to say so, instead of stopping
++        // itself and being started again into the same failure.
++        ERR("Vulkan on %s cannot make a ColorBuffer (an RGBA8 image the guest's windows are "
++            "drawn into, with memory the guest's devices can import), so the renderer cannot "
++            "run on it. The lines above say what the driver refused.",
++            mDeviceInfo.physdevProps.deviceName);
++        return false;
+     }
+     mRepresentativeColorBufferMemoryTypeInfo = *representativeInfo;
+     VERBOSE(
+@@ -2003,6 +2066,7 @@ void VkEmulation::initFeatures(Features features) {
+         "and guest memory type index :%d",
+         mRepresentativeColorBufferMemoryTypeInfo.hostMemoryTypeIndex,
+         mRepresentativeColorBufferMemoryTypeInfo.guestMemoryTypeIndex);
++    return true;
+ }
+ 
+ VkEmulation::~VkEmulation() {
+@@ -3111,6 +3175,16 @@ static VkFormat glFormat2VkFormat(GLint internalFormat) {
+     }
+ };
+ 
++bool VkEmulation::dsaFormatExportableLocked(VkFormat format) const {
++    for (const auto& supportInfo : mImageSupportInfo) {
++        if (supportInfo.format == format && supportInfo.supported &&
++            !supportInfo.dsaWithoutExternal) {
++            return true;
++        }
++    }
++    return false;
++}
++
+ bool VkEmulation::isFormatVulkanCompatible(GLenum internalFormat) {
+     VkFormat vkFormat = glFormat2VkFormat(internalFormat);
+ 
+@@ -3235,6 +3309,14 @@ std::unique_ptr<VkImageCreateInfo> VkEmulation::generateColorBufferVkImageCreate
+     }
+     const VkEmulation::ImageSupportInfo& imageSupportInfo = *maybeImageSupportInfo;
+     const VkFormatProperties& formatProperties = imageSupportInfo.formatProps2.formatProperties;
++    // DSA: only the create flags every usage of this tiling was taken with: a driver may take
++    // the format only without them for some (dsx_color_buffer_formats.h).
++    VkImageCreateFlags createFlags = imageSupportInfo.createFlags;
++    for (const auto& supportInfo : mImageSupportInfo) {
++        if (supportInfo.format == format && supportInfo.supported && supportInfo.tiling == tiling) {
++            createFlags &= supportInfo.createFlags;
++        }
++    }
+ 
+     constexpr std::pair<VkFormatFeatureFlags, VkImageUsageFlags> formatUsagePairs[] = {
+         {VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT,
+@@ -3259,7 +3341,7 @@ std::unique_ptr<VkImageCreateInfo> VkEmulation::generateColorBufferVkImageCreate
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         // The caller is responsible to fill pNext.
+         .pNext = nullptr,
+-        .flags = imageSupportInfo.createFlags,
++        .flags = createFlags,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = format,
+         .extent =
+@@ -3425,7 +3507,11 @@ bool VkEmulation::createVkColorBufferLocked(uint32_t width, uint32_t height, GLe
+ 
+     VkExternalMemoryImageCreateInfo* extImageCiPtr = nullptr;
+ 
+-    if (extMemHandleInfo || mDeviceInfo.supportsExternalMemoryExport) {
++    // DSA: a format the driver takes only without the handle type is made without it
++    // (dsx_color_buffer_formats.h).
++    const bool dsaExportable =
++        mDeviceInfo.supportsExternalMemoryExport && dsaFormatExportableLocked(vkFormat);
++    if (extMemHandleInfo || dsaExportable) {
+         extImageCiPtr = &extImageCi;
+     }
+ 
+@@ -3525,14 +3611,14 @@ bool VkEmulation::createVkColorBufferLocked(uint32_t width, uint32_t height, GLe
+ 
+         infoPtr->externalMemoryCompatible = true;
+     } else {
+-        bool allocRes = allocExternalMemory(vk, &infoPtr->memory, true /*actuallyExternal*/,
++        bool allocRes = allocExternalMemory(vk, &infoPtr->memory, dsaExportable,
+                                             deviceAlignment, kNullopt, dedicatedImage);
+         if (!allocRes) {
+             ERR("Failed to allocate ColorBuffer with Vulkan backing.");
+             return false;
+         }
+ 
+-        infoPtr->externalMemoryCompatible = mDeviceInfo.supportsExternalMemoryExport;
++        infoPtr->externalMemoryCompatible = dsaExportable;
+     }
+ 
+     infoPtr->memory.pageOffset = reinterpret_cast<uint64_t>(infoPtr->memory.mappedPtr) % kPageSize;
+diff --git a/host/vulkan/VkCommonOperations.h b/host/vulkan/VkCommonOperations.h
+--- a/host/vulkan/VkCommonOperations.h
++++ b/host/vulkan/VkCommonOperations.h
+@@ -155,7 +155,9 @@ class VkEmulation {
+         bool guestVulkanOnly = false;
+         bool useDedicatedAllocations = false;
+     };
+-    void initFeatures(Features features);
++    // DSA: false, with the reason in the log, when the device cannot make a ColorBuffer, so the
++    // start fails rather than the renderer stopping itself.
++    bool initFeatures(Features features);
+ 
+     bool isYcbcrEmulationEnabled() const;
+ 
+@@ -557,6 +559,13 @@ class VkEmulation {
+         bool supported = false;
+         bool supportsExternalMemory = false;
+         bool requiresDedicatedAllocation = false;
++        // DSA: supported only when asked without the external memory handle type ColorBuffers
++        // are shared with (dsx_color_buffer_formats.h), so a ColorBuffer of this format is
++        // made without it.
++        bool dsaWithoutExternal = false;
++        // DSA: the create flags the format asked for, which createFlags lacks when the driver
++        // took the format only without them.
++        VkImageCreateFlags dsaAskedCreateFlags = 0;
+ 
+         // Keep the raw output around.
+         VkFormatProperties2 formatProps2;
+@@ -575,6 +584,12 @@ class VkEmulation {
+     // Returns false if the query failed.
+     bool populateImageFormatExternalMemorySupportInfo(VulkanDispatch* vk, VkPhysicalDevice physdev,
+                                                       ImageSupportInfo* info);
++    // DSA: one query of the driver, with the external memory handle type or without it.
++    bool dsaQueryImageFormat(VulkanDispatch* vk, VkPhysicalDevice physdev, ImageSupportInfo* info,
++                             bool external);
++    // DSA: whether a ColorBuffer of `format` may be made with the external memory handle type,
++    // which every format but one the driver took only without it may.
++    bool dsaFormatExportableLocked(VkFormat format) const;
+ 
+     struct DeviceSupportInfo {
+         bool hasGraphicsQueueFamily = false;

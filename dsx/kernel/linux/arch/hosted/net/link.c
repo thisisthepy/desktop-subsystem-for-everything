@@ -44,6 +44,7 @@
 #include <linux/xarray.h>
 #include <net/sock.h>
 
+#include <asm/aside.h>
 #include <asm/host.h>
 #include <asm/hosted_link.h>
 #include <asm/own.h>
@@ -99,12 +100,22 @@ unsigned long hosted_link_lent(void)
 static void shared_free(struct work_struct *work)
 {
 	struct link_shared *shared = container_of(work, struct link_shared, free);
+	struct hosted_aside retire[HOSTED_ASIDES];
 	unsigned long piece, page;
+	unsigned int count, at;
 
-	for (piece = 0; piece < shared->count; piece++) {
-		hosted_host->memory_retire(page_to_phys(shared->pieces[piece]), HOSTED_SHARE_PIECE);
-		for (page = 0; page < SHARE_PAGES; page++)
-			put_page(shared->pieces[piece] + page);
+	for (piece = 0; piece < shared->count; piece += count) {
+		count = min(shared->count - piece, HOSTED_ASIDES);
+		for (at = 0; at < count; at++)
+			retire[at] = (struct hosted_aside){
+				.what = HOSTED_ASIDE_MEMORY_RETIRE,
+				.at = page_to_phys(shared->pieces[piece + at]),
+				.length = HOSTED_SHARE_PIECE,
+			};
+		hosted_aside(retire, count);
+		for (at = 0; at < count; at++)
+			for (page = 0; page < SHARE_PAGES; page++)
+				put_page(shared->pieces[piece + at] + page);
 	}
 	atomic_long_sub(shared->count, &lent_pieces);
 	kvfree(shared);
@@ -178,7 +189,7 @@ static const struct vm_operations_struct link_vm_ops = {
  */
 static void shared_fresh(struct page *first)
 {
-	hosted_host->memory_retire(page_to_phys(first), HOSTED_SHARE_PIECE);
+	hosted_aside_one(HOSTED_ASIDE_MEMORY_RETIRE, page_to_phys(first), HOSTED_SHARE_PIECE);
 }
 
 /*

@@ -10,7 +10,7 @@
 
 use std::fmt::Write as _;
 
-use dsl_windows_protocol::types::{KeyboardLayout, LayoutKey};
+use dsx_guest_windows::types::{KeyboardLayout, LayoutKey};
 
 /// From a key's number in Linux's input events to its number in a keymap.
 pub const XKB_OFFSET: u32 = 8;

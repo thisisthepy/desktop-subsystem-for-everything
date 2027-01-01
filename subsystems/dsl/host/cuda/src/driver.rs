@@ -66,12 +66,47 @@ pub const OWN_FOLDER: &str = "cuda-libraries";
 /// The libraries, by the names programs load them by.
 pub const OWN: [&str; 2] = ["libcuda.so.1", "libnvidia-ml.so.1"];
 
+/// Those a program comes with itself, which are this subsystem's in their place, and what has a
+/// program's loader take them.
+pub const INSTEAD: [&str; 12] = [
+    "libcudart.so.12",
+    "libcudart.so.13",
+    "libcublas.so.12",
+    "libcublas.so.13",
+    "libcublasLt.so.12",
+    "libcublasLt.so.13",
+    "libcudnn.so.9",
+    "libcufft.so.11",
+    "libcufft.so.12",
+    "libcusparse.so.12",
+    "libcusolver.so.11",
+    "libcusolver.so.12",
+];
+pub const AUDIT: &str = "dsl-audit.so";
+
+/// What only a container is given of that folder: what has a program that is started in it later take
+/// them too, and what it finds as [`MANAGER`].
+pub const FOR_CONTAINERS: [&str; 2] = ["dsl-again.so", "dsl-gpu"];
+
+/// What finds the services that bring a runtime of their own.
+pub const FOR_SERVICES: &str = "dsl-cuda-services";
+
+/// The word of the guest's kernel command line that says how many GPUs a Windows host has.
+const GPUS: &str = "dsl.gpus=";
+
+pub fn gpus_word(count: u32) -> String {
+    format!("{GPUS}{count}")
+}
+
+/// How many the guest was told of, or 0 when it was not told.
+pub fn gpus(line: &str) -> u32 {
+    let mut words = line.split_whitespace();
+    let count = words.find_map(|word| word.strip_prefix(GPUS));
+    count.and_then(|count| count.parse().ok()).unwrap_or(0)
+}
+
 /// `nvidia-smi`, by which a user sees the device.
 pub const MANAGER: &str = PROGRAMS[1];
-/// The name the guest's kernel has the folder by where a Windows host's driver has the program
-/// for Linux, and the word that says there is one.
-pub const TOOLS: &str = "nvidia-tools";
-pub const TOOLS_WORD: &str = "dsl.nvidia-tools";
 
 /// The files of the driver that runs.
 #[derive(Debug, PartialEq, Eq)]
@@ -151,11 +186,6 @@ impl Driver {
     }
 }
 
-/// Whether the guest was told, by its kernel's command line, that it has the folder [`TOOLS`].
-pub fn has_tools(line: &str) -> bool {
-    line.split_whitespace().any(|word| word == TOOLS_WORD)
-}
-
 /// The nodes the driver's library opens, of the computer whose files begin at `root`: the control
 /// node, one for each device, the two of its unified memory module, and those of a divided
 /// device's parts. The one of its display module is left out, as nothing that computes opens it.
@@ -228,6 +258,13 @@ pub fn links(version: &str, folders: &[PathBuf], triplet: &str) -> BTreeMap<Stri
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn lfr8_the_guest_is_told_how_many_gpus_there_are() {
+        assert_eq!(gpus(&format!("quiet {} x=1", gpus_word(2))), 2);
+        assert_eq!(gpus("quiet dsl.gpus="), 0);
+        assert_eq!(gpus(""), 0);
+    }
 
     fn host(name: &str, version: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!("dsl-driver-{}-{name}", std::process::id()));

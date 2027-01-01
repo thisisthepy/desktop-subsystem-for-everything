@@ -18,12 +18,14 @@
     <PackageReference Include="System.Text.Json" Version="8.0.5" />
   </ItemGroup>
 
+  <Import Project="..\..\..\..\dsx\settings\window.mingw\Core.props" />
+
   <!-- The texts in every language, one table for each, which the apps of all hosts read. -->
   <ItemGroup>
     <EmbeddedResource Include="..\..\texts\*.json" LogicalName="texts/%(Filename).json" WithCulture="false" />
   </ItemGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\Polyfills\DsxSettings.Polyfills.csproj" />
+    <ProjectReference Include="..\..\..\..\dsx\settings\window.mingw\Polyfills\DsxSettings.Polyfills.csproj" />
   </ItemGroup>
 </Project>

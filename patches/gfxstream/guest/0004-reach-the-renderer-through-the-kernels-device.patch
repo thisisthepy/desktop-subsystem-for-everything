@@ -1,0 +1,40 @@
+Subject: Reach the renderer through the kernel's device
+
+DSA's guest kernel is a program of the host, and no VM's socket exists there (AF_VSOCK). It has a
+device for each program of the host the guest may reach, /dev/host-<name>, which gives a connected
+stream socket (host_socket.h, shared with the HALs). The stream connects through it.
+
+Applies after 0003 on gfxstream d047a57228332d995d36600792fa9ccc26cf8ae6.
+---
+diff --git a/guest/OpenglSystemCommon/HvSocketStream.cpp b/guest/OpenglSystemCommon/HvSocketStream.cpp
+--- a/guest/OpenglSystemCommon/HvSocketStream.cpp
++++ b/guest/OpenglSystemCommon/HvSocketStream.cpp
+@@ -15,6 +15,7 @@
+ 
+ #include "dsx_graphics_memory.h"
+ #include "dsx_spare_pages.h"
++#include "host_socket.h"
+ 
+ HvSocketStream::HvSocketStream(size_t buffer_size, uint32_t port)
+     : IOStream(buffer_size), fd_(-1), port_(port), buffer_size_(buffer_size), buffer_(nullptr) {}
+@@ -34,18 +35,10 @@
+     if (connected()) {
+         return 0;
+     }
+-    int socket_fd = socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0);
++    // 5566 takes the commands, and 5567 says which process they are from.
++    int socket_fd = dsa::device_ports::connectToHost(port_ == 5567 ? "graphics-process" : "graphics");
+     if (socket_fd < 0) {
+-        ALOGE("HvSocketStream: AF_VSOCK socket failed: %s", strerror(errno));
+-        return -1;
+-    }
+-    sockaddr_vm address{};
+-    address.svm_family = AF_VSOCK;
+-    address.svm_port = port_;
+-    address.svm_cid = VMADDR_CID_HOST;
+-    if (::connect(socket_fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) < 0) {
+         ALOGE("HvSocketStream: connect failed: %s", strerror(errno));
+-        close(socket_fd);
+         return -1;
+     }
+     fd_ = socket_fd;

@@ -45,4 +45,15 @@ inline bool instanceHasIdProperties(uint32_t apiVersion, bool externalCapabiliti
     return externalCapabilitiesExtension || apiVersion >= ((1u << 22) | (1u << 12));
 }
 
+// Whether an instance of `apiVersion` can ask what memory a device shares with others:
+// VK_KHR_external_memory_capabilities adds the calls, on top of
+// VK_KHR_get_physical_device_properties2, and Vulkan 1.1 has them in its core. Dozen is a driver
+// of the second kind. Taken for one that shares no memory, it gave each image of a guest's app
+// memory of its own, and every window it drew stayed black.
+inline bool instanceHasExternalMemory(uint32_t apiVersion, bool properties2,
+                                      bool externalMemoryCapabilities) {
+    return properties2 &&
+           (externalMemoryCapabilities || apiVersion >= ((1u << 22) | (1u << 12)));
+}
+
 }  // namespace dsx

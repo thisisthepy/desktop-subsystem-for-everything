@@ -17,9 +17,9 @@ use dsx_protocol::host_api::{decode, HandshakeError};
 use dsx_transport::{Connection, Connector, Listener, TransportError};
 
 use crate::channels::Caller;
-use crate::lock::Lock;
 use crate::session::Status;
 use crate::{channels, layout, updating};
+use dsx_files::lock::Lock;
 
 #[cfg(target_os = "linux")]
 #[path = "launch.linux.rs"]

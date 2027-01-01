@@ -1,0 +1,14 @@
+<Project InitialTargets="FetchWpfUi">
+  <!-- Where WPF UI's pinned source is, for the library's own project and for the tests that look at it. -->
+  <PropertyGroup>
+    <WpfUiVersion>3.0.5</WpfUiVersion>
+    <WpfUiRoot>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\..\..\..\.scratch\settings-netfx\wpf-ui-$(WpfUiVersion)'))\</WpfUiRoot>
+    <WpfUiSource>$(WpfUiRoot)src\Wpf.Ui\</WpfUiSource>
+  </PropertyGroup>
+
+  <!-- Before anything else, restore included, so the source is there when the project is
+       evaluated again to build. -->
+  <Target Name="FetchWpfUi" Condition="!Exists('$(WpfUiRoot).dsx-patched')">
+    <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildThisFileDirectory)fetch-wpf-ui.ps1&quot; -Destination &quot;$(WpfUiRoot.TrimEnd('\'))&quot;" />
+  </Target>
+</Project>

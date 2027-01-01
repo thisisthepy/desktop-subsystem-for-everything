@@ -1,10 +1,10 @@
 //! The user's sign-in for a proxy that asks for it, for the guest's programs.
 //!
 //! A proxy may ask who the user is by the user's own sign-in (Negotiate or NTLM), which the
-//! host's programs give it without asking the user. The guest process that makes the connection
-//! runs in a container, which the host does not let near the user's sign-in. So a process with
-//! the user's rights ([`Signing`], started beside the container) makes the tokens, and a guest
-//! process asks it for them over a pipe that only it and the programs of that one container may
+//! host's programs give it without asking the user. The program that makes the connection
+//! for a guest process ([`crate::answers`]) runs in a container, which the host does not let near the
+//! user's sign-in. So a process with the user's rights ([`Signing`], started beside the container)
+//! makes the tokens, and that program asks it for them over a pipe that only it and the programs of that one container may
 //! open ([`signer`]). Nothing else crosses: the token for one connection to one proxy, which says
 //! nothing that the proxy may not hear.
 

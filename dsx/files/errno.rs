@@ -14,6 +14,7 @@ pub const EISDIR: u32 = 21;
 pub const EINVAL: u32 = 22;
 pub const ENOSPC: u32 = 28;
 pub const EROFS: u32 = 30;
+pub const EMLINK: u32 = 31;
 pub const ENAMETOOLONG: u32 = 36;
 pub const ENOTEMPTY: u32 = 39;
 pub const EPROTO: u32 = 71;

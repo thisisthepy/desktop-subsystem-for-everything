@@ -29,6 +29,7 @@
 
 use super::*;
 use crate::aarch64::{self, EC_DATA_ABORT, EC_SVC, ENTRY, FROM_EL0, PAGE, PSTATE_USER, VECTORS};
+use crate::defences_arm64::History;
 use crate::inside::aarch64::{KERNEL_SPACE, SLOTS_BASE};
 use crate::inside::{SLOTS, TOP};
 use std::mem::offset_of;
@@ -76,7 +77,8 @@ pub(crate) struct Slot {
     pub touched: u64,
     /// Where [`Doorway::ring`] is, for the kernel's code, which has it from here (`direct_arm64.S`).
     pub ring: u64,
-    pub rest: u64,
+    /// What it was called with ([`crate::Exit::Rings`]).
+    pub rings: u64,
 }
 // The kernel has the processors forget by this number what they looked up for its code.
 const _: () = assert!(KERNEL_SPACE == said(KERNELS_DOOR, "HOSTED_KERNEL_SPACE"));
@@ -177,6 +179,7 @@ macro_rules! way {
             ".4byte Ldsx_door_gone - Ldsx_door_begin",
             ".4byte Ldsx_door_ring - Ldsx_door_begin",
             ".4byte Ldsx_door_end - Ldsx_door_begin",
+            ".4byte Ldsx_door_fills - Ldsx_door_begin",
             "Ldsx_door_begin:",
             "stp x0, x1, [sp]",
             "mrs x0, esr_el1",
@@ -289,6 +292,17 @@ macro_rules! way {
             "movz x27, 0",
             "movz x28, 0",
             "movz x29, 0",
+            // Before any branch whose target is not in the instruction: the branches that the processor remembers
+            // are these, and none of the thread's ([`History::Fills`], the kernel's own loop for it).
+            "Ldsx_door_fills:",
+            "movz x17, 132",
+            "8:",
+            "b 7f",
+            "7:",
+            "subs x17, x17, 1",
+            "b.ne 8b",
+            "dsb nsh",
+            "isb",
             "br x16",
             "dsb nsh",
             "isb",
@@ -345,7 +359,10 @@ macro_rules! way {
             "hvc {gone}",
             "Ldsx_door_gone:",
             "udf 0",
+            // The host reads the number in the slot: to ask for a register is a call of the hypervisor's.
             "Ldsx_door_ring:",
+            "mrs x1, tpidr_el1",
+            "str x0, [x1, {rings}]",
             "hvc {ring}",
             "ret",
             "Ldsx_door_end:",
@@ -353,6 +370,7 @@ macro_rules! way {
             call = const EC_SVC,
             data = const EC_DATA_ABORT,
             hears = const offset_of!(Slot, hears),
+            rings = const offset_of!(Slot, rings),
             touch = const ASKED_TOUCH,
             touched = const offset_of!(Slot, touched),
             from_el0 = const FROM_EL0,
@@ -386,7 +404,7 @@ way!(".section __TEXT,__const", "_dsx_door_way");
 #[cfg(not(any(windows, target_vendor = "apple")))]
 way!(".section .rodata,\"a\"", "dsx_door_way");
 
-const PARTS: usize = 11;
+const PARTS: usize = 12;
 
 extern "C" {
     /// Where the parts begin, and then the instructions.
@@ -427,7 +445,7 @@ impl Doorway {
         static FOUND: OnceLock<Doorway> = OnceLock::new();
         FOUND.get_or_init(|| {
             // SAFETY: the words are this program's, and never written.
-            let [tell, told, interrupt, leave, last, parting, left, out, gone, ring, end] =
+            let [tell, told, interrupt, leave, last, parting, left, out, gone, ring, end, _] =
                 unsafe { dsx_door_way }.map(|from| BASE + u64::from(from));
             Doorway {
                 begin: BASE,
@@ -448,7 +466,7 @@ impl Doorway {
 
     /// Whether `at` is an `hvc` of the way. As with [`aarch64::is_hvc`] the processor goes on behind it.
     pub(crate) fn is_hvc(&self, at: u64) -> bool {
-        [self.tell, self.parting, self.gone - 4, self.ring].contains(&at)
+        [self.tell, self.parting, self.gone - 4, self.ring + 8].contains(&at)
     }
 
     /// Whether `at` is in [`Doorway::ring`], which is the kernel's own work: its result is not used, and
@@ -469,8 +487,32 @@ impl Doorway {
     }
 }
 
-/// The bytes of the instructions, and where they go in the page of the vectors.
-pub(crate) fn instructions() -> (usize, &'static [u8]) {
+/// The instructions for processors that need `history`, and where they go in the page of the vectors.
+pub(crate) fn instructions(history: History) -> (usize, Vec<u8>) {
+    let (at, bytes) = written();
+    let mut bytes = bytes.to_vec();
+    // SAFETY: the words are this program's, and never written.
+    let fills = unsafe { dsx_door_way }[PARTS - 1] as usize;
+    let mut puts = |word: usize, code: u32| {
+        bytes[fills + 4 * word..][..4].copy_from_slice(&code.to_le_bytes());
+    };
+    const BRANCH: u32 = 0x1400_0000;
+    match history {
+        // movz x17
+        History::Fills(count) => puts(0, 0xD280_0011 | u32::from(count) << 5),
+        // clearbhb, and to the isb.
+        History::Clears => {
+            puts(0, 0xD503_22DF);
+            puts(1, BRANCH | 4);
+        }
+        // To what is behind the isb.
+        History::Apart => puts(0, BRANCH | 6),
+    }
+    (at, bytes)
+}
+
+/// The bytes of the instructions as they were written.
+fn written() -> (usize, &'static [u8]) {
     let way = Doorway::get();
     let len = (way.end - way.begin) as usize;
     assert!(AT as usize + len <= PAGE as usize);
@@ -522,6 +564,8 @@ pub(crate) mod tests {
         pub(crate) pc: u64,
         pub(crate) system: HashMap<u32, u64>,
         pub(crate) memory: HashMap<u64, u64>,
+        /// Which way it is.
+        pub(crate) history: History,
     }
 
     /// How the instructions are left.
@@ -555,6 +599,7 @@ pub(crate) mod tests {
                     (DAIF, 0x3C0),
                 ]),
                 memory: HashMap::new(),
+                history: History::Apart,
             };
             for (at, word) in [
                 (offset_of!(Slot, kernel_tables), KERNEL[0]),
@@ -622,7 +667,7 @@ pub(crate) mod tests {
 
         /// Runs one instruction. What it left by, if it did.
         pub(crate) fn step(&mut self) -> Option<Left> {
-            let (_, bytes) = instructions();
+            let (_, bytes) = instructions(self.history);
             let at = (self.pc - BASE) as usize;
             let code = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
             let (d, n, m) = (code & 31, code >> 5 & 31, code >> 16 & 31);
@@ -637,7 +682,14 @@ pub(crate) mod tests {
             let pair_at = signed(code >> 15 & 0x7F, 7) * 8;
             let second = code >> 10 & 31;
             match code {
-                0xD503_3FDF | 0xD503_379F => {}
+                // isb, dsb and clearbhb
+                0xD503_3FDF | 0xD503_379F | 0xD503_22DF => {}
+                // subs of a number, whose result is kept
+                _ if code & 0xFF80_0000 == 0xF100_0000 && d != 31 => {
+                    let less = self.get(n).wrapping_sub(added);
+                    self.system.insert(NZCV, u64::from(less == 0) << 30);
+                    self.write(d, less);
+                }
                 0xD69F_03E0 => return Some(Left::Returns),
                 _ if code & 0xFFE0_001F == 0xD400_0002 => {
                     return Some(Left::Tells((code >> 5) as u16));
@@ -801,7 +853,7 @@ pub(crate) mod tests {
 
     #[test]
     fn x_fr33_the_vector_leads_to_the_way_which_is_in_its_page_and_in_order() {
-        let (at, bytes) = instructions();
+        let (at, bytes) = written();
         assert!(at + bytes.len() <= PAGE as usize);
         let (vector, branch) = vector();
         let from = VECTORS + vector as u64;
@@ -831,7 +883,11 @@ pub(crate) mod tests {
         assert_eq!(code(way.tell), hvc(FROM_EL0.into()));
         assert_eq!(code(way.parting), hvc(PARTING));
         assert_eq!(code(way.gone - 4), hvc(GONE));
-        assert_eq!([0, 4].map(|n| code(way.ring + n)), [hvc(RING), 0xD65F_03C0]);
+        assert_eq!(
+            [8, 12].map(|n| code(way.ring + n)),
+            [hvc(RING), 0xD65F_03C0]
+        );
+        assert!(way.is_hvc(way.ring + 8) && !way.is_hvc(way.ring));
         for eret in [way.told, way.last, way.left] {
             assert_eq!(code(eret), 0xD69F_03E0);
         }
@@ -859,6 +915,45 @@ pub(crate) mod tests {
         // Of the thread's nothing is left but where the function is, and what its last fault was about.
         for (n, x) in cpu.x.iter().enumerate().take(30).skip(3) {
             assert_eq!(*x, if n == 16 { ENTER } else { 0 }, "x{n}");
+        }
+    }
+
+    /// Whichever way the processor needs, the kernel's function begins with the same registers, and right
+    /// before it the branches that the processor remembers are as many as it is to forget.
+    #[test]
+    fn x_nfr5_the_threads_branches_are_forgotten_before_the_kernels_function_is_gone_to() {
+        let (_, plain) = called();
+        let fills = [8, 24, 38, 132].map(History::Fills);
+        for history in fills.into_iter().chain([History::Apart, History::Clears]) {
+            let mut cpu = Cpu::raised(CALL);
+            cpu.history = history;
+            let (mut taken, mut cleared) = (0, false);
+            loop {
+                let from = cpu.pc;
+                let (_, bytes) = instructions(history);
+                let at = (from - BASE) as usize;
+                let code = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+                cleared |= code == 0xD503_22DF;
+                let left = cpu.step();
+                let is_branch = code >> 26 == 0b00_0101 || code >> 24 == 0x54;
+                taken += u32::from(is_branch && (cpu.pc != from + 4 || code & 0x3FF_FFFF == 1));
+                match left {
+                    None => {}
+                    Some(left) => {
+                        assert_eq!(left, Left::Enters);
+                        break;
+                    }
+                }
+            }
+            assert_eq!(
+                (cpu.x, cpu.sp, cpu.pc),
+                (plain.x, plain.sp, plain.pc),
+                "{history:?}"
+            );
+            assert_eq!(cleared, history == History::Clears);
+            if let History::Fills(count) = history {
+                assert!(taken >= 2 * u32::from(count) - 1, "{taken} for {count}");
+            }
         }
     }
 

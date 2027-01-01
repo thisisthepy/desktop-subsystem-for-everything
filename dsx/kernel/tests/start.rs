@@ -1626,6 +1626,9 @@ impl OneCall {
 
 impl Spaces for OneCall {
     fn begin(&self, _memory: &Arc<Pool>) {}
+    fn branches(&self) -> u32 {
+        0
+    }
     fn runs_kernel(&self) -> bool {
         self.inside
     }

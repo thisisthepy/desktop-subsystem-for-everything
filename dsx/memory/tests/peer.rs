@@ -1,17 +1,21 @@
 //! What the kernel's process takes of another process's handles, by the numbers that one says.
 #![cfg(windows)]
 
-use dsx_memory::peer::Right;
+use dsx_memory::peer::{put_own_away, Right};
 use dsx_memory::{Peer, Pool, PAGE, VIEW};
 use std::fs::File;
 use std::io::{ErrorKind, Read};
 use std::os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, PoisonError};
 use windows_sys::Win32::System::Memory::{VirtualAlloc, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE};
 use windows_sys::Win32::System::ProcessStatus::{
     K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+/// Held by a test that counts this process's own pages or puts them away.
+static OWN: Mutex<()> = Mutex::new(());
 
 /// A process that waits until its input ends.
 fn other() -> Child {
@@ -85,6 +89,7 @@ fn own_pages(at: u64, pages: usize) -> usize {
 
 #[test]
 fn nfr1_memory_that_is_put_away_is_as_it_was_when_it_is_touched_again() {
+    let _alone = OWN.lock().unwrap_or_else(PoisonError::into_inner);
     const PAGES: usize = 256;
     let len = PAGES * PAGE as usize;
     // SAFETY: a new reservation of this test's own, which stays for as long as the process.
@@ -117,6 +122,29 @@ fn nfr1_memory_that_is_put_away_is_as_it_was_when_it_is_touched_again() {
     for (place, &byte) in bytes.iter().enumerate() {
         assert_eq!(byte, (place / PAGE as usize) as u8 ^ place as u8);
     }
+}
+
+#[test]
+fn nfr1_what_is_mapped_stays_as_a_process_puts_away_what_it_alone_has() {
+    let _alone = OWN.lock().unwrap_or_else(PoisonError::into_inner);
+    const PAGES: usize = (VIEW / PAGE) as usize;
+    let pool = Pool::create(4 * VIEW).unwrap();
+    pool.commit(0, VIEW).unwrap();
+    pool.write(0, &[7; VIEW as usize]).unwrap();
+    let own = vec![5u8; 64 * PAGE as usize];
+    let at = (own.as_ptr() as u64).next_multiple_of(PAGE);
+
+    // The user opened an app meanwhile.
+    assert_eq!(put_own_away(&|| false).unwrap(), (0, false));
+    assert_eq!(own_pages(at, 63), 63);
+
+    let (gone, whole) = put_own_away(&|| true).unwrap();
+    assert!(whole && gone >= 63 * PAGE, "{gone} bytes");
+    assert_eq!(own_pages(at, 63), 0);
+    // SAFETY: only where it is, which is inside the pool.
+    let shown = pool.address(0) as u64;
+    assert_eq!(own_pages(shown, PAGES), PAGES);
+    assert!(own.iter().all(|&byte| byte == 5));
 }
 
 #[test]

@@ -1,0 +1,81 @@
+Subject: Take a waiting reply in one read
+
+The Vulkan encoder reads a reply field by field: 57 of its commands read a handle or a count
+and then the result. HvSocketStream made a recv of each field, though the renderer sends the
+reply whole (VulkanStream::commitWrite). Where the guest's kernel is a program of the host, a
+recv is a trip to another process, so the second field cost as much as the first. A read now
+offers the kernel the caller's buffer and, behind it, 256 bytes of the stream's own
+(dsx_reply_ahead.h): what the caller asked for goes where it did, and what waits after it is
+kept for the next read. A read never waits for more than it was asked for. What the renderer
+sends and what the guest sends do not change.
+
+Applies after 0004 on gfxstream d047a57228332d995d36600792fa9ccc26cf8ae6.
+---
+diff --git a/guest/OpenglSystemCommon/HvSocketStream.cpp b/guest/OpenglSystemCommon/HvSocketStream.cpp
+index cf73890..3b1a557 100644
+--- a/guest/OpenglSystemCommon/HvSocketStream.cpp
++++ b/guest/OpenglSystemCommon/HvSocketStream.cpp
+@@ -123,19 +123,12 @@ const unsigned char* HvSocketStream::readFully(void* buffer, size_t size) {
+         static const unsigned char kNothing = 0;
+         return buffer ? static_cast<const unsigned char*>(buffer) : &kNothing;
+     }
+-    auto* cursor = static_cast<unsigned char*>(buffer);
+-    while (size != 0) {
+-        const ssize_t received = recv(fd_, cursor, size, 0);
+-        if (received > 0) {
+-            cursor += received;
+-            size -= static_cast<size_t>(received);
+-            continue;
+-        }
+-        if (received < 0 && errno == EINTR) {
+-            continue;
+-        }
++    // The rest of a reply that is already there comes with its first field, and the next read
++    // takes it without a call of the kernel.
++    bool closed = false;
++    if (!ahead_.readFully(fd_, buffer, size, &closed)) {
+         ALOGE("HvSocketStream: read failed: %s",
+-              received == 0 ? "the host closed the connection" : strerror(errno));
++              closed ? "the host closed the connection" : strerror(errno));
+         return nullptr;
+     }
+     return static_cast<const unsigned char*>(buffer);
+@@ -150,15 +143,10 @@ const unsigned char* HvSocketStream::read(void* buffer, size_t* size) {
+     if (!connected() || !buffer || !size) {
+         return nullptr;
+     }
+-    for (;;) {
+-        const ssize_t received = recv(fd_, buffer, *size, 0);
+-        if (received > 0) {
+-            *size = static_cast<size_t>(received);
+-            return static_cast<const unsigned char*>(buffer);
+-        }
+-        if (received < 0 && errno == EINTR) {
+-            continue;
+-        }
++    const ssize_t received = ahead_.readSome(fd_, buffer, *size);
++    if (received <= 0) {
+         return nullptr;
+     }
++    *size = static_cast<size_t>(received);
++    return static_cast<const unsigned char*>(buffer);
+ }
+diff --git a/guest/OpenglSystemCommon/HvSocketStream.h b/guest/OpenglSystemCommon/HvSocketStream.h
+index 88bee7c..c1c04b5 100644
+--- a/guest/OpenglSystemCommon/HvSocketStream.h
++++ b/guest/OpenglSystemCommon/HvSocketStream.h
+@@ -7,6 +7,7 @@
+ #include <cstddef>
+ #include <cstdint>
+ 
++#include "dsx_reply_ahead.h"
+ #include "gfxstream/guest/IOStream.h"
+ 
+ // An IOStream over Linux AF_VSOCK. Hyper-V maps this guest endpoint to the Windows
+@@ -31,4 +32,6 @@ private:
+     uint32_t port_;
+     size_t buffer_size_;
+     unsigned char* buffer_;
++    // What came behind the last read, for the next one.
++    dsx::ReplyAhead ahead_;
+ };

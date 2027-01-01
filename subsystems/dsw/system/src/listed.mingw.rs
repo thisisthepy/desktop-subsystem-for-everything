@@ -509,8 +509,10 @@ fn from_before(before: &Before<'_>, which: Which) -> Found {
         node: before.table.node(one),
         was: Some(one),
     });
-    // What the disk was given is not this computer's system's, and is given anew.
-    let seen = seen.filter(|one| one.node.id != 0);
+    // What the disk was given is not this computer's system's, and is given anew. Of a file that is one of its own there
+    // the number is the part's, which has it first.
+    let is_systems = |one: &Seen| one.was.is_some() && one.was == before.table.by_id(one.node.id);
+    let seen = seen.filter(is_systems);
     Found {
         seen: seen.collect(),
         ..Found::default()
@@ -865,8 +867,9 @@ impl Held {
 
     /// The system's file that is `known`, by the first of its names that is its name on this computer too. Not all are:
     /// where a file of the system's may be changed, the guest has the part's own under that name, and this computer
-    /// perhaps another one.
+    /// perhaps another one. One that is a file of its own there holds what the part's does, which has the same number.
     fn by_any_name(&self, table: &Table, file: Which, known: &Node) -> io::Result<File> {
+        let file = table.by_id(known.id).unwrap_or(file);
         let mut wrong: Vec<io::Error> = Vec::new();
         for (folder, name) in table.names_of(file) {
             let path = format!(r"{}\{name}", table.path(folder));
@@ -1116,6 +1119,47 @@ mod tests {
             let held = Held::new(system.clone(), PathBuf::new());
             assert!(held.read(&table, changed, 0, &mut read).is_err());
         }
+        fs::remove_dir_all(system).unwrap();
+    }
+
+    #[test]
+    fn w_fr8_a_file_of_its_own_holds_what_the_parts_does_and_is_not_the_systems() {
+        let system = std::env::temp_dir().join(format!("dsw-own-{}", std::process::id()));
+        fs::create_dir_all(system.join("System32")).unwrap();
+        fs::create_dir_all(system.join("WinSxS/part")).unwrap();
+        fs::write(system.join("WinSxS/part/hosts"), "words").unwrap();
+        let mut tree = list(&system, &FOLDERS, None).unwrap().tree;
+        let of = |name: &str| tree.names.iter().find(|one| one.name == name).unwrap().of;
+        let (folder, part) = (of("System32"), of("hosts"));
+        let own = tree.nodes.len() as Which;
+        tree.nodes.push(Node {
+            attributes: 6,
+            ..tree.nodes[part as usize].clone()
+        });
+        tree.names.push(Name {
+            folder,
+            of: own,
+            name: "hosts".to_owned(),
+        });
+        let table = Table::new(tree, form()).unwrap();
+        let which = table.find(r"Windows\System32\hosts").unwrap();
+        assert_ne!(Some(which), table.find(r"Windows\WinSxS\part\hosts"));
+        let held = Held::new(system.clone(), PathBuf::new());
+        let mut read = [0; 5];
+        held.read(&table, which, 0, &mut read).unwrap();
+        assert_eq!(&read, b"words");
+        // Nothing changed, so the folder is taken from the table: without the file that only the disk has.
+        let before = Before {
+            table: &table,
+            look: Look::At(HashSet::new()),
+        };
+        let again = list(&system, &FOLDERS, Some(&before)).unwrap().tree;
+        let found: Vec<_> = again.names.iter().filter(|it| it.name == "hosts").collect();
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            again.nodes[found[0].of as usize],
+            table.node(table.by_id(table.node(which).id).unwrap())
+        );
         fs::remove_dir_all(system).unwrap();
     }
 

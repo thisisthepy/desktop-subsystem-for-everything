@@ -927,6 +927,90 @@ pub struct SharedFolderState {
     #[prost(string, tag = "2")]
     pub state: ::prost::alloc::string::String,
 }
+/// Asks whether the settings app is to show the first setup, the recommended first choices, by
+/// itself now: this installation was a new one, not an update, and the caller has neither finished
+/// the first setup nor put it off. The service answers FirstSetup.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct GetFirstSetup {}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct FirstSetup {
+    #[prost(bool, tag = "1")]
+    pub due: bool,
+}
+/// Says that the caller finished the first setup or put it off, so it is not due any more. The
+/// service answers Done.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct FinishFirstSetup {}
+/// Turns the connection into a watch of what the service has the user told: it runs in no session
+/// of the user's, so a program that does shows it. After the answer (Done), the service sends a
+/// HostNotice for each there is and for each that comes, and a HostNoticeGone once one is not so
+/// any more or was answered. The client shows each, and sends a HostNoticeAnswer with what the
+/// user chose, on this connection. A client that connects again is told of those there still are.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct WatchNotices {}
+/// Something the user is told, with two answers to choose from, on a connection that watches the
+/// notices (WatchNotices). The client has the words, in the user's language.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct HostNotice {
+    /// Names it in HostNoticeGone and HostNoticeAnswer.
+    #[prost(uint64, tag = "1")]
+    pub notice_id: u64,
+    #[prost(oneof = "host_notice::About", tags = "2, 3")]
+    pub about: ::core::option::Option<host_notice::About>,
+}
+/// Nested message and enum types in `HostNotice`.
+pub mod host_notice {
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum About {
+        #[prost(message, tag = "2")]
+        Waits(super::ProgramWaits),
+        #[prost(message, tag = "3")]
+        Absent(super::AppAbsent),
+    }
+}
+/// A program of the guest waits for a part of itself or of what it needs, which cannot come now.
+/// The first answer tries again, and the second closes the program.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ProgramWaits {
+    /// The program's name for the user.
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+    /// Which of the user's guests it runs in. Empty where there is one alone.
+    #[prost(string, tag = "2")]
+    pub guest: ::prost::alloc::string::String,
+    /// What the program's window is found by: the task it is of in an Android, and the program's
+    /// number in the guest elsewhere. 0 for a program without a window.
+    #[prost(uint64, tag = "3")]
+    pub number: u64,
+    /// It was begun at a terminal, which a dialog would be in the way of.
+    #[prost(bool, tag = "4")]
+    pub at_terminal: bool,
+}
+/// An app the user opens is not on this computer yet. The first answer opens it once there is a
+/// connection, and the second cancels.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct AppAbsent {
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+    /// How much is to come.
+    #[prost(uint64, tag = "2")]
+    pub bytes: u64,
+}
+/// A notice is to be shown no more, on a connection that watches the notices (WatchNotices).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct HostNoticeGone {
+    #[prost(uint64, tag = "1")]
+    pub notice_id: u64,
+}
+/// What the user chose, from a client that watches the notices (WatchNotices). One for a notice
+/// that is gone changes nothing.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct HostNoticeAnswer {
+    #[prost(uint64, tag = "1")]
+    pub notice_id: u64,
+    #[prost(enumeration = "HostNoticeChoice", tag = "2")]
+    pub choice: i32,
+}
 /// Asks whether the process with this number is the one the caller's guest's kernel runs in, so
 /// a program of the user's answers no other. While a start is under way the answer waits for it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
@@ -3970,10 +4054,12 @@ pub struct Widevine {
     pub restart_needed: bool,
 }
 /// The Google apps package a user installed: LiteGapps' Core build for their Android, which the
-/// service downloaded from LiteGapps' file host.
+/// service downloaded from LiteGapps' file host. Or microG's release, which goes on the same
+/// add-on disk in the same place: then variant is "microg", version is microG Services' own, md5
+/// is empty, and services is absent.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct GappsPackage {
-    /// LiteGapps' name for the build: "core".
+    /// LiteGapps' name for the build: "core", or "microg".
     #[prost(string, tag = "1")]
     pub variant: ::prost::alloc::string::String,
     /// The build's date, yyyymmdd, from its file name.
@@ -4006,6 +4092,10 @@ pub struct GappsPackage {
     /// come from LiteGapps' build for Android 17. Absent when the build's own are used.
     #[prost(message, optional, tag = "10")]
     pub services: ::core::option::Option<GappsServices>,
+    /// When microG was last installed or updated, in milliseconds since the Unix epoch. 0 for Google
+    /// Play, whose store updates it, and for a microG from before this was recorded.
+    #[prost(int64, tag = "11")]
+    pub updated_unix_ms: i64,
 }
 /// The LiteGapps Core build of another Android version that the installed Google apps take
 /// Google Play services from.
@@ -4041,15 +4131,25 @@ pub struct GappsServices {
 /// While it works it answers the request id with GappsProgress, as often as there is news; it
 /// then answers once more with Gapps, or an error. The connection then ends. Android must be
 /// running, because it says which Android version and processor the build is for.
+/// With kind GAPPS_KIND_MICROG the same is done with microG's newest release. Where the running
+/// Android has microG as a part of its system already, a newer release is installed over it, which
+/// needs no restart.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct InstallGapps {}
+pub struct InstallGapps {
+    #[prost(enumeration = "GappsKind", tag = "1")]
+    pub kind: i32,
+}
 /// Asks where Google Play stands for the caller. Answered with Gapps.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct GetGapps {}
 /// Removes the caller's Google apps. Answered with Gapps. Android goes on using an image it
-/// has mounted until it restarts.
+/// has mounted until it restarts. Only what kind names is removed: a user who has the other one
+/// keeps it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct RemoveGapps {}
+pub struct RemoveGapps {
+    #[prost(enumeration = "GappsKind", tag = "1")]
+    pub kind: i32,
+}
 /// News of an InstallGapps under way.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct GappsProgress {
@@ -4113,6 +4213,9 @@ pub struct Gapps {
     /// later.
     #[prost(bool, tag = "12")]
     pub services_update_needed: bool,
+    /// What the image laid over the running Android holds. Holds only when guest_active.
+    #[prost(enumeration = "GappsKind", tag = "13")]
+    pub active_kind: i32,
 }
 /// Asks for the device identity of the caller's Android.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
@@ -5078,7 +5181,7 @@ pub struct Request {
     pub id: u64,
     #[prost(
         oneof = "request::Body",
-        tags = "2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 49, 14, 15, 16, 17, 20, 47, 845, 846, 21, 25, 26, 22, 23, 24, 27, 29, 30, 31, 46, 32, 33, 34, 28, 35, 36, 39, 38, 45, 48, 822, 824, 716, 70, 71, 75, 37, 120, 121, 122, 123, 200, 72, 73, 74, 80, 81, 41, 42, 43, 44, 300, 301, 302, 303, 90, 310, 320, 321, 322, 330, 331, 332, 400, 401, 402, 340, 341, 342, 343, 350, 351, 620, 470, 471, 472, 473, 640, 641, 642, 643, 644, 645, 646, 647, 649, 650, 648, 660, 661, 680, 681, 700, 701, 702, 710, 715, 717, 740, 741, 760, 761, 762, 763, 764, 765, 766, 767, 768, 769, 800, 810, 820, 821, 840, 841, 842, 843, 844, 870, 880, 881, 890, 891, 892, 893, 894, 895, 896"
+        tags = "2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 49, 14, 15, 16, 17, 20, 47, 845, 846, 21, 25, 26, 22, 23, 24, 27, 29, 30, 31, 46, 32, 33, 34, 28, 35, 36, 39, 38, 45, 48, 822, 824, 716, 70, 71, 75, 37, 120, 121, 122, 123, 200, 72, 73, 74, 80, 81, 41, 42, 43, 44, 300, 301, 302, 303, 90, 310, 320, 321, 322, 330, 331, 332, 400, 401, 402, 340, 341, 342, 343, 350, 351, 620, 470, 471, 472, 473, 640, 641, 642, 643, 644, 645, 646, 647, 649, 650, 648, 660, 661, 680, 681, 700, 701, 702, 710, 715, 717, 740, 741, 760, 761, 762, 763, 764, 765, 766, 767, 768, 769, 800, 810, 820, 821, 840, 841, 842, 843, 844, 870, 880, 881, 890, 891, 892, 893, 894, 895, 896, 897, 898, 899"
     )]
     pub body: ::core::option::Option<request::Body>,
 }
@@ -5368,6 +5471,12 @@ pub mod request {
         TakeScreenshot(super::TakeScreenshot),
         #[prost(message, tag = "896")]
         AnswerCaptureFrame(super::AnswerCaptureFrame),
+        #[prost(message, tag = "897")]
+        WatchNotices(super::WatchNotices),
+        #[prost(message, tag = "898")]
+        GetFirstSetup(super::GetFirstSetup),
+        #[prost(message, tag = "899")]
+        FinishFirstSetup(super::FinishFirstSetup),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -5376,7 +5485,7 @@ pub struct Response {
     pub id: u64,
     #[prost(
         oneof = "response::Body",
-        tags = "2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 80, 17, 18, 300, 90, 320, 321, 330, 332, 400, 401, 340, 341, 620, 621, 622, 623, 660, 700, 740, 760, 763, 767, 840, 841, 890, 891, 894, 895, 75"
+        tags = "2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 80, 17, 18, 300, 90, 320, 321, 330, 332, 400, 401, 340, 341, 620, 621, 622, 623, 660, 700, 740, 760, 763, 767, 840, 841, 890, 891, 894, 895, 898, 75"
     )]
     pub body: ::core::option::Option<response::Body>,
 }
@@ -5472,6 +5581,8 @@ pub mod response {
         KernelProcess(super::KernelProcess),
         #[prost(message, tag = "895")]
         Screenshot(super::Screenshot),
+        #[prost(message, tag = "898")]
+        FirstSetup(super::FirstSetup),
         #[prost(message, tag = "75")]
         LogReaderGiven(super::LogReaderGiven),
     }
@@ -5481,7 +5592,7 @@ pub mod response {
 pub struct Envelope {
     #[prost(
         oneof = "envelope::Body",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 333, 334, 335, 336, 337, 12, 13, 11, 24, 15, 16, 14, 17, 18, 19, 22, 23, 20, 50, 51, 120, 121, 122, 123, 124, 200, 201, 202, 21, 300, 301, 302, 620, 470, 471, 640, 641, 660, 800, 820, 821, 822, 823, 830, 831, 832, 833, 850, 851, 852, 853, 854, 855, 856, 857, 870, 871, 872, 873, 874, 875, 893, 894"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 333, 334, 335, 336, 337, 12, 13, 11, 24, 15, 16, 14, 17, 18, 19, 22, 23, 20, 50, 51, 120, 121, 122, 123, 124, 200, 201, 202, 21, 300, 301, 302, 620, 470, 471, 640, 641, 660, 800, 820, 821, 822, 823, 830, 831, 832, 833, 850, 851, 852, 853, 854, 855, 856, 857, 870, 871, 872, 873, 874, 875, 893, 894, 897, 898, 899"
     )]
     pub body: ::core::option::Option<envelope::Body>,
 }
@@ -5635,6 +5746,12 @@ pub mod envelope {
         SharedFoldersWanted(super::SharedFoldersWanted),
         #[prost(message, tag = "894")]
         SharedFolderStates(super::SharedFolderStates),
+        #[prost(message, tag = "897")]
+        HostNotice(super::HostNotice),
+        #[prost(message, tag = "898")]
+        HostNoticeGone(super::HostNoticeGone),
+        #[prost(message, tag = "899")]
+        HostNoticeAnswer(super::HostNoticeAnswer),
     }
 }
 /// The protocol version. CURRENT goes up when the meaning of existing messages changes.
@@ -5968,6 +6085,45 @@ impl LocationAccess {
             "LOCATION_ACCESS_ALLOWED" => Some(Self::Allowed),
             "LOCATION_ACCESS_DENIED" => Some(Self::Denied),
             "LOCATION_ACCESS_UNAVAILABLE" => Some(Self::Unavailable),
+            _ => None,
+        }
+    }
+}
+/// How the user answered a notice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum HostNoticeChoice {
+    Unspecified = 0,
+    /// The first of its two answers, and the second.
+    First = 1,
+    Second = 2,
+    /// It was closed without one.
+    Closed = 3,
+    /// It could not be shown.
+    Unseen = 4,
+}
+impl HostNoticeChoice {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "HOST_NOTICE_CHOICE_UNSPECIFIED",
+            Self::First => "HOST_NOTICE_CHOICE_FIRST",
+            Self::Second => "HOST_NOTICE_CHOICE_SECOND",
+            Self::Closed => "HOST_NOTICE_CHOICE_CLOSED",
+            Self::Unseen => "HOST_NOTICE_CHOICE_UNSEEN",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "HOST_NOTICE_CHOICE_UNSPECIFIED" => Some(Self::Unspecified),
+            "HOST_NOTICE_CHOICE_FIRST" => Some(Self::First),
+            "HOST_NOTICE_CHOICE_SECOND" => Some(Self::Second),
+            "HOST_NOTICE_CHOICE_CLOSED" => Some(Self::Closed),
+            "HOST_NOTICE_CHOICE_UNSEEN" => Some(Self::Unseen),
             _ => None,
         }
     }
@@ -7004,6 +7160,39 @@ impl PasskeyResult {
             "PASSKEY_RESULT_UNAVAILABLE" => Some(Self::Unavailable),
             "PASSKEY_RESULT_ERROR" => Some(Self::Error),
             "PASSKEY_RESULT_NOT_ALLOWED" => Some(Self::NotAllowed),
+            _ => None,
+        }
+    }
+}
+/// Which stand-in for Google Play services an add-on image holds. Both take the same package
+/// names, so a user has one of them at most.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum GappsKind {
+    /// Google Play, as from a client that names none.
+    Unspecified = 0,
+    GooglePlay = 1,
+    /// microG, the open source one, from its own release.
+    Microg = 2,
+}
+impl GappsKind {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "GAPPS_KIND_UNSPECIFIED",
+            Self::GooglePlay => "GAPPS_KIND_GOOGLE_PLAY",
+            Self::Microg => "GAPPS_KIND_MICROG",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "GAPPS_KIND_UNSPECIFIED" => Some(Self::Unspecified),
+            "GAPPS_KIND_GOOGLE_PLAY" => Some(Self::GooglePlay),
+            "GAPPS_KIND_MICROG" => Some(Self::Microg),
             _ => None,
         }
     }

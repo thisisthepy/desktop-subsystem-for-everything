@@ -170,7 +170,9 @@ namespace Dsl.Setup
                     break;
                 default:
                     title = Text.SuccessInstall;
-                    text = Text.ReadyText;
+                    text = this.app.SettingsOpening == Dsx.Setup.SettingsOpening.Now ? Text.SettingsNext
+                        : this.app.SettingsOpening == Dsx.Setup.SettingsOpening.AfterRestart ? Text.SettingsAfterRestart
+                        : Text.ReadyText;
                     break;
             }
 

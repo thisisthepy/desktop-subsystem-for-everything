@@ -14,6 +14,8 @@ struct folder_inode {
 	struct inode inode;
 	/* What programs have in their memory of the file (pages.c). */
 	struct shown_file shown;
+	/* The mode that it has without a record. */
+	umode_t mode;
 	/* The guest has a record of the file, as it was read or written last (records.c). */
 	bool recorded;
 	/* The host lets nobody write the file. */

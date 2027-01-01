@@ -61,6 +61,7 @@
 #include <asm/host.h>
 #include <asm/own.h>
 #include <asm/processor.h>
+#include <asm/report.h>
 #include <asm/state.h>
 #include <asm/tlb.h>
 #include <asm/tlbflush.h>
@@ -145,6 +146,37 @@ void hosted_walks_gone(struct mm_struct *mm, unsigned long start, unsigned long 
 	spin_unlock(&walks->lock);
 }
 
+/*
+ * The walk that goes on with the new pages from `address` to `end`. `behind` says whether the page before them is
+ * there. With the lock.
+ */
+static struct hosted_walk *walk_of(struct hosted_walks *walks, unsigned long address, unsigned long end,
+				   bool behind)
+{
+	struct hosted_walk *walk = walk_to(walks, address);
+	unsigned int at;
+
+	if (walk)
+		return walk;
+	/* These very pages were about to come, and the fault is tried again. */
+	walk = walk_to(walks, end);
+	if (walk && walk->walked >= end - address) {
+		walk->walked -= end - address;
+		walk->next = address;
+		return walk;
+	}
+	/* The first page that is missing of those that went back: the program came to it past the others. */
+	for (at = 0; behind && at < ARRAY_SIZE(walks->walks); at++) {
+		walk = &walks->walks[at];
+		if (address > walk->next && address <= walk->went) {
+			walk->walked += address - walk->next;
+			walk->next = address;
+			return walk;
+		}
+	}
+	return NULL;
+}
+
 /* A place among the young ones: that of one that did not go on since the last look, in turn. With the lock. */
 static struct hosted_walk *young_place(struct hosted_walks *walks)
 {
@@ -162,9 +194,9 @@ static struct hosted_walk *young_place(struct hosted_walks *walks)
  * they go on with, or one that begins. `tails` is what is to go back of those that made room. With the lock.
  */
 static struct hosted_walk *walk_on(struct hosted_walks *walks, unsigned long address,
-				   unsigned long end, struct tail tails[2])
+				   unsigned long end, bool behind, struct tail tails[2])
 {
-	struct hosted_walk *walk = walk_to(walks, address);
+	struct hosted_walk *walk = walk_of(walks, address, end, behind);
 
 	if (!walk) {
 		walk = young_place(walks);
@@ -177,6 +209,7 @@ static struct hosted_walk *walk_on(struct hosted_walks *walks, unsigned long add
 	walk->next = end;
 	/* Whatever came before is used: the program came past it. */
 	walk->unused = end;
+	walk->went = 0;
 	/* It is about to bring many pages: those that only began make no room of its. */
 	if (walk < walks->walks + HOSTED_WALKS_YOUNG && hosted_walk_step(walk->walked) >= SZ_64K) {
 		struct hosted_walk *grown = &walks->walks[HOSTED_WALKS_YOUNG +
@@ -495,6 +528,7 @@ bool hosted_walk_begins(struct vm_area_struct *vma, unsigned long address, struc
 {
 	struct mm_struct *mm = vma->vm_mm;
 	unsigned long page = address & PAGE_MASK, step;
+	bool behind = !hosted_page_none(mm, page - PAGE_SIZE);
 	struct tail tails[2] = {};
 	struct hosted_walks *walks;
 	struct hosted_walk *walk;
@@ -505,7 +539,7 @@ bool hosted_walk_begins(struct vm_area_struct *vma, unsigned long address, struc
 	if (!walks)
 		return false;
 	spin_lock(&walks->lock);
-	walk = walk_on(walks, page, page + PAGE_SIZE, tails);
+	walk = walk_on(walks, page, page + PAGE_SIZE, behind, tails);
 	step = hosted_walk_step(walk->walked);
 	spin_unlock(&walks->lock);
 	give_back_both(mm, tails);
@@ -519,6 +553,21 @@ enum shared {
 	SHARED_THERE,
 	SHARED_NONE,
 };
+
+#ifdef CONFIG_USERFAULTFD
+/*
+ * The table for the entry of `address`, which is made where there is none: a step of a walk goes over several. NULL
+ * when there is no memory for it.
+ */
+static pmd_t *table_for(struct mm_struct *mm, unsigned long address)
+{
+	p4d_t *p4d = p4d_alloc(mm, pgd_offset(mm, address), address);
+	pud_t *pud = p4d ? pud_alloc(mm, p4d, address) : NULL;
+	pmd_t *pmd = pud ? pmd_alloc(mm, pud, address) : NULL;
+
+	return pmd && !pte_alloc(mm, pmd) ? pmd : NULL;
+}
+#endif
 
 /*
  * Has the process have the page at `at` of the shared memory of `vma`, a new one if it has none yet. After
@@ -543,7 +592,7 @@ static enum shared comes_shared(struct vm_area_struct *vma, unsigned long at, st
 	}
 	if (!run->left && !hosted_run_takes_shared(run, (run->to - at) >> PAGE_SHIFT))
 		return SHARED_NONE;
-	pmd = mm_find_pmd(vma->vm_mm, at);
+	pmd = table_for(vma->vm_mm, at);
 	if (!pmd)
 		return SHARED_NONE;
 	/* It is the memory's, or is let go of when another process was there just before. */
@@ -639,8 +688,10 @@ void hosted_walk_wrote(struct mm_struct *mm, unsigned long from, unsigned long t
 	vma = vma_lookup(mm, from);
 	walks = vma && to <= vma->vm_end && can_be_walked(vma) ? walks_of(mm) : NULL;
 	if (walks) {
+		bool behind = !hosted_page_none(mm, from - PAGE_SIZE);
+
 		spin_lock(&walks->lock);
-		step = hosted_walk_step(walk_on(walks, from, to, tails)->walked);
+		step = hosted_walk_step(walk_on(walks, from, to, behind, tails)->walked);
 		spin_unlock(&walks->lock);
 		give_back_both(mm, tails);
 		/* A call that named a range itself brings what it named, and no more. */
@@ -671,8 +722,9 @@ unsigned long hosted_walk_reads(struct vm_area_struct *vma, unsigned long from, 
 	walks = walks_of(mm);
 	if (!walks)
 		return 0;
+	/* None of its pages goes back, so none is missing of a walk. */
 	spin_lock(&walks->lock);
-	step = hosted_walk_step(walk_on(walks, from, to, tails)->walked);
+	step = hosted_walk_step(walk_on(walks, from, to, false, tails)->walked);
 	spin_unlock(&walks->lock);
 	give_back_both(mm, tails);
 	return step > SZ_64K ? min(step, vma->vm_end - to) : 0;
@@ -708,7 +760,12 @@ static void let_go(struct mm_struct *mm)
 
 		spin_lock(&walks->lock);
 		tail = (struct tail){ .from = walk->unused, .to = walk->next };
-		/* What is taken from it is the first that it goes on with. */
+		/*
+		 * It goes on with the first of these that is missing. Which one that is shows as the program comes to
+		 * it (walk_of()): it may have used some, and goes on meanwhile.
+		 */
+		if (walk->next != walk->unused)
+			walk->went = walk->next;
 		walk->next = walk->unused;
 		walk->walked -= min(walk->walked, tail.to - tail.from);
 		spin_unlock(&walks->lock);
@@ -868,8 +925,8 @@ static unsigned long each_process(unsigned long (*act)(struct mm_struct *mm))
 	}
 }
 
-/* Whether the processes in front are to let go too. */
-static bool of_all;
+/* Who is to let go: all processes, those that are not in front, and all if they have enough of it. */
+static bool of_all, of_behind, of_enough;
 
 static unsigned long rests(struct mm_struct *mm)
 {
@@ -886,10 +943,17 @@ static unsigned long lets_go(struct mm_struct *mm)
 
 static void rest(struct work_struct *work)
 {
+	bool all = xchg(&of_all, false), behind = xchg(&of_behind, false);
+	unsigned long unused = each_process(not_known);
+
+	if (xchg(&of_enough, false) && unused >= hosted_shortage_worth())
+		all = true;
+	if (!all && !behind)
+		return;
 	/* New pages are held by the lists of the processors that brought them, and one that is held stays. */
-	if (each_process(not_known))
+	if (unused)
 		lru_add_drain_all();
-	each_process(xchg(&of_all, false) ? lets_go : rests);
+	each_process(all ? lets_go : rests);
 }
 
 static DECLARE_WORK(resting, rest);
@@ -900,12 +964,14 @@ void hosted_walks_rest(struct mm_struct *mm)
 	unsigned int at;
 
 	if (READ_ONCE(mm->context.room_left)) {
+		WRITE_ONCE(of_behind, true);
 		queue_work(system_unbound_wq, &resting);
 		return;
 	}
 	/* Most have nothing to let go of. What is about to come is the next word's. */
 	for (at = 0; walks && at < ARRAY_SIZE(walks->walks); at++) {
 		if (READ_ONCE(walks->walks[at].next) != READ_ONCE(walks->walks[at].unused)) {
+			WRITE_ONCE(of_behind, true);
 			queue_work(system_unbound_wq, &resting);
 			return;
 		}
@@ -915,6 +981,12 @@ void hosted_walks_rest(struct mm_struct *mm)
 void hosted_walks_let_go(void)
 {
 	WRITE_ONCE(of_all, true);
+	queue_work(system_unbound_wq, &resting);
+}
+
+void hosted_walks_shortage(void)
+{
+	WRITE_ONCE(of_enough, true);
 	queue_work(system_unbound_wq, &resting);
 }
 

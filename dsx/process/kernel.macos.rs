@@ -5,9 +5,10 @@
 //! - Descriptors (its first thread's channel, its control, its line of stops, and two sockets)
 //!   are at fixed numbers when it starts ([`start_line`]). Those that come later go over the
 //!   sockets: the files the kernel's changes name over the files' socket, which the process reads
-//!   when it applies them, and the rest (a new thread's channel, the pipes of names or of a
-//!   proxy, a socket that a thread of the process made, behind that thread's place, or one of the
-//!   way that a proxy's request goes, behind that request's number) over the handing socket.
+//!   when it applies them, and the rest (a new thread's channel, or a socket that a thread of the
+//!   process made, behind that thread's place) over the handing socket. Who asks the host for names
+//!   and the ways of proxies for the process ([`crate::answers`]) hands over the socket of each way in
+//!   the same manner ([`Hands`]), behind the number of its request.
 //! - Memory is named by Mach ports. When the process meets the kernel's process it is answered with
 //!   the entry for its own pages and the piece of the pool its queue of changes is in
 //!   ([`dsx_memory::Peer::meet`]). The other pieces are sent to it as they are needed, each before
@@ -18,17 +19,17 @@ mod theirs;
 
 use self::theirs::{Line, Theirs};
 use super::{socket_in, wait_of, Asked, Control, Controls};
+use crate::answers::Answers;
 use crate::child::Child;
 use crate::guests::Handing;
-pub use crate::names::Ends;
 use crate::priority::Level;
 use crate::tie::Tie;
 use crate::Start;
 use dsx_kernel::apart::Done;
-use dsx_kernel::links::{hear, Fetch, Fetched, Hearing, PipeEnd};
+use dsx_kernel::links::{hear, Fetch, Hearing, PipeEnd};
 use dsx_kernel::waits::noted;
 use dsx_memory::{Changes, Peer, Pool, VIEW};
-use dsx_syscall::channel::{Names, Socket};
+use dsx_syscall::channel::Socket;
 use dsx_syscall::{Channel, Reply, Request, Stops};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, VecDeque};
@@ -294,20 +295,21 @@ pub(crate) fn pair() -> Result<(OwnedFd, OwnedFd)> {
 /// not taken what was sent before and there is no room, this does not wait for it:
 /// [`std::io::ErrorKind::WouldBlock`].
 pub(crate) fn send(socket: RawFd, bytes: &[u8], fd: Option<RawFd>) -> Result<()> {
-    send_as(socket, bytes, fd, libc::MSG_DONTWAIT)
+    send_as(socket, bytes, fd.as_slice(), libc::MSG_DONTWAIT)
 }
 
 /// As [`send`], and waits until there is room.
 pub(crate) fn send_all(socket: RawFd, bytes: &[u8], fd: Option<RawFd>) -> Result<()> {
     loop {
-        match send_as(socket, bytes, fd, 0) {
+        match send_as(socket, bytes, fd.as_slice(), 0) {
             Err(broken) if broken.kind() == std::io::ErrorKind::Interrupted => {}
             sent => return sent,
         }
     }
 }
 
-fn send_as(socket: RawFd, bytes: &[u8], fd: Option<RawFd>, flags: libc::c_int) -> Result<()> {
+/// With at most two descriptors.
+fn send_as(socket: RawFd, bytes: &[u8], fds: &[RawFd], flags: libc::c_int) -> Result<()> {
     let mut io = libc::iovec {
         iov_base: bytes.as_ptr().cast_mut().cast(),
         iov_len: bytes.len(),
@@ -317,17 +319,22 @@ fn send_as(socket: RawFd, bytes: &[u8], fd: Option<RawFd>, flags: libc::c_int) -
     let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
     message.msg_iov = &mut io;
     message.msg_iovlen = 1;
-    if let Some(fd) = fd {
+    if !fds.is_empty() {
+        let length = size_of_val(fds) as u32;
         message.msg_control = control.as_mut_ptr().cast();
         // SAFETY: a plain computation.
-        message.msg_controllen = unsafe { libc::CMSG_SPACE(size_of::<RawFd>() as u32) };
-        // SAFETY: the control buffer has room for one header with one descriptor.
+        message.msg_controllen = unsafe { libc::CMSG_SPACE(length) };
+        assert!(message.msg_controllen as usize <= size_of_val(&control));
+        // SAFETY: the control buffer has room for one header with the descriptors.
         unsafe {
             let header = libc::CMSG_FIRSTHDR(&message);
             (*header).cmsg_level = libc::SOL_SOCKET;
             (*header).cmsg_type = libc::SCM_RIGHTS;
-            (*header).cmsg_len = libc::CMSG_LEN(size_of::<RawFd>() as u32);
-            libc::CMSG_DATA(header).cast::<RawFd>().write_unaligned(fd);
+            (*header).cmsg_len = libc::CMSG_LEN(length);
+            for (index, &fd) in fds.iter().enumerate() {
+                let place = libc::CMSG_DATA(header).cast::<RawFd>().add(index);
+                place.write_unaligned(fd);
+            }
         }
     }
     // SAFETY: the message's buffers live for the call.
@@ -357,7 +364,10 @@ pub(crate) fn receive<const N: usize>(
 }
 
 /// As [`receive`], with what the host's call returned and every descriptor that came.
-fn receive_every<const N: usize>(socket: RawFd, now: bool) -> (isize, [u8; N], Vec<OwnedFd>) {
+pub(crate) fn receive_every<const N: usize>(
+    socket: RawFd,
+    now: bool,
+) -> (isize, [u8; N], Vec<OwnedFd>) {
     let mut bytes = [0u8; N];
     let mut io = libc::iovec {
         iov_base: bytes.as_mut_ptr().cast(),
@@ -424,7 +434,7 @@ struct FileNumbers {
 
 /// The sockets that the process hands over, each behind the place of the thread that was asked for
 /// it or the number of a proxy's request. Nothing here waits for the process.
-struct Hands {
+pub(crate) struct Hands {
     line: Arc<Line>,
     asked: Mutex<Asks>,
     /// What nobody wants and the process may still have ([`Hands::leave`]). Whatever is here is let
@@ -470,6 +480,31 @@ enum Hand {
 }
 
 impl Hands {
+    /// Those that `child` hands over the other end of `line`.
+    pub(crate) fn new(line: OwnedFd, child: Arc<Mutex<Child>>) -> Arc<Self> {
+        Self::over(Arc::new(Line::new(line)), child)
+    }
+
+    fn over(line: Arc<Line>, child: Arc<Mutex<Child>>) -> Arc<Self> {
+        Arc::new(Self {
+            line,
+            asked: Mutex::default(),
+            left: Mutex::default(),
+            child,
+        })
+    }
+
+    /// Sends the process `bytes` with `fds`, at most two, over the same line. This does not wait for room.
+    pub(crate) fn give(&self, bytes: &[u8], fds: &[RawFd]) -> Result<()> {
+        send_as(self.line.as_raw_fd(), bytes, fds, libc::MSG_DONTWAIT)
+    }
+
+    /// The process finds the end behind what it was given, and still hands over what it is asked for.
+    pub(crate) fn gives_no_more(&self) {
+        // SAFETY: a plain call on this value's own socket.
+        unsafe { libc::shutdown(self.line.as_raw_fd(), libc::SHUT_WR) };
+    }
+
     /// The thread at `place` is to hand one over.
     fn expect(&self, place: u32) {
         // Two threads that say they are at one place.
@@ -521,7 +556,7 @@ impl Hands {
     }
 
     /// The process is asked for the way of a request.
-    fn wants(self: &Arc<Self>) -> Wanted {
+    pub(crate) fn wants(self: &Arc<Self>) -> Wanted {
         let mut asked = locked(&self.asked);
         // What came for those that nobody wants is let go of no later than here, so what the
         // process sends has room.
@@ -605,14 +640,24 @@ fn no_socket_alone() -> Error {
 }
 
 /// The socket of a request to a proxy. Dropped, it is not wanted, whether it came yet or not.
-struct Wanted {
+pub(crate) struct Wanted {
     hands: Arc<Hands>,
     number: u32,
 }
 
 impl Wanted {
+    /// The number of the request.
+    pub(crate) fn number(&self) -> u32 {
+        self.number
+    }
+
+    /// The process was not asked after all, so nothing comes.
+    pub(crate) fn never_asked(self) {
+        locked(&self.hands.asked).ways.remove(&self.number);
+    }
+
     /// The process says that it handed over the socket it calls `number`.
-    fn came(&self, number: usize) -> Result<()> {
+    pub(crate) fn came(&self, number: usize) -> Result<()> {
         let mut asked = locked(&self.hands.asked);
         self.hands.take_in(&mut asked);
         let came = matches!(asked.ways.get(&self.number), Some(Hand::Came(Some(_))));
@@ -624,7 +669,7 @@ impl Wanted {
     }
 
     /// The descriptor, once the process says that it let go of its own.
-    fn alone(self) -> Result<OwnedFd> {
+    pub(crate) fn alone(self) -> Result<OwnedFd> {
         let came = locked(&self.hands.asked).ways.remove(&self.number);
         let shared = match came {
             Some(Hand::Came(Some(socket))) => match socket.alone() {
@@ -670,8 +715,20 @@ fn hear_bell(bell: OwnedFd, asked: &Asked) -> Result<Hearing> {
     })
 }
 
+/// Starts `program` with `arguments` as [`Child::start`] does, while no descriptor of another process's is
+/// on its way here.
+pub(crate) fn start_child(
+    program: &Path,
+    arguments: &[&str],
+    input: RawFd,
+    handed: &[RawFd],
+) -> Result<Child> {
+    let _starting = theirs::starting();
+    Child::start(program, arguments, input, handed)
+}
+
 /// Has no call of `fd` wait.
-fn at_once(fd: &OwnedFd) -> Result<()> {
+pub(crate) fn at_once(fd: &OwnedFd) -> Result<()> {
     // SAFETY: an open descriptor of the caller's.
     unsafe {
         let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
@@ -704,6 +761,8 @@ pub struct Guest {
     _tie: Tie,
     control: Controls,
     stops: Stops,
+    /// Who asks the host for names and the ways of proxies for the process.
+    answers: Answers,
     watch: Watch,
 }
 
@@ -758,10 +817,7 @@ impl Guest {
             bell_theirs.as_raw_fd(),
         ];
         let (input, input_theirs) = pair()?;
-        let mut child = {
-            let _starting = theirs::starting();
-            Child::start(program, input_theirs.as_raw_fd(), handed)?
-        };
+        let mut child = start_child(program, &[], input_theirs.as_raw_fd(), &handed)?;
         drop((files_theirs, hand_theirs, bell_theirs, input_theirs));
         let queue_piece = changes_at - changes_at % VIEW;
         let started = Tie::of(&child).and_then(|tie| {
@@ -786,12 +842,10 @@ impl Guest {
         };
         let pid = child.id();
         let watch = Watch::start(child, &[&channel, &control], asked)?;
-        let hands = Arc::new(Hands {
-            line: hand_socket.clone(),
-            asked: Mutex::default(),
-            child: watch.child().clone(),
-            left: Mutex::default(),
-        });
+        let hands = Hands::over(hand_socket.clone(), watch.child().clone());
+        // Nobody answers for a process that ended, whoever has this one still.
+        let answers = Answers::new(program.to_path_buf());
+        watch.keep(answers.end_with());
         // What the process left on them is let go of once it ended ([`Line`]).
         watch.keep(Box::new((files_socket.clone(), hands.clone())));
         Ok(Self {
@@ -809,6 +863,7 @@ impl Guest {
             _tie: tie,
             control: Controls::new(control, watch.child().clone()),
             stops,
+            answers,
             watch,
         })
     }
@@ -925,45 +980,9 @@ impl Guest {
         Ok(())
     }
 
-    /// Has the process answer names, and returns the kernel's end of the pipe they go over.
-    pub fn names(&self, datagrams: bool) -> Result<Ends> {
-        let (ours, theirs) = crate::names::pair()?;
-        let asked = Reply::Names(Names { pipe: 0, datagrams });
-        if !self.hand_and_ask(&theirs.numbers(), asked) {
-            return Err(std::io::ErrorKind::BrokenPipe.into());
-        }
-        Ok(ours)
-    }
-
-    /// Has the process find the way for a request to a proxy, and returns the kernel's end of the
-    /// pipe it goes over, and what has the socket found be the kernel's alone.
-    pub fn proxy(&self) -> Result<(PipeEnd, Fetch)> {
-        let (ours, theirs) = crate::names::pair()?;
-        let wanted = self.hands.wants();
-        if !self.hand_and_ask(&theirs.numbers(), Reply::Proxy(wanted.number as usize)) {
-            return Err(std::io::ErrorKind::BrokenPipe.into());
-        }
-        let fetch = Box::new(move |socket| {
-            wanted.came(socket)?;
-            Ok(Fetched::Shared(Box::new(move || {
-                Ok(wanted.alone()?.into_raw_fd() as usize)
-            })))
-        });
-        Ok((end_of(ours), fetch))
-    }
-
     /// Waits for the process to end and returns how it ended.
     pub fn wait(self) -> Result<ExitStatus> {
         self.watch.wait()
-    }
-}
-
-/// `ends`, for the guest's connections, which close them.
-fn end_of(ends: Ends) -> PipeEnd {
-    let (reads, writes) = ends.into_parts();
-    PipeEnd {
-        reads: reads.into_raw_fd() as usize,
-        writes: Some(writes.into_raw_fd() as usize),
     }
 }
 
@@ -981,6 +1000,20 @@ impl crate::guests::Process for Guest {
     fn thread(&self) -> Result<Arc<Channel>> {
         Guest::thread(self)
     }
+
+    // The host's thread would keep its processor for as long as it waits: here a processor belongs to the
+    // thread that made it, and one is made before a thread says that it is there.
+    fn waits_on(&self, _thread: &Arc<Channel>) -> bool {
+        false
+    }
+
+    fn waiting(&self) -> Option<(Arc<Channel>, u32)> {
+        None
+    }
+
+    fn makes_next(self: Arc<Self>) {}
+
+    fn none_waits(&self) {}
 
     fn settle(&self) -> bool {
         Guest::settle(self)
@@ -1031,6 +1064,7 @@ impl crate::guests::Process for Guest {
     }
 
     fn give_level(&self, level: Level) -> Result<()> {
+        self.answers.give_level(level);
         self.watch
             .while_there(|pid| crate::priority::give(pid, level))
     }
@@ -1133,11 +1167,11 @@ impl crate::guests::Process for Guest {
     }
 
     fn names(&self, datagrams: bool) -> Result<PipeEnd> {
-        Guest::names(self, datagrams).map(end_of)
+        self.answers.names(datagrams)
     }
 
     fn proxy(self: Arc<Self>) -> Result<(PipeEnd, Fetch)> {
-        Guest::proxy(&self)
+        self.answers.proxy()
     }
 }
 

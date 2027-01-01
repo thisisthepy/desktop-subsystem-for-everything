@@ -12,7 +12,11 @@ mkdir -p "$2"
 pictures="$(cd "$2" && pwd)"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-printf '#!/bin/sh\ncat "%s"\ncat >/dev/null\n' "$here/two.json" > "$folder/dsl"
+# A system of the computer's own kind is a sandbox: on Linux DSL says so of each of its systems.
+sandbox=false
+if [ "$(uname)" = Linux ]; then sandbox=true; fi
+sed "s/\"sandbox\":false/\"sandbox\":$sandbox/g" "$here/two.json" > "$folder/two.json"
+printf '#!/bin/sh\ncat "%s"\ncat >/dev/null\n' "$folder/two.json" > "$folder/dsl"
 chmod +x "$folder/dsl"
 
 if [ "$(uname)" = Darwin ]; then

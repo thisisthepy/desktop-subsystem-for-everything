@@ -1,0 +1,114 @@
+diff --git a/guest/OpenglSystemCommon/HvSocketStream.cpp b/guest/OpenglSystemCommon/HvSocketStream.cpp
+index 91a05b0..f266a94 100644
+--- a/guest/OpenglSystemCommon/HvSocketStream.cpp
++++ b/guest/OpenglSystemCommon/HvSocketStream.cpp
+@@ -7,6 +7,7 @@
+ #include <cerrno>
+ #include <cstdlib>
+ #include <cstring>
++#include <poll.h>
+ #include <sys/socket.h>
+ #include <linux/vm_sockets.h>
+ #include <unistd.h>
+@@ -66,6 +67,14 @@ uint64_t HvSocketStream::processPipeInit() {
+     return process_uid;
+ }
+ 
++bool HvSocketStream::ended() {
++    if (!connected()) {
++        return true;
++    }
++    pollfd state = {fd_, POLLRDHUP, 0};
++    return poll(&state, 1, 0) > 0;
++}
++
+ void* HvSocketStream::allocBuffer(size_t minimum_size) {
+     const size_t requested = minimum_size > buffer_size_ ? minimum_size : buffer_size_;
+     auto* replacement = static_cast<unsigned char*>(realloc(buffer_, requested));
+diff --git a/guest/OpenglSystemCommon/HvSocketStream.h b/guest/OpenglSystemCommon/HvSocketStream.h
+index 25d6be1..96b9081 100644
+--- a/guest/OpenglSystemCommon/HvSocketStream.h
++++ b/guest/OpenglSystemCommon/HvSocketStream.h
+@@ -19,6 +19,7 @@ public:
+ 
+     int connect(const char* service_name = nullptr);
+     uint64_t processPipeInit();
++    bool ended() override;
+     void* allocBuffer(size_t minimum_size);
+     int commitBuffer(size_t size);
+     const unsigned char* readFully(void* buffer, size_t size);
+diff --git a/guest/renderControl_enc/GfxStreamRenderControl.cpp b/guest/renderControl_enc/GfxStreamRenderControl.cpp
+index 017b500..3d7d820 100644
+--- a/guest/renderControl_enc/GfxStreamRenderControl.cpp
++++ b/guest/renderControl_enc/GfxStreamRenderControl.cpp
+@@ -5,9 +5,11 @@
+ 
+ #include "GfxStreamRenderControl.h"
+ 
++#include <cerrno>
+ #include <mutex>
+ 
+ #include "GfxStreamRenderControlConnection.h"
++#include "dsx_lost_stream.h"
+ 
+ #if defined(__ANDROID__)
+ #include "android-base/file.h"
+@@ -96,12 +98,33 @@ void renderControlResetProcess(void (*beginNew)()) {
+     beginNew();
+ }
+ 
++bool renderControlProcessEnded() {
++    std::lock_guard<std::mutex> lock(sNeedInitMutex);
++    return sProcessStream && sProcessStream->ended();
++}
++
++// Whether a renderer that runs now knows this process: its process pipe is open. When it is
++// not, the generation is over: the process starts over at its next instance-level call.
++static bool processRegistered(GfxStreamConnectionManager* mgr) {
++    {
++        std::lock_guard<std::mutex> lock(sNeedInitMutex);
++        if (sProcessStream && !sProcessStream->ended()) {
++            return true;
++        }
++    }
++    dsx::StreamGenerations::streamLost(mgr->generation());
++    return false;
++}
++
+ int32_t renderControlInit(GfxStreamConnectionManager* mgr, void* vkInfo) {
+     ExtendedRCEncoderContext* rcEnc =
+         (ExtendedRCEncoderContext*)mgr->getEncoder(GFXSTREAM_CONNECTION_RENDER_CONTROL);
+ 
+     if (!rcEnc) {
+         uint64_t puid = getPuid(mgr);
++        if (!processRegistered(mgr)) {
++            return -ENOTCONN;
++        }
+         auto stream = mgr->getStream();
+ 
+         auto rcConnection = std::make_unique<GfxStreamRenderControlConnection>(stream);
+@@ -138,6 +161,12 @@ int32_t renderControlInit(GfxStreamConnectionManager* mgr, void* vkInfo) {
+         rcEnc->queryAndSetVulkanAuxCommandBufferMemory();
+         rcEnc->queryVersion();
+ 
++        // The connection may have waited for the next renderer, which gives the numbers of the
++        // last one's processes to others. This one has answered, so if the process pipe is
++        // still open, it is this renderer's.
++        if (!processRegistered(mgr)) {
++            return -ENOTCONN;
++        }
+         rcEnc->rcSetPuid(rcEnc, puid);
+ 
+         static constexpr const char kRcMetadataKeyProcessName[] = "process_name";
+diff --git a/guest/renderControl_enc/GfxStreamRenderControl.h b/guest/renderControl_enc/GfxStreamRenderControl.h
+index 0899885..5e7c6ea 100644
+--- a/guest/renderControl_enc/GfxStreamRenderControl.h
++++ b/guest/renderControl_enc/GfxStreamRenderControl.h
+@@ -20,4 +20,7 @@ int32_t renderControlInit(GfxStreamConnectionManager* mgr, void* vkInfo);
+ // any connection can register: what belongs to the old registration ends in it.
+ void renderControlResetProcess(void (*beginNew)());
+ 
++// Whether the process had registered with a host renderer that has ended since.
++bool renderControlProcessEnded();
++
+ #endif

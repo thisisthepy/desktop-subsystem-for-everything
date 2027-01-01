@@ -3,9 +3,11 @@
 
 use super::{Trapped, Waiting};
 use crate::channel::{Call, Frame, Request};
+use crate::extended::Layout;
 use crate::own_call::own;
 use crate::pass::{Processor, MARKED};
 use std::arch::{asm, global_asm};
+use std::sync::OnceLock;
 
 /// The processor whose calls the trap takes.
 pub(super) const THIS: Processor = Processor::X86_64;
@@ -319,15 +321,16 @@ pub(super) fn extended(it: &Waiting, _length: Option<u16>) -> Option<(Vec<u8>, u
 
 /// Gives a thread that waits the extended state `state` ([`Waiting::set_extended`]), but for the
 /// bytes that tell the host's kernel how to read it back.
+///
+/// `state` may be a program's word, from its own signal's frame. The host's kernel gives it to the
+/// processor as the thread goes back to its code, and what the processor refuses there the host
+/// answers, not the guest's kernel. So it is refused here, where the guest's kernel hears of it.
 pub(super) fn set_extended(it: &Waiting, state: &[u8], _length: Option<u16>) -> bool {
-    extended_area(it).is_some_and(|(area, mut now, _)| {
-        if !(FXSAVE_LEN..=now.len()).contains(&state.len()) {
-            return false;
-        }
-        now.truncate(state.len());
-        now[..SW_BYTES].copy_from_slice(&state[..SW_BYTES]);
-        now[FXSAVE_LEN..].copy_from_slice(&state[FXSAVE_LEN..]);
-        it.write(area, &now)
+    // The processor does not change, and in a virtual machine each question about it leaves that.
+    static LAYOUT: OnceLock<Layout> = OnceLock::new();
+    let layout = LAYOUT.get_or_init(Layout::of_this_processor);
+    extended_area(it).is_some_and(|(area, mut now, features)| {
+        layout.into_frame(state, features, &mut now) && it.write(area, &now[..state.len()])
     })
 }
 
@@ -437,9 +440,11 @@ impl Trapped<'_> {
     /// # Safety
     ///
     /// `info` is the handler's own.
-    pub(super) unsafe fn fault(&self, _signal: i32, info: *const libc::siginfo_t) -> Request {
+    pub(super) unsafe fn fault(&self, signal: i32, info: *const libc::siginfo_t) -> Request {
         let gregs = &self.context.uc_mcontext.gregs;
-        let vector = gregs[libc::REG_TRAPNO as usize] as u64;
+        // SAFETY: the caller's contract; every siginfo has its code.
+        let code = unsafe { (*info).si_code };
+        let vector = raised(signal, code, gregs[libc::REG_TRAPNO as usize] as u64);
         let error = gregs[libc::REG_ERR as usize] as u64;
         match vector {
             PAGE_FAULT => Request::Memory {
@@ -449,8 +454,7 @@ impl Trapped<'_> {
             },
             // The signal says whether it was a step or a breakpoint, and not which one: the
             // kernel's process, which gave the thread its breakpoints, asks the host.
-            // SAFETY: the caller's contract; every siginfo has its code.
-            DEBUG if unsafe { (*info).si_code } == TRAP_HWBKPT => Request::Debug { status: 0 },
+            DEBUG if code == TRAP_HWBKPT => Request::Debug { status: 0 },
             DEBUG => Request::Debug {
                 status: DR6_SINGLE_STEP,
             },
@@ -459,6 +463,21 @@ impl Trapped<'_> {
             },
         }
     }
+}
+
+/// The exception that raised `signal` with `code`, whose frame names `vector`.
+///
+/// The host's kernel also raises SIGSEGV by itself, for a frame of its own that it cannot take back.
+/// The thread had no exception then, and the frame names its last one: a page fault, mostly, whose page
+/// is there by now, so the guest's kernel would have the thread go on. It hears of a general protection
+/// fault instead, which ends the program or runs its handler.
+fn raised(signal: i32, code: i32, vector: u64) -> u64 {
+    /// Overflow, bounds, a wrong task segment and general protection: the exceptions that raise it too.
+    const ALSO: [u64; 4] = [4, 5, 10, GENERAL_PROTECTION as u64];
+    if signal == libc::SIGSEGV && code == libc::SI_KERNEL && !ALSO.contains(&vector) {
+        return u64::from(GENERAL_PROTECTION);
+    }
+    vector
 }
 
 /// The processor's exception numbers that a fault's frame names (`REG_TRAPNO`), which the
@@ -482,5 +501,19 @@ mod tests {
         assert_eq!(R.len() + 2, crate::x86_64::FRAME.len());
         assert_eq!(R[crate::x86_64::FRAME_RIP], libc::REG_RIP);
         assert_eq!(R[crate::x86_64::FRAME_RFLAGS], libc::REG_EFL);
+    }
+
+    #[test]
+    fn x_fr33_a_segfault_of_the_hosts_own_is_not_told_as_the_threads_last_page_fault() {
+        let general = u64::from(GENERAL_PROTECTION);
+        for last in [0, DEBUG, 6, PAGE_FAULT, 16, general] {
+            assert_eq!(raised(libc::SIGSEGV, libc::SI_KERNEL, last), general);
+        }
+        // What the processor raised is told as it was: SEGV_MAPERR, SEGV_ACCERR, and an overflow.
+        assert_eq!(raised(libc::SIGSEGV, 1, PAGE_FAULT), PAGE_FAULT);
+        assert_eq!(raised(libc::SIGSEGV, 2, PAGE_FAULT), PAGE_FAULT);
+        assert_eq!(raised(libc::SIGSEGV, libc::SI_KERNEL, 4), 4);
+        assert_eq!(raised(libc::SIGBUS, 2, PAGE_FAULT), PAGE_FAULT);
+        assert_eq!(raised(libc::SIGTRAP, libc::SI_KERNEL, 3), 3);
     }
 }

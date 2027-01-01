@@ -7,9 +7,16 @@
 // so the service, the window manager and the other programs link none of the renderer.
 
 /// Gives the renderer's link arguments to the program `program` (the subsystem's renderer
-/// program, by its binary's name) and the integration tests; returns whether the `gfxstream`
-/// feature asked for them.
+/// program, by its binary's name) with its own unit tests, and to the integration tests; returns
+/// whether the `gfxstream` feature asked for them.
+#[allow(dead_code)]
 fn link_renderer(program: &str) -> bool {
+    link_renderer_into(program, true)
+}
+
+/// [`link_renderer`], for a crate that says whether it has integration tests (`tests`): Cargo refuses
+/// arguments for tests that are not there. The program's own unit tests are linked in either case.
+fn link_renderer_into(program: &str, tests: bool) -> bool {
     /// What dsx-gfx-sys puts between the arguments.
     const SEPARATOR: char = '\u{9}';
     if std::env::var_os("CARGO_FEATURE_GFXSTREAM").is_none() {
@@ -23,7 +30,9 @@ fn link_renderer(program: &str) -> bool {
     }
     for arg in args.split(SEPARATOR).filter(|arg| !arg.is_empty()) {
         println!("cargo:rustc-link-arg-bin={program}={arg}");
-        println!("cargo:rustc-link-arg-tests={arg}");
+        if tests {
+            println!("cargo:rustc-link-arg-tests={arg}");
+        }
     }
     if let Ok(target) = std::env::var("DEP_DSX_GFX_BACKEND_MACOS_DEPLOYMENT_TARGET") {
         // rustc links for MACOSX_DEPLOYMENT_TARGET, or its own older default without it: the

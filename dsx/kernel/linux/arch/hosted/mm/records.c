@@ -111,6 +111,7 @@
 #include <linux/vmstat.h>
 #include <trace/events/kmem.h>
 
+#include <asm/aside.h>
 #include <asm/host.h>
 #include <asm/records.h>
 #include <asm/refused.h>
@@ -587,7 +588,7 @@ long hosted_records_give_back(struct page *page, unsigned int order)
 		return 0;
 	}
 	if (!there) {
-		if (!hosted_host->kernel_free(from, end - from))
+		if (!hosted_aside_one(HOSTED_ASIDE_KERNEL_FREE, from, end - from))
 			return 0;
 		return (end - from) >> PAGE_SHIFT;
 	}
@@ -595,13 +596,13 @@ long hosted_records_give_back(struct page *page, unsigned int order)
 	end = (end - (unsigned long)vmemmap) >> PAGE_SHIFT;
 	if (goes_later(order)) {
 		/* All of them are there, since the page block they are in was split. */
-		if (!hosted_host->kernel_apart(address_of(at), (end - at) << PAGE_SHIFT))
+		if (!hosted_aside_one(HOSTED_ASIDE_KERNEL_APART, address_of(at), (end - at) << PAGE_SHIFT))
 			return 0;
 		return end - at;
 	}
 	for (at = find_next_bit(there, end, at); at < end; at = find_next_bit(there, end, stop)) {
 		stop = find_next_zero_bit(there, end, at);
-		if (hosted_host->kernel_free(address_of(at), (stop - at) << PAGE_SHIFT))
+		if (hosted_aside_one(HOSTED_ASIDE_KERNEL_FREE, address_of(at), (stop - at) << PAGE_SHIFT))
 			given += stop - at;
 	}
 	return given;

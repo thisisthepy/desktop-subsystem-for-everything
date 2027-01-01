@@ -123,9 +123,19 @@ jobs:
           Invoke-Dsl shell --cd '~' '--' sh -c 'echo kept > note && sync && pwd'
           Get-DslProcesses | Format-Table ProcessId, Name, WorkingSetSize
 
-      - name: l_fr6_the_terminal_has_a_profile_for_the_distribution
+      # The second one is never started, so it is no more than what an import asks for.
+      - name: l_fr6_the_terminal_has_a_profile_for_each_distribution_until_it_is_removed
         run: |
           . .github/scripts/installer/installed.ps1
+          Update-Path
+          Assert-TerminalProfiles $env:USERPROFILE 1
+          New-Item -ItemType Directory .scratch/small/sbin | Out-Null
+          foreach ($name in 'init', 'mke2fs') { Set-Content ".scratch/small/sbin/$name" 'not a program' }
+          tar.exe -cf .scratch/small.tar -C .scratch/small sbin
+          if ($LASTEXITCODE -ne 0) { throw "tar gave $LASTEXITCODE" }
+          Invoke-Dsl import second .scratch/small.tar
+          Assert-TerminalProfiles $env:USERPROFILE 2
+          Invoke-Dsl remove second
           Assert-TerminalProfiles $env:USERPROFILE 1
 
       - name: x_fr11_an_ordinary_user_has_a_distribution_of_their_own
@@ -276,6 +286,12 @@ jobs:
           Save-SetupScreen "$PWD\screens\light-installed.png"
           Invoke-SetupButton DoneButton
           Wait-SetupExit $setup | Out-Null
+          # Setup's screens end with the settings app. The runner is an administrator, so the shell opened it.
+          for ($try = 0; -not ($app = Get-Process DsxSettings -ErrorAction SilentlyContinue); $try++) {
+            if ($try -eq 60) { throw 'setup did not open the settings app' }
+            Start-Sleep -Seconds 1
+          }
+          $app | Stop-Process -Force
           Update-Path
           # The distribution of before the removal is there again.
           if ((Invoke-Dsl shell --cd '~' '--' cat note) -notcontains 'kept') { throw 'the distribution of before the removal is not there' }
@@ -519,7 +535,10 @@ jobs:
       - name: l_fr2_the_first_user_adds_ubuntu_and_opens_a_shell
         run: |
           . .github/scripts/installer/installed.sh
+          # As a user of Konsole has it.
+          mkdir -p "$HOME/.local/share/konsole"
           dsl install
+          check_terminal 1
           dsl shell -- cat /etc/os-release
           dsl shell --cd '~' -- sh -c 'echo kept > note && sync && pwd'
           processes
@@ -569,6 +588,7 @@ jobs:
           test ! -e /var/run/dsl-updating || fail "the removal left its own mark"
           files > after.txt
           diff before.txt after.txt || fail "the removal left files"
+          check_terminal 0
           first="$(ls "$HOME/$state/distros")"
           check_home "$HOME" "$first"
           check_home /home/dsl-second "$DISTRIBUTION"
@@ -590,7 +610,7 @@ jobs:
             dsl install --image /test/next/image '"$DISTRIBUTION"'
             cp -r /test/next /tmp/dsl-update
             dsl update
-            dsl --version | grep -Fx "DSL $(sed "s/.*\"version\":\"\([^\"]*\)\".*/\1/" /tmp/dsl-update/program-prerelease-linux-x64-rpm.json)"
+            dsl --version | grep -Fx "DSL $(. /test/.github/scripts/installer/installed.sh && listed_version /tmp/dsl-update)"
             test ! -e /var/run/dsl-updating
             dsl list | grep "^\* '"$DISTRIBUTION"'"
             dnf remove -y desktop-subsystem-for-linux
@@ -677,7 +697,16 @@ jobs:
           else sudo apt-get install -y -q --no-install-recommends ./now/*.deb; fi
           check_rights
           dsl list
+          [ "$RUNNER_OS" = macOS ] || mkdir -p "$HOME/.local/share/konsole"
           dsl install --image image/image "$DISTRIBUTION"
+          check_terminal 1
+          mkdir -p small/sbin
+          touch small/sbin/init small/sbin/mke2fs
+          tar -cf small.tar -C small sbin
+          dsl import second small.tar
+          check_terminal 2
+          dsl remove second
+          check_terminal 1
           check_offered next
           at_a_terminal dsl update
           updated next
@@ -707,6 +736,7 @@ jobs:
           [ -z "$(processes)" ] || fail "still running: $(processes)"
           files > after.txt
           diff before.txt after.txt || fail "the removal left files"
+          check_terminal 0
           check_home "$HOME" "$DISTRIBUTION"
 
   linux-dsg:

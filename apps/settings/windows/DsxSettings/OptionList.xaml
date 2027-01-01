@@ -1,0 +1,36 @@
+<UserControl
+    x:Class="Dsx.Settings.OptionList"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+    xmlns:l="clr-namespace:Dsx.Settings"
+    x:Name="Own">
+    <!-- Settings of a system, each a switch or a text to type. -->
+    <l:RowList ItemsSource="{Binding Rows, ElementName=Own}">
+        <l:RowList.ItemTemplate>
+            <DataTemplate>
+                <ui:CardControl>
+                    <ui:CardControl.Header>
+                        <StackPanel>
+                            <TextBlock l:Words.Text="{Binding Title, Mode=OneWay}" Style="{StaticResource CardTitle}" />
+                            <TextBlock Text="{l:Text User_None}" Style="{StaticResource CardDescription}"
+                                       Visibility="{Binding NeedsUser, Mode=OneWay, Converter={StaticResource Visible}}" />
+                        </StackPanel>
+                    </ui:CardControl.Header>
+                    <StackPanel Style="{StaticResource CardControls}">
+                        <ui:Button Content="{l:Text User_SetUp}" Click="OnUserSetUp" Margin="0,0,8,0"
+                                   Visibility="{Binding NeedsUser, Mode=OneWay, Converter={StaticResource Visible}}"
+                                   AutomationProperties.Name="{Binding SetUpName}" />
+                        <ui:TextBox Width="220" ClearButtonEnabled="False" Text="{Binding Text, Mode=OneWay}"
+                                    Visibility="{Binding IsText, Converter={StaticResource Visible}}"
+                                    LostKeyboardFocus="OnOptionLeft" KeyDown="OnOptionKey"
+                                    AutomationProperties.Name="{Binding Title}" />
+                        <l:SettingSwitch IsChecked="{Binding IsOn, Mode=OneWay}" Click="OnOptionSwitched"
+                                         Visibility="{Binding IsSwitch, Converter={StaticResource Visible}}"
+                                         AutomationProperties.Name="{Binding Title}" />
+                    </StackPanel>
+                </ui:CardControl>
+            </DataTemplate>
+        </l:RowList.ItemTemplate>
+    </l:RowList>
+</UserControl>

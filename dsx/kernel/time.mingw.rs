@@ -122,6 +122,11 @@ impl Alarm {
         unsafe { SetEvent(self.asked.0) };
     }
 
+    /// The handle of what rings it, in this process.
+    pub(super) fn number(&self) -> Option<usize> {
+        Some(self.asked.0 as usize)
+    }
+
     /// Lets go of `held`, sleeps until `until` (with none, for good) or until [`ring`], and
     /// takes `lock` again. It may also return earlier; the caller looks at the time again.
     ///

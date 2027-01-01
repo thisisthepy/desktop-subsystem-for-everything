@@ -11,8 +11,11 @@ const TWO: &str = r#"{"version":"0.1.0","unreachable":false,"instances":[
              {"name":"boot-command","switch":false,"value":"date","chosen":true},
              {"name":"hosts-file","switch":true,"value":"on","chosen":false}],
   "shares":[{"name":"drives","on":false},{"name":"Documents","on":true}],"folders":["/srv/work"],
+  "disks":[{"disk":"/dev/sdb","name":"sda","places":["/media/sdbp1"]},{"disk":"/srv/a disk.img","name":"sdb","places":[]}],
   "ports":[{"port":3000,"program":"node","listening":true,"open":true,"host_port":3000,"taken":false,"changeable":true},
            {"port":8000,"udp":true,"program":"","listening":false,"open":false,"host_port":9000,"taken":true,"changeable":true}],
+  "desktops":[{"id":"zorin-18-core","name":"Zorin OS 18 Core","recommended":true,"added":true,"keeps_programs":false,"state":"stopped","problem":""},
+   {"id":"gnome","name":"GNOME","recommended":false,"added":false,"keeps_programs":true,"state":"","problem":""}],
   "features":{"always":2097152,"shared":4096,"options":[{"name":"unused-features","switch":true,"value":"on"},{"name":"days-once","switch":false,"value":"7"}],
    "features":[{"name":"bash","state":"always","chosen":false,"size":0,"frees":0,"comes":0,"last_used":null},
    {"name":"less","state":"as used","chosen":false,"size":65536,"frees":65536,"comes":131072,"last_used":"2026-12-27"},
@@ -28,6 +31,15 @@ fn two() -> (Instance, Instance, Texts) {
 }
 
 #[test]
+fn l_fr16_a_disk_is_shown_where_it_is_and_taken_away_by_its_name() {
+    let (ubuntu, zorin, _) = two();
+    let places: Vec<String> = ubuntu.disks.iter().map(|disk| disk.place()).collect();
+    assert_eq!(places, ["/media/sdbp1", "/dev/sdb"]);
+    assert_eq!(ubuntu.disks[1].detach(), ["unmount", "/srv/a disk.img"]);
+    assert!(zorin.disks.is_empty());
+}
+
+#[test]
 fn x_fr20_two_distributions_are_two_entries_with_values_of_their_own() {
     let (ubuntu, zorin, texts) = two();
     assert_eq!(ubuntu.state_text(&texts), "Running");
@@ -35,6 +47,31 @@ fn x_fr20_two_distributions_are_two_entries_with_values_of_their_own() {
     assert_eq!(ubuntu.ports.len(), 2);
     assert!(zorin.ports.is_empty());
     assert!(Report::parse("no report").is_none());
+}
+
+#[test]
+fn x_fr39_a_desktop_is_under_its_distribution_and_says_whose_programs_it_has() {
+    let (ubuntu, zorin, texts) = two();
+    assert!(zorin.desktops.is_empty());
+    let [apart, same] = &ubuntu.desktops[..] else {
+        panic!("{:?}", ubuntu.desktops);
+    };
+    assert!(apart
+        .text(&texts)
+        .starts_with("Stopped\nIt has its own files."));
+    assert!(apart.deletes_files() && !same.deletes_files());
+    let stay = "The programs you installed in this distribution stay available.";
+    assert_eq!(same.text(&texts), stay);
+    let mut other = apart.clone();
+    (other.added, other.state) = (false, String::new());
+    assert!(other.text(&texts).starts_with("Recommended\n"));
+    let id = "ubuntu-24.04";
+    assert_eq!(
+        ubuntu.desktop("gnome", true),
+        ["desktop", id, "add", "gnome"]
+    );
+    let removed = ubuntu.desktop("zorin-18-core", false);
+    assert_eq!(removed, ["desktop", id, "remove", "zorin-18-core"]);
 }
 
 #[test]
@@ -209,6 +246,17 @@ fn l_fr17_the_app_checks_and_updates_only_when_it_is_asked() {
     stopped.told(&report);
     assert_eq!(stopped.button(&texts), "Update");
     assert_eq!(stopped.press().unwrap(), ["update"]);
+    // Another user's distributions run, which only the program knows.
+    let mut others = Update::default();
+    others.told(&report);
+    others.press();
+    others.done(Ok(
+        r#"{"version":"0.1.0","newer":"0.2.0","stops":true}"#.to_owned()
+    ));
+    others.told(&report);
+    assert!(others.text(&texts).contains("shuts down"));
+    assert_eq!(others.button(&texts), "Shut down and update");
+    assert_eq!(others.press().unwrap(), ["update", "--stop"]);
     assert_eq!(update.press().unwrap(), ["update", "--stop"]);
     update.done(Err("no approval".to_owned()));
     assert_eq!(

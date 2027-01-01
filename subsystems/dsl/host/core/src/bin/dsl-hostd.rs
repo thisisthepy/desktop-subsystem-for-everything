@@ -1,57 +1,51 @@
-//! `dsl-hostd`: DSL's host service. It starts the one kernel process with every installed
-//! distribution and DSL's parts, answers DSL's other programs, and ends with the guest: nothing
-//! of DSL is in the computer's memory while no distribution runs. Nothing here waits on a timer.
+//! `dsl-hostd`: DSL's host service. It starts a kernel process for each distribution that runs, with
+//! DSL's parts, answers DSL's other programs, and ends with the last kernel: nothing of DSL is in the
+//! computer's memory while no distribution runs. Nothing here waits on a timer.
 //!
 //! `dsl-hostd [--state <folder>] [--start <id>] [--report] [--tell <place>]`. `dsl-kernel`, DSL's kernel
 //! and the guest's first files are beside this program. `--tell <place> --export <id>` starts no
 //! distribution: that one's tarball goes to `<place>` after the word that the service is there.
 //!
 //! The host starts it with `--tell` for the program that needs DSL
-//! (`dsl_host_core::starting::ensure`). It then has no terminal: what it and the guest say goes
+//! (`dsl_host_core::starting::ensure`). It then has no terminal: what it and the guests say goes
 //! to `dsl.log` of its state, and it runs until DSL is stopped, every distribution shut down or
 //! the user signs out. Without `--tell` the end of its input stops DSL, as the end of the test
 //! that started it does.
 //!
-//! `--start` names the distribution that starts with the guest, and without it that is the default
+//! `--start` names the distribution that starts first, and without it that is the default
 //! one. The others start when something needs them, and each ends by itself (`dsl_host_core::power`).
 //!
 //! `--state` names another folder than the user's own for DSL's state, and with `--report` the
-//! guest says on its console what runs in each distribution once it is up: both are for tests.
+//! guests say on their consoles what runs in each distribution once it is up: both are for tests.
 //!
 //! `dsl-hostd [--state <folder>] --leave` starts nothing: a package that removes DSL runs it as
 //! each user, for what DSL made outside the distributions to go (`dsl_host_core::leaving`).
 
-use std::io::{BufRead, BufReader, Read};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{ChildStderr, Command, ExitCode, Stdio};
+use std::process::ExitCode;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
 use dsl_host_core::channels::{self, Caller};
-use dsl_host_core::control::Control;
-use dsl_host_core::held::{self, Held};
-use dsl_host_core::integration::opener;
-use dsl_host_core::kernel::{self, Start};
+use dsl_host_core::kernels::Kernels;
 use dsl_host_core::looking::Looking;
-use dsl_host_core::orders::Kernel;
 use dsl_host_core::parts::{self, Running};
 use dsl_host_core::ports::Ports;
 use dsl_host_core::power::Power;
+use dsl_host_core::processes::{Common, Processes};
 use dsl_host_core::session::{why_ended, Session};
 use dsl_host_core::shells::Shells;
 use dsl_host_core::starting::{self, Starter};
 use dsl_host_core::{
-    choosing, install, layout, leaving, limit, log, places, running, service, session_end,
-    terminal_profiles, update,
+    choosing, idle, install, layout, leaving, limit, log, places, running, service, session_end,
+    ssh, system_pieces, terminal_profiles, update,
 };
-use dsl_host_core::{features_heard, system_pieces};
 use dsx_api::answers::{Answers, Owed};
 use dsx_files::file_write::replace_in_new_folder;
+use dsx_hal::proxied;
 use dsx_memory::host_facts::HostFacts;
-use dsx_process::admissions::Admissions;
-use dsx_process::ending::starts_again;
 use dsx_process::link_listener::Carries;
-use dsx_process::session::SessionState;
 use dsx_transport::{Connection, Stop};
 
 #[cfg(windows)]
@@ -149,26 +143,16 @@ fn main() -> ExitCode {
     let done = Arguments::read().and_then(|arguments| {
         if arguments.leave {
             let left = leaving::leave(&arguments.state);
-            return left.map(|()| (ExitCode::SUCCESS, Vec::new(), PathBuf::new()));
+            return left.map(|()| ExitCode::SUCCESS);
         }
         if let Some(place) = &arguments.tell {
             *lock(&waiting.0) = Some(Starter::at(place)?);
         }
         run(&arguments, &waiting, &mut held)
-            .map(|(code, again)| (code, again, arguments.state.clone()))
     });
-    if let Ok((_, again, state)) = &done {
-        if !again.is_empty() {
-            // The next service has the log and the state.
-            drop(held.take());
-            if let Err(why) = start_again(state, again) {
-                eprintln!("dsl-hostd: DSL did not start again: {why}");
-            }
-        }
-    }
     starting::over();
     match done {
-        Ok((code, ..)) => code,
+        Ok(code) => code,
         Err(why) => {
             eprintln!("dsl-hostd: {why}");
             waiting.tell(Err(&why));
@@ -183,78 +167,62 @@ fn at(path: &Path) -> impl Fn(std::io::Error) -> String + '_ {
 
 /// What the user's service holds until its very end. The log has all that was said before the next
 /// service may start, and before `dsl stop`, which waits for the same, returns.
-type UntilEnd = Option<(log::UntilWritten, running::Running)>;
-
-/// How a run of the guest ended.
-struct Ended {
-    code: ExitCode,
-    /// The distributions to start again at once ([`starts_again`]).
-    again: Vec<String>,
-}
+type UntilEnd = Option<(log::UntilWritten, Arc<running::Running>)>;
 
 /// Runs DSL. As the user's service it says all to its log, which `held` then has.
 fn run(
     arguments: &Arguments,
     waiting: &Arc<Waiting>,
     held: &mut UntilEnd,
-) -> Result<(ExitCode, Vec<String>), String> {
+) -> Result<ExitCode, String> {
     let state = arguments.state.as_path();
     layout::make_folder(state)
         .and_then(|()| channels::make_folders(state))
         .map_err(at(state))?;
     let is_service = arguments.tell.is_some();
     let running = if is_service {
-        // The one before may still be shutting its guest down.
+        // The one before may still be shutting its guests down.
         running::Running::wait(state).map_err(at(state))?
     } else {
         running::Running::take(state)
             .map_err(at(state))?
             .ok_or("DSL already runs")?
     };
-    let own;
-    let running = if is_service {
+    let running = Arc::new(running);
+    if is_service {
         let path = layout::log(state);
         let log = log::say_to(&path).map_err(at(&path))?;
-        &held.insert((log, running)).1
-    } else {
-        own = running;
-        &own
-    };
+        *held = Some((log, Arc::clone(&running)));
+    }
     let ended = layout::ended(state);
     // In one piece, so that whoever follows the folder hears that DSL starts or ended.
     let say_ended =
         |why: &str| replace_in_new_folder(&ended, why.as_bytes(), "new").map_err(at(&ended));
     say_ended(DIED)?;
-    let done = match run_guest(arguments, waiting, running, &say_ended) {
-        Ok(done) => done,
-        Err(why) => {
-            say_ended(&why)?;
-            return Err(why);
-        }
-    };
-    // Without a log it is a test's or a developer's, whose input is its life.
-    Ok((done.code, if is_service { done.again } else { Vec::new() }))
+    let done = run_all(arguments, waiting, &running, &say_ended);
+    if let Err(why) = &done {
+        say_ended(why)?;
+    }
+    done
 }
 
-/// Runs the guest from its start to its end. `say_ended` is called with why it ended before any program
-/// can hear that it did.
-fn run_guest(
+/// Runs the distributions, from the start of the first to the end of the last. `say_ended` is called with
+/// why that ended before any program can hear that it did.
+fn run_all(
     arguments: &Arguments,
     waiting: &Arc<Waiting>,
-    running: &running::Running,
+    running: &Arc<running::Running>,
     say_ended: &dyn Fn(&str) -> Result<(), String>,
-) -> Result<Ended, String> {
+) -> Result<ExitCode, String> {
     let state = arguments.state.as_path();
     let own = std::env::current_exe().map_err(|e| format!("where this program is: {e}"))?;
     let programs = own.parent().ok_or("this program is in no folder")?;
-    let program = programs.join(format!("dsl-kernel{}", std::env::consts::EXE_SUFFIX));
-    // The guest may use all the memory the computer has, as the computer's other programs may.
+    // Each guest may use all the memory the computer has, as the computer's other programs may.
     let memory_mb = Facts
         .physical_memory_kb()
         .ok_or("the computer does not say how much memory it has")?
         >> 10;
     let installed = install::installed_now(state)?;
-    let distributions = held::at_start(state, installed.ids());
     let distributions_in = layout::distributions(state);
     layout::make_folder(&distributions_in).map_err(at(&distributions_in))?;
 
@@ -263,22 +231,24 @@ fn run_guest(
     if let Err(why) = terminal_profiles::follow(state, installed.ids()) {
         eprintln!("dsl-hostd: {why}");
     }
+    ssh::follow_or_say(state);
 
     let first = match &arguments.export {
         Some(_) => Vec::new(),
         None => vec![choosing::named(state, arguments.start.as_deref())?],
     };
     let session = Arc::new(Session::new(installed.ids(), &first));
-    let guest = Arc::new(Kernel::default());
+    let kernels = Arc::new(Kernels::default());
     let looking = {
-        let guest = Arc::clone(&guest);
-        Arc::new(Looking::new(move || guest.let_go()))
+        let kernels = Arc::clone(&kernels);
+        Arc::new(Looking::new(move |kernel| kernels.let_go(kernel)))
     };
     let stop: Arc<dyn Fn() + Send + Sync> = {
-        let (session, guest) = (Arc::clone(&session), Arc::clone(&guest));
+        let (session, kernels) = (Arc::clone(&session), Arc::clone(&kernels));
         Arc::new(move || {
+            // Before the buttons: from here on no other kernel starts.
             session.stopping();
-            guest.press();
+            kernels.press();
         })
     };
     {
@@ -295,7 +265,7 @@ fn run_guest(
         Arc::clone(&session),
         Arc::clone(&shells),
         Arc::clone(&looking),
-        &first,
+        kernels,
     ));
     let answers = Arc::new(Answers::default());
     let about = Running {
@@ -309,63 +279,51 @@ fn run_guest(
         answers: Arc::clone(&answers),
     };
     let mut parts = parts::parts();
-    let control = Control::listen(state)?;
     shells
         .take(Shells::listen(state)?)
         .map_err(|why| why.to_string())?;
     let given = parts::prepare(&mut parts, &about)?;
-    // The user's folders that a part offers are of the same connection as those that come and go.
-    let offered = parts::offered(&parts).ok_or("no part of DSL offers folders")?;
-    let place = channels::place(state, "admissions");
-    let admissions = Admissions::bind(&place).map_err(|why| format!("{place}: {why}"))?;
-    let admissions_end = admissions.closer();
-    power.hold(Held::new(
-        state,
-        &distributions,
-        &first,
-        offered,
-        admissions,
-    ));
     let (exports, exports_end) = power.exports().serve(state)?;
     let (limits, limits_end) = limit::serve(state)?;
-    let mut links = vec![Control::link(state), Shells::link(state)];
+    let mut links = vec![Shells::link(state), limits, exports];
     links.extend(parts::links(&parts));
-    links.extend([limits, exports]);
-    let features_end = match system_pieces::may_come(state, installed.ids()) {
-        true => {
-            let (features, end) = features_heard::serve(state, &power)?;
-            links.push(features);
-            Some(end)
-        }
-        false => None,
-    };
-    let container = dsl_host_core::container::name()
-        .map_err(|why| format!("this user's container has no name: {why}"))?;
-    let plan = kernel::plan(&Start {
-        program: &program,
-        image: &layout::kernel_image(programs),
-        first_files: &layout::first_files(programs),
-        container: &container,
+    let common = Common {
+        state: state.to_owned(),
+        programs: programs.to_owned(),
         memory_mb,
         report: arguments.report,
-        distributions: &distributions,
-        distributions_in: &distributions_in,
-        admissions: &place,
-        links: &links,
-        given: &given,
-    })
-    .map_err(|why| why.to_string())?;
+        links,
+        given,
+        session: Arc::clone(&session),
+        shells,
+    };
+    let processes = Arc::new(Processes::new(common, Arc::clone(running), parts, &power));
+    power.start_with(Box::new(Arc::clone(&processes)));
+    {
+        let power = Arc::clone(&power);
+        if let Err(why) = idle::listen(move |idle| power.host_is_idle(idle)) {
+            eprintln!("dsl-hostd: the host does not say when it is idle: {why}");
+        }
+    }
+    // For as long as this runs. It looks by itself, and nothing waits for that.
+    let _proxy = {
+        let power = Arc::clone(&power);
+        let user = system_pieces::host_user()
+            .inspect_err(|why| eprintln!("dsl-hostd: the host's proxy is not followed: {why}"));
+        user.ok()
+            .map(|user| proxied::Follow::new(&user, move |has_one| power.host_has_proxy(has_one)))
+    };
 
     let answering = Arc::new(Answering::default());
-    {
+    let started = {
         let (asked, stop) = (Arc::clone(&session), Arc::clone(&stop));
         let (answering, waiting) = (Arc::clone(&answering), Arc::clone(waiting));
         let (powers, kept) = (Arc::clone(&power), state.to_owned());
         let place = channels::place(state, channels::SERVICE);
         let export = arguments.export.clone();
         let taken = Arc::clone(&answers);
-        let started = move |how: Result<(), String>| {
-            // From here on the parts, the guest and the service all take connections.
+        move |how: Result<(), String>| {
+            // From here on the parts, the guests and the service all take connections.
             let answer =
                 |()| answering.start(&place, &asked, &powers, &kept, &ports, &stop, &taken);
             match how.and_then(answer) {
@@ -380,92 +338,40 @@ fn run_guest(
                     stop();
                 }
             }
-        };
-        control
-            .follow(
-                Arc::clone(&session),
-                Arc::clone(&shells),
-                Arc::clone(&power),
-                started,
-            )
-            .map_err(|why| why.to_string())?;
-    }
-
-    let mut command = Command::new(&plan.program);
-    command
-        .args(&plan.arguments)
-        .stdin(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut kernel = running
-        .start(state, &mut command)
-        .map_err(|e| format!("starting {}: {e}", plan.program.display()))?;
-    if let Some(input) = kernel.stdin.take() {
-        guest.runs(input);
-    }
-    let errors = kernel.stderr.take().map(pass_on);
-    for part in &mut parts {
-        part.started(&about);
-    }
+        }
+    };
     if arguments.tell.is_none() {
-        // The end of this program's input presses the guest's power button.
+        // The end of this program's input presses every guest's power button.
         let stop = Arc::clone(&stop);
         std::thread::spawn(move || {
             let _ = std::io::stdin().read_to_end(&mut Vec::new());
             stop();
         });
     }
-    let status = kernel
-        .wait()
-        .map_err(|e| format!("waiting for the kernel: {e}"))?;
-    for part in &mut parts {
-        part.stopped();
+    match arguments.export {
+        // Its kernel starts for the tarball, once somebody can be told how that goes.
+        Some(_) => started(Ok(())),
+        None => power.begin_first(started),
     }
-    let ends = [limits_end, exports_end, admissions_end];
-    for end in ends.into_iter().chain(features_end) {
+    session.wait_until_empty();
+    processes.end();
+    for end in [limits_end, exports_end] {
         end.close();
     }
-    let said = errors.and_then(|errors| errors.join().ok());
-    let why = why_ended(
-        status.code(),
-        &running::how_ended(status),
-        guest.is_pressed(),
-        &said.unwrap_or_default(),
-    );
-    eprintln!("dsl-hostd: {why}");
-    let was_up = session.status().state == SessionState::Active;
-    let again = match starts_again(status.code(), was_up) {
-        true => session.on(),
-        false => Vec::new(),
-    };
+    let why = (power.last_why()).unwrap_or_else(|| why_ended(Some(0), "", false, ""));
     let said_why = say_ended(&why);
     session.stopped(&why);
     waiting.tell(Err(&why));
-    // A guest that ended before its first program came is known to be gone from here alone.
-    power.guest_is_gone();
-    shells.guest_is_gone();
     // Nothing that a request waits for comes any more, so each has its answer now. The connections go
     // after that, by which the programs hear that this service is gone.
     answers.end();
     answering.end();
     said_why?;
-    let code = match status.code() {
-        Some(0) => ExitCode::SUCCESS,
-        Some(code) => ExitCode::from(code.clamp(1, 255) as u8),
-        None => ExitCode::FAILURE,
-    };
-    Ok(Ended { code, again })
-}
-
-/// Starts DSL again with the distributions `ids`, for nobody who waits.
-fn start_again(state: &Path, ids: &[String]) -> Result<(), String> {
-    let Some((first, others)) = ids.split_first() else {
-        return Ok(());
-    };
-    starting::ensure(state, None, first)?;
-    for id in others {
-        opener::start(state, id)?;
-    }
-    Ok(())
+    Ok(match (processes.last_code(), power.last_why()) {
+        (Some(0), _) | (None, None) => ExitCode::SUCCESS,
+        (Some(code), _) => ExitCode::from(code.clamp(1, 255) as u8),
+        (None, Some(_)) => ExitCode::FAILURE,
+    })
 }
 
 /// Has the tarball of the distribution `id` go to whoever started this service, which ends after that
@@ -482,22 +388,6 @@ fn write_tarball(power: Arc<Power>, id: String, starter: Starter, owed: Option<O
         power.end_if_unused();
     };
     std::thread::spawn(run);
-}
-
-/// Says what the kernel's program says of errors, and gives the last of it at its end.
-fn pass_on(errors: ChildStderr) -> JoinHandle<String> {
-    std::thread::spawn(move || {
-        let (mut errors, mut line, mut last) = (BufReader::new(errors), Vec::new(), String::new());
-        while errors.read_until(b'\n', &mut line).unwrap_or(0) != 0 {
-            let text = String::from_utf8_lossy(&line).trim_end().to_owned();
-            eprintln!("{text}");
-            if !text.is_empty() {
-                last = text;
-            }
-            line.clear();
-        }
-        last
-    })
 }
 
 /// The thread that answers DSL's other programs.

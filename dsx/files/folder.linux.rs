@@ -8,7 +8,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use super::{About, Errno, FILE, FOLDER};
+use super::{About, Errno, FILE, FOLDER, LINK};
 
 #[path = "folder_holes.posix.rs"]
 mod holes;
@@ -17,6 +17,10 @@ mod holes;
 mod names;
 pub(super) use holes::{hole, Holes};
 pub(super) use names::{names, Found};
+/// Links and names as they are.
+#[path = "folder_links.posix.rs"]
+mod links;
+pub(super) use links::{link, make_link, name_for, name_of, remove_link, LinkAt};
 #[path = "folder_parts.posix.rs"]
 mod parts;
 pub(super) use parts::read_parts;
@@ -49,13 +53,47 @@ pub(super) fn open(path: &Path, purpose: For) -> Result<File> {
     OpenOptions::new()
         .read(!matches!(purpose, For::Writing))
         .write(matches!(purpose, For::Writing | For::Both | For::Direct))
-        .custom_flags(match purpose {
-            For::Looking | For::Changing => libc::O_PATH,
-            // A pipe would otherwise wait for its other end; `about` then refuses it.
-            For::Reading | For::Writing | For::Both => libc::O_NONBLOCK,
-            For::Direct | For::ReadingDirect => libc::O_NONBLOCK | libc::O_DIRECT,
-        })
+        .custom_flags(flags_for(purpose))
         .open(path)
+}
+
+fn flags_for(purpose: For) -> libc::c_int {
+    match purpose {
+        For::Looking | For::Changing => libc::O_PATH,
+        // A pipe would otherwise wait for its other end; `about` then refuses it.
+        For::Reading | For::Writing | For::Both => libc::O_NONBLOCK,
+        For::Direct | For::ReadingDirect => libc::O_NONBLOCK | libc::O_DIRECT,
+    }
+}
+
+/// As [`open`], but a link that is at `path` is opened itself, to be looked at or changed. For
+/// anything else it is as if nothing were there: the guest follows its links itself.
+pub(super) fn open_itself(path: &Path, purpose: For) -> Result<File> {
+    let opened = OpenOptions::new()
+        .read(!matches!(purpose, For::Writing))
+        .write(matches!(purpose, For::Writing | For::Both | For::Direct))
+        .custom_flags(flags_for(purpose) | libc::O_NOFOLLOW)
+        .open(path);
+    opened.map_err(|why| match why.raw_os_error() {
+        Some(libc::ELOOP) => ErrorKind::NotFound.into(),
+        _ => why,
+    })
+}
+
+/// The text of the open link `file`.
+pub(super) fn link_text(file: &File, _at: &LinkAt<'_>) -> Result<String> {
+    let mut text = vec![0u8; libc::PATH_MAX as usize];
+    // SAFETY: an open link, an empty name, and room of the length given.
+    let length = unsafe {
+        libc::readlinkat(
+            file.as_raw_fd(),
+            c"".as_ptr(),
+            text.as_mut_ptr().cast(),
+            text.len(),
+        )
+    };
+    text.truncate(usize::try_from(length).map_err(|_| Error::last_os_error())?);
+    links::text(text)
 }
 
 /// The number of the volume that a file is on.
@@ -83,10 +121,12 @@ pub(super) fn about(file: &File) -> Result<About> {
         FOLDER
     } else if about.is_file() {
         FILE
+    } else if about.is_symlink() {
+        LINK
     } else {
         return Err(Error::new(
             ErrorKind::PermissionDenied,
-            "only files and folders are shown to the guest",
+            "only files, folders and links are shown to the guest",
         ));
     };
     let born = about
@@ -105,7 +145,13 @@ pub(super) fn about(file: &File) -> Result<About> {
         links: about.nlink() as u32,
         read_only: (about.mode() & 0o222 == 0).into(),
         folds: FOLDS,
+        ..About::default()
     })
+}
+
+/// No Linux writes the modes that it has of a file beside it here.
+pub(super) fn mode_of(_file: &File) -> Option<u32> {
+    None
 }
 
 /// Whether a direct read or write of `length` bytes at `at` is one the host would refuse. The
@@ -132,6 +178,11 @@ pub(super) fn write_at(file: &File, _: &Holes, at: u64, bytes: &[u8]) -> Result<
 }
 
 pub(super) fn sync(file: &File) -> Result<()> {
+    file.sync_all()
+}
+
+/// [`sync`] of a disk that is a device.
+pub(super) fn sync_device(file: &File) -> Result<()> {
     file.sync_all()
 }
 

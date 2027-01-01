@@ -1,0 +1,25 @@
+Subject: Answer for the modifier the guest offers itself
+
+The driver offers VK_EXT_image_drm_format_modifier whether or not the host has it, and answers its other
+questions itself. This one went to the host. No driver of Windows has the call, so the renderer called
+nothing and ended, as a swapchain made its first image.
+
+diff --git a/src/gfxstream/guest/vulkan_enc/func_table.cpp b/src/gfxstream/guest/vulkan_enc/func_table.cpp
+index acb7155..0b76541 100644
+--- a/src/gfxstream/guest/vulkan_enc/func_table.cpp
++++ b/src/gfxstream/guest/vulkan_enc/func_table.cpp
+@@ -4676,6 +4676,14 @@ VkResult gfxstream_vk_GetMemoryAndroidHardwareBufferANDROID(
+ VkResult gfxstream_vk_GetImageDrmFormatModifierPropertiesEXT(
+     VkDevice device, VkImage image, VkImageDrmFormatModifierPropertiesEXT* pProperties) {
+     MESA_TRACE_SCOPE("vkGetImageDrmFormatModifierPropertiesEXT");
++#if defined(DSX_HOSTED_GUEST)
++    // The guest offers the extension itself, with this modifier alone. No driver of Windows has the
++    // call, and the renderer that was asked for it ended.
++    (void)device;
++    (void)image;
++    pProperties->drmFormatModifier = 0;  // DRM_FORMAT_MOD_LINEAR
++    return VK_SUCCESS;
++#endif
+     VkResult vkGetImageDrmFormatModifierPropertiesEXT_VkResult_return = (VkResult)0;
+     VK_FROM_HANDLE(gfxstream_vk_device, gfxstream_device, device);
+     {

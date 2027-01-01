@@ -12,6 +12,11 @@
  * What nobody took of a process's piece of new pages goes back to the allocator (hosted_room_ends()). Where the
  * process was told of the piece it has room for each of those pages, and the host is to take that back.
  *
+ * nfr4_a_piece_that_a_process_has_again_is_one_that_it_is_told_of_anew
+ *
+ * What the kernel knows of a process's room in a piece is forgotten as the process takes that very piece once
+ * more (hosted_room_anew()), and stays as it takes another one.
+ *
  * And new pages for memory that processes share, many at once: they are zeros, and take no memory before they
  * are touched on a host that can have that (empties_for_all).
  */
@@ -139,6 +144,22 @@ static const char *__init room_goes(struct mm_struct *mm, bool told)
 	return NULL;
 }
 
+static const char *__init room_again(struct mm_struct *mm)
+{
+	const unsigned long first = 5 * PIECE, at = (first + TAKEN) << PAGE_SHIFT;
+
+	mm->context.room_at = at;
+	mm->context.room_entry = at | 1;
+	hosted_room_anew(mm, first - PIECE);
+	hosted_room_anew(mm, first + PIECE);
+	if (mm->context.room_at != at || mm->context.room_entry != (at | 1))
+		return "a process is taken for one without room as it has another piece";
+	hosted_room_anew(mm, first);
+	if (mm->context.room_at || mm->context.room_entry)
+		return "a process is taken for one with room in a piece that it gave back";
+	return NULL;
+}
+
 static const char *__init rooms(void)
 {
 	struct mm_struct *mm = mm_alloc();
@@ -153,7 +174,7 @@ static const char *__init rooms(void)
 	watching = *real;
 	watching.page_drop = watch_drop;
 	WRITE_ONCE(hosted_host, &watching);
-	wrong = room_goes(mm, true) ?: room_goes(mm, false);
+	wrong = room_goes(mm, true) ?: room_goes(mm, false) ?: room_again(mm);
 	WRITE_ONCE(hosted_host, real);
 	mmput(mm);
 	return wrong;

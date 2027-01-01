@@ -1,0 +1,71 @@
+// What a program of the user's asks of the small service that does what needs an administrator's rights.
+// The service runs only while it is asked. Each subsystem has its own.
+//
+// Any program of the user's may connect, so nothing here can do more than the user may ask for: no message
+// names a file, a command or a rule, and none names a user. The host says who is connected, and what is
+// asked for is done for that user alone.
+//
+// The first message is the program's Hello and the second the service's answer. Then each request is
+// answered before the next one is read, and the program closes the connection once it has no more. One that
+// asks for nothing is closed.
+syntax = "proto3";
+
+package dsx.admin.v1;
+
+enum ProtocolVersion {
+  PROTOCOL_VERSION_UNSPECIFIED = 0;
+  PROTOCOL_VERSION_CURRENT = 1;
+}
+
+message Envelope {
+  oneof body {
+    Hello hello = 1;
+    HelloAnswer hello_answer = 2;
+    ShowApp show_app = 10;
+    KeepApps keep_apps = 11;
+    Answer answer = 20;
+  }
+}
+
+message Hello {
+  uint32 protocol_version = 1;
+  // SHA-256 of this definition.
+  bytes schema_hash = 2;
+  // The program and its version, for messages.
+  string build = 3;
+}
+
+message HelloAnswer {
+  // Why the service takes no request of this program; empty when it does.
+  string refused = 1;
+}
+
+// The host's user is to know an app of the guest's by its name and picture: its processes and its windows
+// run from programs of its own. Those that are there already follow what this says.
+message ShowApp {
+  // The system of the guest's that the app is in.
+  string system = 1;
+  // What that system knows the app by.
+  string app = 2;
+  // What the user knows it by.
+  string label = 3;
+  // Its picture, or nothing where it has none.
+  bytes icon_png = 4;
+  // The same in the size of a list's row, for the programs of it that have no window. Those show the other
+  // one where this is not said.
+  bytes small_icon_png = 5;
+}
+
+// These are all the apps of a system that have programs from now on. What any other had goes, and with an
+// empty list all of the system's.
+message KeepApps {
+  string system = 1;
+  repeated string apps = 2;
+}
+
+message Answer {
+  // Why nothing was changed; empty when it was done.
+  string refused = 1;
+  // What could not be done and does not keep the rest from being used, for the log.
+  repeated string left = 2;
+}

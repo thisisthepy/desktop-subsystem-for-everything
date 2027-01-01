@@ -1,0 +1,82 @@
+Subject: Say why a hardware buffer import fails
+
+An app that imports an Android hardware buffer (ANGLE's EGL image of a gralloc buffer, which
+SurfaceFlinger makes of every layer) sees only a Vulkan result, and ANGLE turns every result into
+EGL_BAD_PARAMETER. Four places on that path failed without a word: the gralloc's render control
+encoder missing on the calling thread, a buffer with no host ColorBuffer (the import then asked
+the host for ColorBuffer 0), the host refusing the import, and the test image that finds the
+ColorBuffer memory type failing (type 0 then stood in for it). Each now logs one line with what
+it had. A buffer with no ColorBuffer also fails its import at once with
+VK_ERROR_INVALID_EXTERNAL_HANDLE instead of sending the host a handle it never has.
+
+Applies after 0026 in patches/mesa/guest, on Mesa 224e91e39836d3ca31f80df2e0379e55c70574f8.
+---
+diff --git a/src/gfxstream/guest/android/GrallocMinigbm.cpp b/src/gfxstream/guest/android/GrallocMinigbm.cpp
+--- a/src/gfxstream/guest/android/GrallocMinigbm.cpp
++++ b/src/gfxstream/guest/android/GrallocMinigbm.cpp
+@@ -48,11 +48,18 @@ ExtendedRCEncoderContext* MinigbmGralloc::renderControl() {
+     GfxStreamConnectionManager* mgr = GfxStreamConnectionManager::getThreadLocalInstance(
+         renderControlGetTransport(), kCapsetGfxStreamVulkan);
+     if (!mgr) {
++        // Every caller then gives up on the buffer, so the reason is said here, once per call.
++        mesa_loge("%s: this thread has no connection to the host renderer (transport %d)",
++                  __func__, static_cast<int>(renderControlGetTransport()));
+         return nullptr;
+     }
+     renderControlInit(mgr, nullptr);
+-    return static_cast<ExtendedRCEncoderContext*>(
++    auto* rcEnc = static_cast<ExtendedRCEncoderContext*>(
+         mgr->getEncoder(GFXSTREAM_CONNECTION_RENDER_CONTROL));
++    if (!rcEnc) {
++        mesa_loge("%s: the host renderer's connection has no render control encoder", __func__);
++    }
++    return rcEnc;
+ }
+ 
+ GrallocType MinigbmGralloc::getGrallocType() { return GRALLOC_TYPE_MINIGBM; }
+diff --git a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+--- a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
++++ b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+@@ -2300,6 +2300,9 @@ uint32_t ResourceTracker::getColorBufferMemoryIndex(void* context, VkDevice devi
+     VkResult res = enc->vkCreateImage(device, &createInfo, nullptr, &image, true /* do lock */);
+ 
+     if (res != VK_SUCCESS) {
++        // Type 0 then stands in for the type the host gives ColorBuffers, which it may not be.
++        mesa_loge("%s: cannot make an image to find the ColorBuffer memory type: %d", __func__,
++                  res);
+         return 0;
+     }
+ 
+@@ -4375,6 +4378,13 @@ VkResult ResourceTracker::on_vkAllocateMemory(void* context, VkResult input_resu
+         // The memory holds the buffer's ColorBuffer until it is freed (unregister_VkDeviceMemory
+         // releases the buffer), alongside any window image on the same buffer.
+         const uint32_t hostHandle = mGralloc->holdHostHandle(mGralloc->getNativeHandle(ahw));
++        if (hostHandle == 0) {
++            // The host would be asked to import ColorBuffer 0, which it never has.
++            mesa_loge("%s: hardware buffer %" PRIu64 " (%ux%u, format %u) has no host ColorBuffer",
++                      __func__, getAHardwareBufferId(ahw), mGralloc->getWidth(ahw),
++                      mGralloc->getHeight(ahw), mGralloc->getFormat(ahw));
++            _RETURN_FAILURE_WITH_DEVICE_MEMORY_REPORT(VK_ERROR_INVALID_EXTERNAL_HANDLE);
++        }
+         if (mGralloc->getFormat(ahw) == AHARDWAREBUFFER_FORMAT_BLOB &&
+             !mGralloc->treatBlobAsImage()) {
+             importBufferInfo.buffer = hostHandle;
+@@ -4883,7 +4893,17 @@ VkResult ResourceTracker::on_vkAllocateMemory(void* context, VkResult input_resu
+         input_result =
+             enc->vkAllocateMemory(device, &finalAllocInfo, pAllocator, pMemory, true /* do lock */);
+ 
+-        if (input_result != VK_SUCCESS) _RETURN_FAILURE_WITH_DEVICE_MEMORY_REPORT(input_result);
++        if (input_result != VK_SUCCESS) {
++            if (ahw || bufferBlob) {
++                // An import the host refused: say which, as the app sees only the result.
++                mesa_loge("%s: the host refused to import ColorBuffer %u (buffer %u): %d, memory "
++                          "type %u, %" PRIu64 " bytes",
++                          __func__, importCbInfo.colorBuffer, importBufferInfo.buffer,
++                          input_result, finalAllocInfo.memoryTypeIndex,
++                          static_cast<uint64_t>(finalAllocInfo.allocationSize));
++            }
++            _RETURN_FAILURE_WITH_DEVICE_MEMORY_REPORT(input_result);
++        }
+ 
+         setDeviceMemoryInfo(device, *pMemory, 0, nullptr, finalAllocInfo.memoryTypeIndex, ahw,
+                             isImport, vmo_handle, bufferBlob);

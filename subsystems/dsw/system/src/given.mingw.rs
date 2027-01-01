@@ -4,7 +4,7 @@
 //! The settings are those of a new system, never this computer's. Some of them begin empty, as they do in the maker's own
 //! image: the accounts, the secrets, and what the starts have written down.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -12,12 +12,15 @@ use std::time::UNIX_EPOCH;
 
 use dsw_nt::linked::Files;
 use dsw_nt::settings::Settings;
+use dsw_nt::traced::{traced, Trace, APPS, DISPLAYS};
 use dsw_volume::tree::{Name, Node, Times, Tree, Which, TOP};
+use sha2::{Digest, Sha256};
 
 use crate::parts::beside::WINNERS;
 use crate::parts::made::Made;
 use crate::parts::places::{Is, Place};
 use crate::rights::{of_text, Rights};
+use crate::{INPUT, SCREEN};
 
 /// The file of the system's settings, below the top of the disk, with which the kernel begins.
 pub const SYSTEM: &str = r"Windows\System32\config\SYSTEM";
@@ -40,6 +43,18 @@ const SETTINGS: [(&str, &str, bool); 9] = [
     (r"Windows\System32\config\BBI", "bbi", true),
     (r"Users\Default\NTUSER.DAT", "ntuser.dat", false),
 ];
+
+/// What the guest writes down of itself, each with a word for it. Only a build that is for looking for what a guest needs
+/// has any.
+fn traces() -> impl Iterator<Item = (&'static str, Trace)> {
+    let all = [
+        ("traced", "DSW_SCREEN_TRACE", DISPLAYS),
+        ("apps-traced", "DSW_APP_TRACE", APPS),
+    ];
+    let is_asked = |name: &str| cfg!(feature = "leave-out") && std::env::var_os(name).is_some();
+    let asked = all.into_iter().filter(move |(_, name, _)| is_asked(name));
+    asked.map(|(word, _, trace)| (word, trace))
+}
 
 /// Whoever is told what goes on, a line at a time.
 type Says<'a> = &'a (dyn Fn(&str) + Sync);
@@ -72,18 +87,40 @@ impl Source for New {
             let file = fs::File::open(image).map_err(failed)?;
             state += &crate::identity::of(&file).map_err(failed)?;
         }
+        // Another driver is another file on the disk.
+        for (name, driver) in [("screen", SCREEN), ("input", INPUT)] {
+            let sum = Sha256::digest(driver);
+            let sum = sum.iter().take(8).map(|byte| format!("{byte:02x}"));
+            state += &format!("-{name}-{}", sum.collect::<String>());
+        }
+        for (word, _) in traces() {
+            state += &format!("-{word}");
+        }
         Ok(state.replace(char::is_whitespace, "-"))
     }
 
     fn given(&self, says: Says<'_>) -> Result<Given, String> {
         let places = self.made.places(says)?;
-        let files = match &self.image {
+        let mut files = match &self.image {
             Some(image) => {
                 let image = crate::settings_of(image)?;
                 settings(&WithOwnParts(&*image, &self.made), says)?
             }
             None => settings(&self.made, says)?,
         };
+        for (path, driver) in [(dsw_nt::screen::PATH, SCREEN), (dsw_nt::input::PATH, INPUT)] {
+            if !driver.is_empty() {
+                files.push((format!(r"Windows\{path}"), driver.to_vec()));
+            }
+        }
+        let first = (dsw_nt::disk::FIRST_FILE, dsw_nt::disk::first_file());
+        files.push((first.0.to_owned(), first.1));
+        let system = files.iter_mut().find(|(path, _)| path == SYSTEM);
+        if let Some((_, system)) = system {
+            for (_, trace) in traces() {
+                *system = traced(system, &trace)?;
+            }
+        }
         Ok(Given { places, files })
     }
 }
@@ -114,6 +151,10 @@ impl Files for WithOwnParts<'_> {
 /// The files of settings that a guest begins with, out of `files`.
 fn settings(files: &dyn Files, says: Says<'_>) -> Result<Vec<(String, Vec<u8>)>, String> {
     let mut all = Vec::new();
+    let own = dsw_nt::disk::OnDisk {
+        has_screen: !SCREEN.is_empty(),
+        has_input: !INPUT.is_empty(),
+    };
     for (path, name, is_empty) in SETTINGS {
         let file = match files.file(name) {
             None if is_empty => Settings::default().file(&name.to_uppercase()),
@@ -121,7 +162,7 @@ fn settings(files: &dyn Files, says: Says<'_>) -> Result<Vec<(String, Vec<u8>)>,
                 says(&format!("nothing says what a new system has in {path}"));
                 continue;
             }
-            Some(file) if path == SYSTEM => dsw_nt::disk::for_a_start(&file)?,
+            Some(file) if path == SYSTEM => dsw_nt::disk::for_a_start(&file, own)?,
             Some(file) if path == PROGRAMS => dsw_nt::disk::programs_for_a_start(&file)?,
             Some(file) => file,
         };
@@ -195,8 +236,10 @@ impl Adds<'_> {
     }
 
     /// The folder at `path`, which is made where it is not, with those above it.
+    /// What several say of one folder holds together.
     fn folder(&mut self, path: &str, attributes: u32, own: Option<&str>) -> Result<Which, String> {
         if let Some(known) = self.find(path) {
+            self.tree.nodes[known as usize].attributes |= attributes;
             return Ok(known);
         }
         let (above, name) = path.rsplit_once('\\').unwrap_or(("", path));
@@ -217,6 +260,9 @@ impl Adds<'_> {
         Ok(which)
     }
 }
+
+/// What Windows says of every file that was not kept elsewhere yet.
+const ARCHIVE: u32 = 0x20;
 
 /// Adds to `tree` what is given. A file with what it holds is below `folder` on this computer, and has no number: that is
 /// how it is told from the system's own.
@@ -247,15 +293,20 @@ pub fn add(tree: &mut Tree, given: &Given, folder: &Path) -> Result<(), String> 
             adds.folder(&one.path, *attributes, rights.as_deref())?;
         }
     }
+    // Names of a part's file whose place has one of its own in the guest.
+    let mut instead: HashMap<(Which, String), Which> = HashMap::new();
+    let mut owned = HashSet::new();
     for one in &given.places {
-        let Is::File { part } = &one.is else {
+        let Is::File { part, own } = &one.is else {
             continue;
         };
         // The part may be one that is only named here, and a file that two parts have is there once.
         let Some(of) = adds.find(&format!(r"Windows\WinSxS\{part}")) else {
             continue;
         };
-        if adds.find(&one.path).is_some() || adds.tree.nodes[of as usize].is_folder {
+        let known = adds.find(&one.path);
+        let is_done = known.is_some_and(|known| own.is_none() || owned.contains(&known));
+        if is_done || adds.tree.nodes[of as usize].is_folder {
             continue;
         }
         let (above, name) = one.path.rsplit_once('\\').unwrap_or(("", &one.path));
@@ -263,10 +314,37 @@ pub fn add(tree: &mut Tree, given: &Given, folder: &Path) -> Result<(), String> 
             "" => TOP,
             above => adds.folder(above, 0, None)?,
         };
-        adds.name(above, of, name);
+        let Some(own) = own else {
+            adds.name(above, of, name);
+            continue;
+        };
+        let rights = adds.rights(above, own.rights.as_deref(), false)?;
+        let which = adds.tree.nodes.len() as Which;
+        // Its number is the part's, which says whose bytes it holds.
+        adds.tree.nodes.push(Node {
+            attributes: ARCHIVE | own.attributes,
+            rights,
+            ..adds.tree.nodes[of as usize].clone()
+        });
+        owned.insert(which);
+        if known.is_none() {
+            adds.name(above, which, name);
+        } else {
+            let key = (above, name.to_lowercase());
+            adds.inside.insert(key.clone(), which);
+            instead.insert(key, which);
+        }
+    }
+    if !instead.is_empty() {
+        let folders: HashSet<Which> = instead.keys().map(|(folder, _)| *folder).collect();
+        let names = adds.tree.names.iter_mut();
+        for one in names.filter(|one| folders.contains(&one.folder)) {
+            if let Some(own) = instead.get(&(one.folder, one.name.to_lowercase())) {
+                one.of = *own;
+            }
+        }
     }
     for (path, bytes) in &given.files {
-        const ARCHIVE: u32 = 0x20;
         let (above, name) = path.rsplit_once('\\').unwrap_or(("", path));
         let above = match above {
             "" => TOP,
@@ -305,6 +383,7 @@ fn time(it: std::time::SystemTime) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parts::places::Own;
 
     #[test]
     fn w_fr8_a_disk_gets_the_folders_and_the_settings_of_a_new_system() {
@@ -349,6 +428,14 @@ mod tests {
         };
         let file = |part: &str| Is::File {
             part: part.to_owned(),
+            own: None,
+        };
+        let own = |attributes, rights: Option<&str>| Is::File {
+            part: r"p\e.exe".to_owned(),
+            own: Some(Own {
+                attributes,
+                rights: rights.map(str::to_owned),
+            }),
         };
         let top = std::env::temp_dir().join(format!("dsw-given-{}", std::process::id()));
         let given = Given {
@@ -357,6 +444,9 @@ mod tests {
                 place("users", with(Some("D:P(A;OICI;GR;;;WD)"))),
                 place(r"Windows\e.exe", file(r"p\e.exe")),
                 place(r"Windows\none.exe", file(r"q\none.exe")),
+                place(r"Users\desktop.ini", own(6, None)),
+                // One that was there as another name of the part's.
+                place(r"Windows\E.EXE", own(0, Some("D:P(A;;FA;;;BA)"))),
             ],
             files: vec![(r"Users\Default\NTUSER.DAT".to_owned(), b"user".to_vec())],
         };
@@ -371,14 +461,27 @@ mod tests {
             [
                 ("users", 5),
                 ("Default", 6),
-                ("e.exe", 4),
-                ("NTUSER.DAT", 7)
+                ("e.exe", 8),
+                ("desktop.ini", 7),
+                ("NTUSER.DAT", 9)
             ]
         );
-        let told = tree.nodes[7].clone();
+        // Files of their own, which hold what the part's does.
+        let part = tree.nodes[4].clone();
+        for (which, attributes, said) in [
+            (7, 0x26, "O:SYG:SYD:AI(A;ID;FR;;;WD)"),
+            (8, 0x20, "D:P(A;;FA;;;BA)"),
+        ] {
+            let node = tree.nodes[which].clone();
+            assert_eq!((node.id, node.len, node.attributes), (4, 9, attributes));
+            let expected = rights(said).unwrap().unwrap().bytes();
+            assert_eq!(tree.rights[node.rights as usize], expected);
+        }
+        assert_eq!((part.id, part.attributes), (4, 0));
+        let told = tree.nodes[9].clone();
         assert_eq!((told.len, told.id, told.attributes), (4, 0, 0x20));
         // What is below has what the folder says for it.
-        let said = &tree.rights[tree.nodes[7].rights as usize];
+        let said = &tree.rights[told.rights as usize];
         let expected = rights("O:SYG:SYD:AI(A;ID;FR;;;WD)").unwrap().unwrap();
         assert_eq!(*said, expected.bytes());
         fs::remove_dir_all(top).unwrap();

@@ -29,6 +29,38 @@ pub struct Program {
     pub files: Vec<(u64, u64, String)>,
     /// Its threads: what each ended with, and what the kernel answered last that was no success.
     pub threads: Vec<(u64, u32, Option<u32>)>,
+    /// Its memory, where the kernel's symbols say where that is written down.
+    pub memory: Option<Held>,
+}
+
+/// How many pages of memory a program has, as the guest's kernel counts them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Held {
+    /// Those in memory that nobody else has, and those that others can have as well: the files of programs most of all.
+    pub private: u64,
+    pub shared: u64,
+    /// What it was promised, whether it is in memory or not.
+    pub promised: u64,
+}
+
+impl Held {
+    fn read(known: &Symbols, word: &dyn Fn(usize) -> Option<u64>) -> Option<Held> {
+        let field = |of: &str, name: &str| known.layout(of).ok()?.field(name).ok();
+        let set = field("_EPROCESS", "Vm")? + field("_MMSUPPORT_FULL", "Instance")?;
+        let count = |name: &str| word(set + field("_MMSUPPORT_INSTANCE", name)?);
+        let private = count("WorkingSetLeafPrivateSize")?;
+        Some(Held {
+            private,
+            shared: count("WorkingSetLeafSize")?.saturating_sub(private),
+            promised: word(field("_EPROCESS", "CommitCharge")?)?,
+        })
+    }
+
+    fn told(self) -> String {
+        let [private, shared, promised] =
+            [self.private, self.shared, self.promised].map(|pages| pages * 4);
+        format!("{private} KiB in memory are its own, {shared} KiB shared, and it was promised {promised} KiB")
+    }
 }
 
 impl Program {
@@ -159,6 +191,7 @@ pub fn all(
             tables,
             files,
             threads,
+            memory: Held::read(&known, &|of| read(at + of as u64)),
         });
     }
     Ok(found)
@@ -203,11 +236,20 @@ pub fn place(all: &[Program], tables: u64, at: u64) -> Option<String> {
 /// Says of every program how it is: one that ended stays in the kernel's list as long as another one asks after it.
 pub fn tell(all: &[Program]) {
     all.iter().for_each(tell_one);
+    let held = all.iter().filter_map(|one| one.memory);
+    let own: u64 = held.map(|memory| memory.private).sum();
+    println!(
+        "the programs have {} KiB in memory that are each one's own",
+        own * 4
+    );
 }
 
 fn tell_one(one: &Program) {
     println!("{} at {:#x}: {}", one.name, one.at, status(one.ended));
     println!("  {}", one.origin());
+    if let Some(memory) = one.memory {
+        println!("  {}", memory.told());
+    }
     // The kernel's own threads are never refused anything.
     let own = one.threads.iter().filter(|(.., last)| last.is_some());
     for (at, ended, last) in own {
@@ -236,6 +278,7 @@ mod tests {
             tables,
             files,
             threads: Vec::new(),
+            memory: None,
         };
         let library = (0x7FF8_0000_0000, 0x1000, "a.dll".to_owned());
         let all = [
@@ -256,6 +299,19 @@ mod tests {
         assert_eq!(told(0x4000, 0x10), None);
         assert_eq!(told(0, 0x10), None);
         assert_eq!(told(0x2000, 0xFFFF_F800_0000_0000), None);
+    }
+
+    #[test]
+    fn w_fr1_the_memory_of_a_program_is_told_with_what_is_shared_by_itself() {
+        let held = Held {
+            private: 3,
+            shared: 5,
+            promised: 8,
+        };
+        assert_eq!(
+            held.told(),
+            "12 KiB in memory are its own, 20 KiB shared, and it was promised 32 KiB"
+        );
     }
 
     #[test]

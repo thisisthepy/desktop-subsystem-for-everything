@@ -55,6 +55,11 @@ pub mod zone;
 
 use std::path::{Path, PathBuf};
 
+/// The driver of the guest's screen, which this library has in itself. Empty where it was built without.
+pub const SCREEN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dswscreen.sys"));
+/// That of its keyboard and mouse, in the same way.
+pub const INPUT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dswinput.sys"));
+
 pub use dsw_nt::linked::Files;
 use dsw_nt::release::Release;
 

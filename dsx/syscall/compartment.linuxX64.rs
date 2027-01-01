@@ -95,6 +95,17 @@ impl Segment {
     }
 }
 
+impl Segment {
+    /// A table of a program's own segments that has none.
+    fn no_table() -> Self {
+        Self {
+            kind: 2,
+            present: 1,
+            ..Self::default()
+        }
+    }
+}
+
 impl From<Loaded> for Segment {
     fn from(from: Loaded) -> Self {
         let bit = |at: u32| ((from.attributes >> at) & 1) as u8;
@@ -736,6 +747,8 @@ impl Compartment {
         state.sregs.gdt = Table::new(faults.segments, 5 * 8 - 1);
         state.sregs.idt = Table::new(faults.gates, 32 * 16 - 1);
         state.sregs.tr = Segment::task(0x28, faults.task, 103);
+        // A program has no segments of its own. A processor begins with 64 KiB of them at address 0.
+        state.sregs.ldt = Segment::no_table();
         self.page.begin_with(&state);
         Ok(())
     }

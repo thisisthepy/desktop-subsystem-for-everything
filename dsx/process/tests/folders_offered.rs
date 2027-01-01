@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use dsx_files::errno;
-use dsx_files::folder::{Connect, Folders, Offered, EVERY_DRIVE, FILE, FOLDER, READ, WRITE};
+use dsx_files::folder::{Connect, Folders, Offered, EVERY_DRIVE, FILE, FOLDER, LINK, READ, WRITE};
 use dsx_process::link_listener::{connect_passing, Carries, Keeper, LinkListener};
 
 struct Scratch(PathBuf);
@@ -196,6 +196,43 @@ fn x_fr21_an_offered_folder_is_listed_and_synced_without_being_given() {
     std::fs::rename(work.join("many"), work.join("moved")).unwrap();
     std::fs::create_dir(work.join("many")).unwrap();
     assert_eq!(folders.list(before, 0, &mut [0; 4096]), Err(errno::ENOENT));
+}
+
+#[test]
+fn x_fr21_links_are_made_and_read_in_an_offered_folder() {
+    let scratch = Scratch::new("links");
+    let work = scratch.0.join("work");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::write(work.join("a.txt"), "the host's").unwrap();
+    let offered = Arc::new(Offered::new());
+    offered.add("work", &work).unwrap();
+    offered.add_to_read("read", &work).unwrap();
+    let folders = followed(&offered, &scratch);
+    let shared = folders.find("work").unwrap();
+    folders.show_links(shared, b"/mnt").unwrap();
+    let made = folders.make_link(shared, b"/link", b"a.txt").unwrap();
+    assert_eq!(folders.look(shared, b"/link"), Ok(made));
+    assert_eq!(folders.link_text(shared, b"/link").unwrap(), "a.txt");
+    folders.link(shared, b"/a.txt", b"/b:txt").unwrap();
+    assert_eq!(folders.look(shared, b"/b:txt").unwrap().links, 2);
+    let (root, _) = folders.open(shared, b"/", READ).unwrap();
+    let wanted = [("a.txt", FILE), ("b:txt", FILE), ("link", LINK)];
+    assert_eq!(
+        names(&folders, root),
+        wanted.map(|(name, kind)| (name.to_owned(), kind))
+    );
+    folders.close(root);
+
+    // One that is only read has its links, and gets none.
+    let read = folders.find("read").unwrap();
+    folders.show_links(read, b"/mnt").unwrap();
+    assert_eq!(folders.link_text(read, b"/link").unwrap(), "a.txt");
+    assert_eq!(
+        folders.make_link(read, b"/new", b"a.txt"),
+        Err(errno::EROFS)
+    );
+    assert_eq!(folders.link(read, b"/a.txt", b"/new"), Err(errno::EROFS));
+    folders.remove(shared, b"/link", LINK).unwrap();
 }
 
 #[test]

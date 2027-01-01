@@ -15,6 +15,8 @@
 //!   runs.
 //! - [`guest_ports`]: the guest's TCP ports the host's programs reach at the host's localhost,
 //!   as the user chose.
+//! - [`notices`]: the notices of a service that runs in no session of the user's, shown by the program that keeps
+//!   the guest's windows there.
 //! - [`org_policy`]: the policy an organization sets on the computers it manages, which wins
 //!   over what a user chooses: what each value decides, once for every host.
 //! - [`service`]: what the service end shares whatever its guest: the streams it carries with
@@ -40,6 +42,7 @@ pub mod client_requests;
 pub mod dispatch;
 pub mod follow_status;
 pub mod guest_ports;
+pub mod notices;
 pub mod org_policy;
 pub mod screenshots;
 pub mod service;

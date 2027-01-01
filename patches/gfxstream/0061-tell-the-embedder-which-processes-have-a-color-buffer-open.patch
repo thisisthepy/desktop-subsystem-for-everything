@@ -1,0 +1,83 @@
+Subject: Tell the embedder which guest processes have a ColorBuffer open
+
+A hardware bitmap's pixels, and a video frame's, exist only in the renderer's ColorBuffer. An
+embedder that ends an idle renderer to give its memory back must know whether a guest process
+still has one open, or the process goes on with pictures that are empty.
+
+FrameBuffer already keeps the ColorBuffers each guest process opened, to close them when the
+process ends. The embedder's hook is now called as a process opens its first one and as it
+closes its last one. The hook runs under FrameBuffer's lock, so it only notes the word and wakes
+a thread of its own. A process that ends is not told of here: its process pipe closes, which the
+embedder serves itself.
+
+diff --git a/host/FrameBuffer.cpp b/host/FrameBuffer.cpp
+--- a/host/FrameBuffer.cpp
++++ b/host/FrameBuffer.cpp
+@@ -1315,6 +1315,17 @@ HandleType FrameBuffer::createBufferWithResourceHandleLocked(int p_size, HandleT
+     return handle;
+ }
+ 
++void FrameBuffer::dsaSetColorBuffersHeldHook(ColorBuffersHeldHook hook) {
++    AutoLock mutex(m_lock);
++    m_dsaColorBuffersHeldHook = hook;
++}
++
++void FrameBuffer::dsaTellColorBuffersHeldLocked(uint64_t puid, bool holds) {
++    if (m_dsaColorBuffersHeldHook) {
++        m_dsaColorBuffersHeldHook(puid, holds);
++    }
++}
++
+ int FrameBuffer::openColorBuffer(HandleType p_colorbuffer) {
+     // When guest feature flag RefCountPipe is on, no reference counting is
+     // needed.
+@@ -1343,7 +1354,12 @@ int FrameBuffer::openColorBuffer(HandleType p_colorbuffer) {
+ 
+     uint64_t puid = tInfo ? tInfo->m_puid : 0;
+     if (puid) {
+-        m_procOwnedColorBuffers[puid].insert(p_colorbuffer);
++        auto& held = m_procOwnedColorBuffers[puid];
++        const bool first = held.empty();
++        held.insert(p_colorbuffer);
++        if (first) {
++            dsaTellColorBuffersHeldLocked(puid, true);
++        }
+     }
+     return 0;
+ }
+@@ -1367,6 +1383,9 @@ void FrameBuffer::closeColorBuffer(HandleType p_colorbuffer) {
+             const auto& cb = ite->second.find(p_colorbuffer);
+             if (cb != ite->second.end()) {
+                 ite->second.erase(cb);
++                if (ite->second.empty()) {
++                    dsaTellColorBuffersHeldLocked(puid, false);
++                }
+                 if (closeColorBufferLocked(p_colorbuffer)) {
+                     toCleanup.push_back(p_colorbuffer);
+                 }
+diff --git a/host/FrameBuffer.h b/host/FrameBuffer.h
+--- a/host/FrameBuffer.h
++++ b/host/FrameBuffer.h
+@@ -279,6 +279,12 @@ class FrameBuffer : public android::base::EventNotificationSupport<FrameBufferCh
+     // one moment's. Times are android::base::getUnixTimeUs().
+     std::vector<ColorBufferDescription> describeColorBuffers();
+ 
++    // Told as a guest process opens its first ColorBuffer (`holds`) and as it closes its last
++    // one, on the thread that does and with m_lock held, so the embedder only notes it. A
++    // process that ends is not told of: its process pipe says so.
++    using ColorBuffersHeldHook = void (*)(uint64_t puid, bool holds);
++    void dsaSetColorBuffersHeldHook(ColorBuffersHeldHook hook);
++
+     // Destroy a Buffer created previously. |p_buffer| is its handle value as
+     // returned by createBuffer().
+     void closeBuffer(HandleType p_colorbuffer);
+@@ -989,6 +995,9 @@ class FrameBuffer : public android::base::EventNotificationSupport<FrameBufferCh
+     // cleanup. Guest processes are identified with a host generated unique ID.
+     // TODO(kaiyili): move all those resources to the ProcessResources struct.
+     ProcOwnedColorBuffers m_procOwnedColorBuffers;
++    // Under m_lock.
++    ColorBuffersHeldHook m_dsaColorBuffersHeldHook = nullptr;
++    void dsaTellColorBuffersHeldLocked(uint64_t puid, bool holds);
+     ProcOwnedCleanupCallbacks m_procOwnedCleanupCallbacks;
+ 
+     // Who made each ColorBuffer and when, and when it was last made a display's frame, for

@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use dsl_windows_protocol::types::AppDescribed;
+use dsx_guest_windows::types::AppDescribed;
 
 /// The sizes of an icon theme's pictures, the best for a taskbar first.
 const SIZES: [u32; 7] = [256, 128, 96, 64, 48, 512, 32];

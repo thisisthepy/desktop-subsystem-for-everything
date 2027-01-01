@@ -904,6 +904,83 @@ message SharedFolderState {
   string state = 2;
 }
 
+// Asks whether the settings app is to show the first setup, the recommended first choices, by
+// itself now: this installation was a new one, not an update, and the caller has neither finished
+// the first setup nor put it off. The service answers FirstSetup.
+message GetFirstSetup {}
+
+message FirstSetup {
+  bool due = 1;
+}
+
+// Says that the caller finished the first setup or put it off, so it is not due any more. The
+// service answers Done.
+message FinishFirstSetup {}
+
+// Turns the connection into a watch of what the service has the user told: it runs in no session
+// of the user's, so a program that does shows it. After the answer (Done), the service sends a
+// HostNotice for each there is and for each that comes, and a HostNoticeGone once one is not so
+// any more or was answered. The client shows each, and sends a HostNoticeAnswer with what the
+// user chose, on this connection. A client that connects again is told of those there still are.
+message WatchNotices {}
+
+// Something the user is told, with two answers to choose from, on a connection that watches the
+// notices (WatchNotices). The client has the words, in the user's language.
+message HostNotice {
+  // Names it in HostNoticeGone and HostNoticeAnswer.
+  uint64 notice_id = 1;
+  oneof about {
+    ProgramWaits waits = 2;
+    AppAbsent absent = 3;
+  }
+}
+
+// A program of the guest waits for a part of itself or of what it needs, which cannot come now.
+// The first answer tries again, and the second closes the program.
+message ProgramWaits {
+  // The program's name for the user.
+  string name = 1;
+  // Which of the user's guests it runs in. Empty where there is one alone.
+  string guest = 2;
+  // What the program's window is found by: the task it is of in an Android, and the program's
+  // number in the guest elsewhere. 0 for a program without a window.
+  uint64 number = 3;
+  // It was begun at a terminal, which a dialog would be in the way of.
+  bool at_terminal = 4;
+}
+
+// An app the user opens is not on this computer yet. The first answer opens it once there is a
+// connection, and the second cancels.
+message AppAbsent {
+  string name = 1;
+  // How much is to come.
+  uint64 bytes = 2;
+}
+
+// A notice is to be shown no more, on a connection that watches the notices (WatchNotices).
+message HostNoticeGone {
+  uint64 notice_id = 1;
+}
+
+// How the user answered a notice.
+enum HostNoticeChoice {
+  HOST_NOTICE_CHOICE_UNSPECIFIED = 0;
+  // The first of its two answers, and the second.
+  HOST_NOTICE_CHOICE_FIRST = 1;
+  HOST_NOTICE_CHOICE_SECOND = 2;
+  // It was closed without one.
+  HOST_NOTICE_CHOICE_CLOSED = 3;
+  // It could not be shown.
+  HOST_NOTICE_CHOICE_UNSEEN = 4;
+}
+
+// What the user chose, from a client that watches the notices (WatchNotices). One for a notice
+// that is gone changes nothing.
+message HostNoticeAnswer {
+  uint64 notice_id = 1;
+  HostNoticeChoice choice = 2;
+}
+
 // Asks whether the process with this number is the one the caller's guest's kernel runs in, so
 // a program of the user's answers no other. While a start is under way the answer waits for it.
 message IsKernelProcess {
@@ -3538,10 +3615,22 @@ message Widevine {
   bool restart_needed = 5;
 }
 
+// Which stand-in for Google Play services an add-on image holds. Both take the same package
+// names, so a user has one of them at most.
+enum GappsKind {
+  // Google Play, as from a client that names none.
+  GAPPS_KIND_UNSPECIFIED = 0;
+  GAPPS_KIND_GOOGLE_PLAY = 1;
+  // microG, the open source one, from its own release.
+  GAPPS_KIND_MICROG = 2;
+}
+
 // The Google apps package a user installed: LiteGapps' Core build for their Android, which the
-// service downloaded from LiteGapps' file host.
+// service downloaded from LiteGapps' file host. Or microG's release, which goes on the same
+// add-on disk in the same place: then variant is "microg", version is microG Services' own, md5
+// is empty, and services is absent.
 message GappsPackage {
-  // LiteGapps' name for the build: "core".
+  // LiteGapps' name for the build: "core", or "microg".
   string variant = 1;
   // The build's date, yyyymmdd, from its file name.
   string version = 2;
@@ -3564,6 +3653,9 @@ message GappsPackage {
   // Android 16, whose own build carries Google Play services that do not work there, they
   // come from LiteGapps' build for Android 17. Absent when the build's own are used.
   GappsServices services = 10;
+  // When microG was last installed or updated, in milliseconds since the Unix epoch. 0 for Google
+  // Play, whose store updates it, and for a microG from before this was recorded.
+  int64 updated_unix_ms = 11;
 }
 
 // The LiteGapps Core build of another Android version that the installed Google apps take
@@ -3593,14 +3685,22 @@ message GappsServices {
 // While it works it answers the request id with GappsProgress, as often as there is news; it
 // then answers once more with Gapps, or an error. The connection then ends. Android must be
 // running, because it says which Android version and processor the build is for.
-message InstallGapps {}
+// With kind GAPPS_KIND_MICROG the same is done with microG's newest release. Where the running
+// Android has microG as a part of its system already, a newer release is installed over it, which
+// needs no restart.
+message InstallGapps {
+  GappsKind kind = 1;
+}
 
 // Asks where Google Play stands for the caller. Answered with Gapps.
 message GetGapps {}
 
 // Removes the caller's Google apps. Answered with Gapps. Android goes on using an image it
-// has mounted until it restarts.
-message RemoveGapps {}
+// has mounted until it restarts. Only what kind names is removed: a user who has the other one
+// keeps it.
+message RemoveGapps {
+  GappsKind kind = 1;
+}
 
 // What an InstallGapps is doing.
 enum GappsStage {
@@ -3665,6 +3765,8 @@ message Gapps {
   // does at once. Until then the image stays in use, and a download that fails is tried again
   // later.
   bool services_update_needed = 12;
+  // What the image laid over the running Android holds. Holds only when guest_active.
+  GappsKind active_kind = 13;
 }
 
 // Asks for the device identity of the caller's Android.
@@ -4692,6 +4794,9 @@ message Request {
     IsKernelProcess is_kernel_process = 894;
     TakeScreenshot take_screenshot = 895;
     AnswerCaptureFrame answer_capture_frame = 896;
+    WatchNotices watch_notices = 897;
+    GetFirstSetup get_first_setup = 898;
+    FinishFirstSetup finish_first_setup = 899;
   }
 }
 
@@ -4742,6 +4847,7 @@ message Response {
     JoinedApp joined_app = 891;
     KernelProcess kernel_process = 894;
     Screenshot screenshot = 895;
+    FirstSetup first_setup = 898;
     LogReaderGiven log_reader_given = 75;
   }
 }
@@ -4822,5 +4928,8 @@ message Envelope {
     ShellInputTaken shell_input_taken = 875;
     SharedFoldersWanted shared_folders_wanted = 893;
     SharedFolderStates shared_folder_states = 894;
+    HostNotice host_notice = 897;
+    HostNoticeGone host_notice_gone = 898;
+    HostNoticeAnswer host_notice_answer = 899;
   }
 }

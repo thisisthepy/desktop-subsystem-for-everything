@@ -1,16 +1,19 @@
-//! What sets the kernel's process apart from the guest processes it starts, which run in the same
-//! container: a capability of its own, and a token for them that has less than its own.
+//! What sets the kernel's process apart from the processes it starts, which run in the same
+//! container: a capability of its own, and tokens for them that have less than its own.
 //!
 //! A guest process makes a compartment and connects to the network. What it uses beside that it
 //! is handed, open. The guest's disk, its microphone and its cameras, and the pipes to the host's
 //! programs are the kernel's process's, so they are open to its capability and not to the
 //! container.
 //!
-//! The token is made by the program that starts the kernel's process: a process in a container
-//! makes none with fewer capabilities itself. Windows starts a program with it for the kernel's
-//! process without a privilege, since both tokens were made from the same one.
+//! Who asks the host for names for a guest process ([`crate::answers`]) has a token of its own, with the
+//! network alone.
+//!
+//! The tokens are made by the program that starts the kernel's process: a process in a container
+//! makes none with fewer capabilities itself. Windows starts a program with one for the kernel's
+//! process without a privilege, since all of them were made from the same one.
 
-use super::{capabilities, wide, Capability, Container, OF_ITS_GUESTS};
+use super::{capabilities, listed, wide, Capability, Container, OF_ITS_GUESTS, OF_THEIR_ANSWERS};
 use dsx_base::user::{text_of_sid, OwnedHandle};
 use std::ffi::c_void;
 use std::io::{Error, Result};
@@ -35,9 +38,27 @@ use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, OpenProcessToken, PROCESS_ALL_ACCESS, THREAD_ALL_ACCESS,
 };
 
-/// The variable that says to the kernel's process which of its handles is the token for the guest
-/// processes. In a guest process, which inherits the variable and not the handle, it means nothing.
-const TOKEN: &str = "DSX_GUESTS_TOKEN";
+/// Whom the kernel's process starts, each with a token of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Whose {
+    /// The guest processes.
+    Guests,
+    /// Who asks the host for names for them.
+    Answers,
+}
+
+impl Whose {
+    pub(super) const ALL: [Whose; 2] = [Whose::Answers, Whose::Guests];
+
+    /// The variable that says to the kernel's process which of its handles is the token. In a process
+    /// it starts, which inherits the variable and not the handle, it means nothing.
+    fn variable(self) -> &'static str {
+        match self {
+            Whose::Answers => "DSX_ANSWERS_TOKEN",
+            Whose::Guests => "DSX_GUESTS_TOKEN",
+        }
+    }
+}
 
 /// What a container of a guest's kernel has beside what its programs may use.
 pub(super) struct Kernel {
@@ -45,6 +66,8 @@ pub(super) struct Kernel {
     pub(super) own: Capability,
     /// Those that the guest processes have.
     pub(super) guests: Vec<Capability>,
+    /// Those of who asks for names for them.
+    answers: Vec<Capability>,
 }
 
 impl Kernel {
@@ -54,6 +77,7 @@ impl Kernel {
             // SAFETY: the caller's own identifier.
             own: named(&unsafe { text_of_sid(container) }?)?,
             guests: capabilities(&OF_ITS_GUESTS)?,
+            answers: capabilities(&OF_THEIR_ANSWERS)?,
         })
     }
 }
@@ -203,8 +227,8 @@ fn token_of(process: HANDLE, access: u32) -> Result<OwnedHandle> {
     }
 }
 
-/// Lets the programs of this process's container ask what the token of `process`, a guest process
-/// that this one just started, has in it. The process itself is one of them: Windows' DNS client
+/// Lets the programs of this process's container ask what the token of `process`, which this one just
+/// started, has in it. The process itself is one of them: Windows' DNS client
 /// asks it of the token of the process it runs in, and finds no name where it may not.
 ///
 /// This is said of the token alone. On a process or a thread the same right is one to change its
@@ -245,10 +269,12 @@ fn own_container() -> Result<&'static [u8]> {
 }
 
 impl Container {
-    /// The token that the kernel's process starts guest processes with, which a new process may
-    /// inherit.
-    pub(super) fn for_guests(&self, kernel: &Kernel) -> Result<OwnedHandle> {
-        let token = self.made(self.of_guests())?;
+    /// The token that the kernel's process starts `whose` with, which a new process may inherit.
+    pub(super) fn token_of(&self, kernel: &Kernel, whose: Whose) -> Result<OwnedHandle> {
+        let token = self.made(listed(match whose {
+            Whose::Answers => &kernel.answers,
+            Whose::Guests => &kernel.guests,
+        }))?;
         // Another guest process may wait for what one makes and change nothing of it, its threads
         // among it. The kernel's process has a thread that holds one of the kernel's locks run.
         by_default(
@@ -293,17 +319,24 @@ impl Container {
     }
 }
 
-/// The variables of a new process, those in `block` or this process's own where it is null, and the
-/// one that says that its handle `token` is the token for guest processes.
+/// The variables of a new process, those in `block` or this process's own where it is null, and for
+/// each of `tokens` the one that says which of its handles that is.
 ///
 /// # Safety
 ///
 /// `block` is null or variables as Windows gives them: each ends with a zero, and an empty one is
 /// the last.
-pub(super) unsafe fn told(block: *const u16, token: HANDLE) -> Vec<u16> {
-    let value = (token as usize).to_string();
+pub(super) unsafe fn told(block: *const u16, tokens: &[(Whose, HANDLE)]) -> Vec<u16> {
+    let values = tokens
+        .iter()
+        .map(|&(whose, it)| (whose.variable(), (it as usize).to_string()));
+    let values: Vec<_> = values.collect();
     if block.is_null() {
-        return crate::child::with_variable(TOKEN, &value);
+        let given: Vec<_> = values
+            .iter()
+            .map(|(which, value)| (*which, value.as_str()))
+            .collect();
+        return crate::child::with_variables(&given);
     }
     let mut all = Vec::new();
     let mut at = block;
@@ -326,19 +359,36 @@ pub(super) unsafe fn told(block: *const u16, token: HANDLE) -> Vec<u16> {
         let end = variable.char_indices().skip(1).find(|&(_, it)| it == '=');
         variable[..end.map_or(variable.len(), |(at, _)| at)].to_uppercase()
     };
-    all.retain(|variable| name(variable) != TOKEN);
-    let place = all.partition_point(|variable| name(variable).as_str() < TOKEN);
-    all.insert(place, format!("{TOKEN}={value}"));
+    for (which, value) in values {
+        all.retain(|variable| name(variable) != which);
+        let place = all.partition_point(|variable| name(variable).as_str() < which);
+        all.insert(place, format!("{which}={value}"));
+    }
     let mut made: Vec<u16> = all.iter().flat_map(|it| wide(it.as_ref())).collect();
     made.push(0);
     made
 }
 
-/// The token to start guest processes with, when the program that started this one gave it one.
-pub(crate) fn token() -> Option<HANDLE> {
-    static GIVEN: OnceLock<Option<usize>> = OnceLock::new();
-    let given = GIVEN.get_or_init(|| std::env::var(TOKEN).ok()?.parse().ok());
-    given.map(|token| token as HANDLE)
+/// The token to start `whose` with, which the program that started this one gave it. `None` in no
+/// container, where all that is started has what this process has. A process in one that was given no
+/// token starts nothing.
+pub(crate) fn token_for(whose: Whose) -> Result<Option<HANDLE>> {
+    static GIVEN: [OnceLock<Option<usize>>; 2] = [OnceLock::new(), OnceLock::new()];
+    let given = GIVEN[whose as usize]
+        .get_or_init(|| std::env::var(whose.variable()).ok()?.parse().ok())
+        .map(|token| token as HANDLE);
+    chosen(given, super::contained())
+}
+
+/// As [`token_for`], for a process that was `given` a token, and is `contained` in a container.
+fn chosen(given: Option<HANDLE>, contained: bool) -> Result<Option<HANDLE>> {
+    match (given, contained) {
+        (Some(token), _) => Ok(Some(token)),
+        (None, false) => Ok(None),
+        (None, true) => Err(Error::other(
+            "whoever started this program in its container gave it no token to start it with",
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -358,10 +408,12 @@ mod tests {
     };
     use windows_sys::Win32::System::Pipes::CreatePipe;
     use windows_sys::Win32::System::Threading::{
-        CreateProcessAsUserW, TerminateProcess, CREATE_SUSPENDED, DETACHED_PROCESS,
-        PROCESS_CREATE_PROCESS, PROCESS_DUP_HANDLE, PROCESS_INFORMATION,
-        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ, STARTUPINFOW, THREAD_QUERY_INFORMATION,
-        THREAD_SET_INFORMATION, THREAD_SUSPEND_RESUME,
+        CreateProcessAsUserW, GetProcessMitigationPolicy, ProcessChildProcessPolicy,
+        ProcessDynamicCodePolicy, ProcessExtensionPointDisablePolicy, ProcessImageLoadPolicy,
+        TerminateProcess, CREATE_SUSPENDED, DETACHED_PROCESS, PROCESS_CREATE_PROCESS,
+        PROCESS_DUP_HANDLE, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_VM_READ, STARTUPINFOW, THREAD_QUERY_INFORMATION, THREAD_SET_INFORMATION,
+        THREAD_SUSPEND_RESUME,
     };
 
     /// A program of the system's that reads its input to the end.
@@ -386,7 +438,12 @@ mod tests {
         }
 
         fn for_guests(&self) -> OwnedHandle {
-            self.1.for_guests(self.1.kernel.as_ref().unwrap()).unwrap()
+            self.token_of(Whose::Guests)
+        }
+
+        fn token_of(&self, whose: Whose) -> OwnedHandle {
+            let kernel = self.1.kernel.as_ref().unwrap();
+            self.1.token_of(kernel, whose).unwrap()
         }
 
         /// Whether the kernel's process and a guest process may open the process or thread `object`
@@ -435,7 +492,28 @@ mod tests {
     #[test]
     fn x_fr2_a_guest_process_has_the_capabilities_it_uses_and_no_other() {
         let made = Made::new("few");
-        let token = made.for_guests();
+        let network = [
+            "internetClient",
+            "internetClientServer",
+            "privateNetworkClientServer",
+        ];
+        has_alone(&made, Whose::Answers, &network);
+        let more = [&["hypervisorPlatform"], &network[..]].concat();
+        has_alone(&made, Whose::Guests, &more);
+    }
+
+    #[test]
+    fn x_fr2_a_process_in_a_container_starts_none_without_the_token_for_it() {
+        let token = 40 as HANDLE;
+        assert_eq!(chosen(Some(token), true).unwrap(), Some(token));
+        assert_eq!(chosen(None, false).unwrap(), None);
+        let why = chosen(None, true).unwrap_err();
+        assert!(why.to_string().contains("no token"), "{why}");
+    }
+
+    /// Looks that the token for `whose` is of the container and has the capabilities `uses`, and no other.
+    fn has_alone(made: &Made, whose: Whose, uses: &[&str]) {
+        let token = made.token_of(whose);
         let mut told = [0usize; 256];
         let mut length = 0;
         let mut ask = |what| {
@@ -461,13 +539,7 @@ mod tests {
                 (&raw const (*groups).Groups).cast::<SID_AND_ATTRIBUTES>(),
                 (*groups).GroupCount as usize,
             );
-            let uses = [
-                "hypervisorPlatform",
-                "internetClient",
-                "internetClientServer",
-                "privateNetworkClientServer",
-            ];
-            assert_eq!(has.len(), uses.len());
+            assert_eq!(has.len(), uses.len(), "{whose:?}");
             for name in uses {
                 let wanted = Capability::named(name).unwrap();
                 assert!(has.iter().any(|one| EqualSid(one.Sid, wanted.0) != 0));
@@ -494,7 +566,7 @@ mod tests {
                 may(&kernel, FILE_GENERIC_READ),
                 may(&guests, FILE_GENERIC_READ),
             ]);
-            made.1.admit(&folder, super::super::Right::None).unwrap();
+            made.1.dismiss(&folder).unwrap();
         }
         let closed = !may(&kernel, FILE_GENERIC_READ);
         std::fs::remove_dir_all(&folder).unwrap();
@@ -527,6 +599,34 @@ mod tests {
         ];
         assert_eq!(made.may(started.handle(), rights), [[true, false]; 3]);
         let _ = kept.write_all(b"a\r\n");
+        drop((input, kept));
+        assert_eq!(started.wait().unwrap(), 0);
+    }
+
+    #[test]
+    fn x_fr2_the_kernels_process_is_refused_from_its_start_what_it_has_no_use_for() {
+        let made = Made::new("limits");
+        let (input, kept) = crate::child::pipe().unwrap();
+        let input = std::fs::File::from(input);
+        let nowhere = std::fs::File::options().write(true).open("NUL").unwrap();
+        let started = made
+            .1
+            .start(&reader(), &[], Some((&input, &nowhere)))
+            .unwrap();
+        let policy = |which| {
+            let mut word = 0u32;
+            // SAFETY: each policy asked for is one word of flags, and the process is open.
+            let told = unsafe {
+                GetProcessMitigationPolicy(started.handle(), which, (&raw mut word).cast(), 4)
+            };
+            assert_ne!(told, 0, "{which}: {}", Error::last_os_error());
+            word
+        };
+        assert_eq!(policy(ProcessExtensionPointDisablePolicy) & 1, 1);
+        assert_eq!(policy(ProcessImageLoadPolicy) & 3, 3);
+        // What it needs: it starts the guest processes and makes code of the guest's filters.
+        assert_eq!(policy(ProcessChildProcessPolicy) & 1, 0);
+        assert_eq!(policy(ProcessDynamicCodePolicy) & 1, 0);
         drop((input, kept));
         assert_eq!(started.wait().unwrap(), 0);
     }
@@ -635,7 +735,7 @@ mod tests {
         let writes = FILE_GENERIC_READ | FILE_GENERIC_WRITE;
         let may = || open::may(&token, &folder.join("file"), writes).unwrap();
         let admitted = may();
-        made.1.admit(&folder, super::super::Right::None).unwrap();
+        made.1.dismiss(&folder).unwrap();
         let dismissed = !may();
         std::fs::remove_dir_all(&folder).unwrap();
         assert!(admitted && dismissed);
@@ -657,11 +757,18 @@ mod tests {
             "Zed=z",
         ]);
         // SAFETY: a whole block. The handle is only written as a number.
-        let made = unsafe { told(users.as_ptr(), 40 as HANDLE) };
+        let made = unsafe {
+            let tokens = [
+                (Whose::Answers, 44 as HANDLE),
+                (Whose::Guests, 40 as HANDLE),
+            ];
+            told(users.as_ptr(), &tokens)
+        };
         assert_eq!(
             made,
             block(&[
                 "=C:=C:\\",
+                "DSX_ANSWERS_TOKEN=44",
                 "DSX_GUESTS_TOKEN=40",
                 "Path=C:\\Windows",
                 "Zed=z"

@@ -6,8 +6,8 @@
 //! sandboxed program.
 //!
 //! The guest is kept from the host's own services ([`dsx_kernel::guard`]). Every connection and
-//! datagram of the guest's is made by the kernel's process, or by a guest process on the way to a
-//! proxy, and they ask the guard before each. The sandbox stands behind that for a process that
+//! datagram of the guest's is made by the kernel's process, or by who asks for the way to a
+//! proxy for a guest process ([`crate::answers`]), and they ask the guard before each. The sandbox stands behind that for a process that
 //! no longer does as it was written, as far as its language goes. It names an address as
 //! `localhost` or as any, never one of the host's others, and it cannot tell an answer to a
 //! datagram from a question. So it refuses connections (TCP) to the host's loopback, and every
@@ -444,6 +444,19 @@ impl Container {
     /// A sandbox goes with its programs: there is nothing to forget.
     pub(crate) fn remove(_name: &str) -> Result<()> {
         Ok(())
+    }
+
+    pub(crate) fn leave(&self, name: &str) -> Result<()> {
+        Self::remove(name)
+    }
+
+    /// Who is let in is of this container alone, whatever others of its name were let into.
+    pub(crate) fn dismiss(&self, folder: &Path) -> Result<()> {
+        self.expel(folder)
+    }
+
+    pub(crate) fn expel(&self, folder: &Path) -> Result<()> {
+        self.admit(folder, Right::None)
     }
 
     /// What the host sees a program inside as: the user it runs as.

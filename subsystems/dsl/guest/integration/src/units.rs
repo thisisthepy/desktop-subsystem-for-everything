@@ -4,6 +4,9 @@
 /// Where a distribution finds this program.
 pub const PROGRAM: &str = "/run/dsl/parts/integration/dsl-integration";
 
+/// The command that converts a path, which is that program by another name.
+pub const PATH_PROGRAM: &str = "/usr/bin/dsl-path";
+
 /// The system's units: the name, the text, and whether it starts with the distribution.
 pub fn system() -> Vec<(&'static str, String, bool)> {
     vec![

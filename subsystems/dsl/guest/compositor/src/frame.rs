@@ -88,10 +88,12 @@ pub fn frame_size(drawn: (i32, i32), asked: Option<(u32, u32)>, scale: f64) -> (
     }
 }
 
-/// Where the changed part of a layer's image is in the frame.
-fn changed_in_frame(layer: &Layer, place: &Rect, changed: &Rect) -> Rect {
-    let [left, top, right, bottom] = layer.crop;
-    if layer.turn != Turn::None || right <= left || bottom <= top {
+/// Where the changed part of a layer's image is in the frame. The part of the image that is shown
+/// is the one that lies at the layer's place there, after both were cut to the frame.
+fn changed_in_frame(shape: &Shape, changed: &Rect) -> Rect {
+    let place = &shape.place;
+    let [left, top, right, bottom] = shape.crop;
+    if shape.turn != Turn::None || right <= left || bottom <= top {
         return *place;
     }
     let across = place.width() as f32 / (right - left);
@@ -186,7 +188,7 @@ impl History {
                 .zip(&shapes)
                 .filter_map(|(layer, shape)| {
                     let changed = layer.changed.as_ref()?;
-                    Some(changed_in_frame(layer, &shape.place, changed))
+                    Some(changed_in_frame(shape, changed))
                 })
                 .fold(Rect::default(), |all, one| all.unite(&one))
         };
@@ -263,6 +265,41 @@ mod tests {
         };
         assert_eq!(layers[0].place, Rect::sized(100, 100));
         assert_eq!(layers[0].crop, [10.0, 10.0, 110.0, 110.0]);
+    }
+
+    /// GTK keeps 12 units clear around a window for its own edges, also where the window is said
+    /// to be in a frame. The buffer has them, the window has not, so a place in the one is not
+    /// the same place in the other.
+    #[test]
+    fn lfr4_what_changed_in_a_window_with_a_margin_is_drawn_from_its_first_row_on() {
+        const MARGIN: f64 = 12.0;
+        for scale in [1.0_f64, 1.5, 2.0] {
+            let at = |units: f64| (units * scale).round() as i32;
+            let size = (at(360.0) as u32, at(600.0) as u32);
+            let buffer = (at(384.0) as u32, at(624.0) as u32);
+            let mut only = layer(1, [-MARGIN, -MARGIN, 384.0, 624.0], buffer);
+            only.showable = false;
+            let mut history = History::default();
+            history.next(size, &[only.clone()], scale);
+            // A button of the header bar, 6 units below the window's top.
+            let button = Rect {
+                left: at(100.0),
+                top: at(6.0),
+                right: at(190.0),
+                bottom: at(40.0),
+            };
+            let margin = at(MARGIN);
+            only.changed = Some(Rect {
+                left: button.left + margin,
+                top: button.top + margin,
+                right: button.right + margin,
+                bottom: button.bottom + margin,
+            });
+            let Plan::Compose { changed, .. } = history.next(size, &[only], scale) else {
+                panic!("a buffer the host cannot show was posted");
+            };
+            assert_eq!(changed, button, "at {scale}");
+        }
     }
 
     #[test]

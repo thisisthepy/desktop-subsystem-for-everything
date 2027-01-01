@@ -3,32 +3,6 @@ import XCTest
 
 @testable import DsxSettingsCore
 
-/// A subsystem that says what a test has it say, and keeps what it was asked.
-private final class FakeSubsystem: Subsystem, @unchecked Sendable {
-    let lines: [String]
-    var refusal: String?
-    var answer = ""
-    private(set) var asked: [[String]] = []
-    private(set) var followed = 0
-
-    init(_ lines: [String]) { self.lines = lines }
-
-    func run(_ words: [String]) async throws -> String {
-        asked.append(words)
-        if let refusal { throw Failure(refusal) }
-        return answer
-    }
-
-    /// It says its lines and ends.
-    func follow() -> AsyncThrowingStream<String, Error> {
-        followed += 1
-        return AsyncThrowingStream { stream in
-            lines.forEach { stream.yield($0) }
-            stream.finish()
-        }
-    }
-}
-
 @MainActor
 final class SettingsTests: XCTestCase {
     private nonisolated static let folder = URL(fileURLWithPath: #filePath)
@@ -44,10 +18,14 @@ final class SettingsTests: XCTestCase {
         {"name":"boot-command","switch":false,"value":"date","chosen":true},\
         {"name":"hosts-file","switch":true,"value":"on","chosen":false}],\
         "shares":[{"name":"Documents","on":true}],"folders":["/Users/me/work"],\
+        "disks":[{"disk":"/dev/disk4","name":"sda","places":["/media/disk4p1"]},\
+        {"disk":"/Users/me/a disk.img","name":"sdb","places":[]}],\
         "ports":[{"port":3000,"program":"node","listening":true,"open":true,"host_port":3000,\
         "taken":false,"changeable":true},\
         {"port":8000,"udp":true,"program":"","listening":false,"open":false,"host_port":9000,\
         "taken":true,"changeable":true}],\
+        "desktops":[{"id":"zorin-18-core","name":"Zorin OS 18 Core","recommended":true,"added":true,"keeps_programs":false,"state":"stopped","problem":""},\
+        {"id":"gnome","name":"GNOME","recommended":false,"added":false,"keeps_programs":true,"state":"","problem":""}],\
         "features":{"always":2097152,"shared":4096,\
         "options":[{"name":"unused-features","switch":true,"value":"on"},{"name":"days-once","switch":false,"value":"7"}],\
         "features":[{"name":"bash","state":"always","chosen":false,"size":0,"frees":0,"comes":0,"last_used":null},\
@@ -76,6 +54,24 @@ final class SettingsTests: XCTestCase {
         XCTAssertEqual(model.items[0].instance.ports.count, 2)
         XCTAssertTrue(model.items[1].instance.ports.isEmpty)
         XCTAssertNil(model.notice)
+    }
+
+    func test_x_fr39_a_desktop_is_under_its_distribution_and_says_whose_programs_it_has() async throws {
+        let subsystem = FakeSubsystem([Self.two])
+        let model = await self.model(subsystem)
+        let ubuntu = model.items[0]
+        // One that a program does not speak of has none.
+        XCTAssertNil(model.items[1].instance.desktops)
+        let desktops = try XCTUnwrap(ubuntu.instance.desktops)
+        XCTAssertTrue(desktops[0].text(texts).hasPrefix("Stopped\nIt has its own files."))
+        XCTAssertEqual(desktops[1].text(texts), "The programs you installed in this distribution stay available.")
+        XCTAssertEqual(desktops.map(\.deletesFiles), [true, false])
+        await model.desktop(desktops[1], of: ubuntu, adds: true)
+        await model.desktop(desktops[0], of: ubuntu, adds: false)
+        XCTAssertEqual(subsystem.asked, [
+            ["desktop", "ubuntu-24.04", "add", "gnome"],
+            ["desktop", "ubuntu-24.04", "remove", "zorin-18-core"],
+        ])
     }
 
     func test_x_fr38_features_are_shown_found_added_and_removed() async throws {
@@ -207,6 +203,15 @@ final class SettingsTests: XCTestCase {
         XCTAssertNil(model.refused)
     }
 
+    func test_l_fr16_a_disk_is_shown_where_it_is_and_taken_away_by_its_name() async {
+        let subsystem = FakeSubsystem([Self.two])
+        let model = await self.model(subsystem)
+        let disks = model.items[0].instance.disks ?? []
+        XCTAssertEqual(disks.map(\.place), ["/media/disk4p1", "/dev/sdb"])
+        await model.detach(disks[1], from: model.items[0])
+        XCTAssertEqual(subsystem.asked, [["unmount", "/Users/me/a disk.img"]])
+    }
+
     func test_l_fr17_the_app_checks_and_updates_only_when_it_is_asked() async throws {
         let subsystem = FakeSubsystem([Self.two])
         let model = await self.model(subsystem)
@@ -237,6 +242,13 @@ final class SettingsTests: XCTestCase {
         update.done(.success(subsystem.answer))
         XCTAssertEqual(update.button(texts), "Update")
         XCTAssertEqual(update.press(), ["update"])
+        // Another user's distributions run, which only the program knows.
+        var others = Update(kind: dsl)
+        others.told(report)
+        _ = others.press()
+        others.done(.success(#"{"version":"0.1.0","newer":"0.2.0","stops":true}"#))
+        XCTAssertEqual(others.button(texts), "Shut down and update")
+        XCTAssertEqual(others.press(), ["update", "--stop"])
         report.version = "0.2.0"
         update.told(report)
         XCTAssertEqual(update.title, "DSL 0.2.0")

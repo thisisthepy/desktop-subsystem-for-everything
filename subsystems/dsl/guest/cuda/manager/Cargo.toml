@@ -1,0 +1,15 @@
+[package]
+name = "dsl-guest-cuda-manager"
+version = "0.1.0"
+description = "What a container finds as nvidia-smi: it has the host's say what the GPU is and does"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "dsl-gpu"
+path = "src/main.rs"
+
+[dependencies]
+dsl-cuda-link = { path = "../link" }

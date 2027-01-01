@@ -8,6 +8,7 @@
 //! - [`packed`]: the files as their maker packs them.
 //! - [`chosen`]: which parts a new system of an edition has, and which version of each.
 //! - [`says`]: what a part sets.
+//! - [`edition`]: what the edition sets of it otherwise.
 //! - [`network`]: what a part has of the network.
 //! - [`drivers`]: which drivers are for which devices, in the two files that a system has of that.
 //! - [`places`]: which folders and files a part has, and where.
@@ -20,6 +21,7 @@ pub mod beside;
 pub mod chosen;
 pub mod doors;
 pub mod drivers;
+pub mod edition;
 pub mod events;
 pub mod made;
 pub mod network;
@@ -55,6 +57,8 @@ pub trait Store: Sync {
     fn unpacker(&self) -> io::Result<Vec<u8>>;
     /// The file that says which editions are made of another one. `None` for a system without it.
     fn editions(&self) -> io::Result<Option<Vec<u8>>>;
+    /// The file that says what `edition` sets otherwise. `None` for a system without it.
+    fn of_edition(&self, edition: &str) -> io::Result<Option<Vec<u8>>>;
 }
 
 /// The system that is installed in a folder.
@@ -66,6 +70,14 @@ impl Installed {
             Told::Parts => "WinSxS/Manifests",
             Told::Packages => "servicing/Packages",
         })
+    }
+
+    /// The file at `path` in the system's folder, if there is one.
+    fn any(&self, path: &str) -> io::Result<Option<Vec<u8>>> {
+        match std::fs::read(self.0.join(path)) {
+            Err(why) if why.kind() == io::ErrorKind::NotFound => Ok(None),
+            file => file.map(Some),
+        }
     }
 }
 
@@ -96,10 +108,11 @@ impl Store for Installed {
     }
 
     fn editions(&self) -> io::Result<Option<Vec<u8>>> {
-        match std::fs::read(self.0.join(EDITIONS)) {
-            Err(why) if why.kind() == io::ErrorKind::NotFound => Ok(None),
-            file => file.map(Some),
-        }
+        self.any(EDITIONS)
+    }
+
+    fn of_edition(&self, edition: &str) -> io::Result<Option<Vec<u8>>> {
+        self.any(&edition::file(edition))
     }
 }
 
@@ -172,6 +185,7 @@ pub mod testing {
         pub of_parts: BTreeMap<String, Vec<u8>>,
         pub unpacker: Vec<u8>,
         pub editions: Option<Vec<u8>>,
+        pub of_editions: BTreeMap<String, Vec<u8>>,
     }
 
     impl Files {
@@ -204,6 +218,10 @@ pub mod testing {
 
         fn editions(&self) -> io::Result<Option<Vec<u8>>> {
             Ok(self.editions.clone())
+        }
+
+        fn of_edition(&self, edition: &str) -> io::Result<Option<Vec<u8>>> {
+            Ok(self.of_editions.get(edition).cloned())
         }
     }
 }

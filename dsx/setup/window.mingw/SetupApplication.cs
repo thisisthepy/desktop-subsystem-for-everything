@@ -9,6 +9,7 @@ namespace Dsx.Setup
     using System.Windows;
     using System.Windows.Interop;
     using System.Windows.Threading;
+    using Microsoft.Win32;
     using WixToolset.BootstrapperApplicationApi;
     using ErrorEventArgs = WixToolset.BootstrapperApplicationApi.ErrorEventArgs;
     using StartupEventArgs = WixToolset.BootstrapperApplicationApi.StartupEventArgs;
@@ -53,6 +54,10 @@ namespace Dsx.Setup
         private bool applied;
         private bool installed;
         private bool newerInstalled;
+        /// <summary>Whether the computer had the subsystem before this run: an older release's
+        /// bundle or package, or this package.</summary>
+        private bool replaces;
+        private SettingsOpening settingsOpening;
         private bool autoClose;
         private bool restartRequired;
         private bool restartAccepted;
@@ -192,6 +197,12 @@ namespace Dsx.Setup
             if (exitCode == ErrorSuccess && this.restartRequired)
             {
                 exitCode = this.restartAccepted ? ErrorSuccessRebootInitiated : ErrorSuccessRebootRequired;
+            }
+
+            // The last screen is closed: setup has ended for the user.
+            if (this.settingsOpening == SettingsOpening.Now)
+            {
+                this.OpenSettings();
             }
 
             this.hiddenWindow?.Dispose();
@@ -468,6 +479,45 @@ namespace Dsx.Setup
             }
         }
 
+        /// <summary>Opens the subsystem's settings app, as the user.</summary>
+        private void OpenSettings()
+        {
+            var program = this.Subsystem.SettingsProgram;
+            if (program == null || !File.Exists(program))
+            {
+                return;
+            }
+
+            try
+            {
+                SettingsOpener.Open(program);
+            }
+            catch (Exception e)
+            {
+                this.Log("could not open the settings app: " + e.Message);
+            }
+        }
+
+        /// <summary>Has Windows open the settings app once, when the user signs in after the
+        /// restart.</summary>
+        private void OpenSettingsAtSignIn()
+        {
+            var program = this.Subsystem.SettingsProgram;
+            if (program == null)
+            {
+                return;
+            }
+
+            try
+            {
+                SettingsOpener.OpenAtSignIn(program, Names.Setup + "Settings");
+            }
+            catch (Exception e)
+            {
+                this.Log("could not have the settings app open after the restart: " + e.Message);
+            }
+        }
+
         // ---- Detect ----
 
         protected override void OnDetectBegin(DetectBeginEventArgs args)
@@ -478,12 +528,33 @@ namespace Dsx.Setup
 
         protected override void OnDetectRelatedBundle(DetectRelatedBundleEventArgs args)
         {
-            if (args.RelationType == RelationType.Upgrade && this.engine.CompareVersions(args.Version, this.Version) > 0)
+            if (args.RelationType == RelationType.Upgrade)
             {
-                this.newerInstalled = true;
+                this.replaces = true;
+                if (this.engine.CompareVersions(args.Version, this.Version) > 0)
+                {
+                    this.newerInstalled = true;
+                }
             }
 
             base.OnDetectRelatedBundle(args);
+        }
+
+        protected override void OnDetectRelatedMsiPackage(DetectRelatedMsiPackageEventArgs args)
+        {
+            // Another version of the package, installed with or without a bundle of its own.
+            this.replaces = true;
+            base.OnDetectRelatedMsiPackage(args);
+        }
+
+        protected override void OnDetectPackageComplete(DetectPackageCompleteEventArgs args)
+        {
+            if (args.PackageId == Names.PackageId && args.State == PackageState.Present)
+            {
+                this.replaces = true;
+            }
+
+            base.OnDetectPackageComplete(args);
         }
 
         protected override void OnDetectComplete(DetectCompleteEventArgs args)
@@ -796,6 +867,20 @@ namespace Dsx.Setup
             {
                 this.dispatcher.InvokeShutdown();
                 return;
+            }
+
+            if (status >= 0)
+            {
+                this.settingsOpening = SettingsAfterSetup.Decide(
+                    this.command.Display == Display.Full,
+                    this.PlannedAction == LaunchAction.Install,
+                    this.replaces,
+                    this.restartRequired,
+                    SettingsOpener.IsPerson());
+                if (this.settingsOpening == SettingsOpening.AfterRestart)
+                {
+                    this.OpenSettingsAtSignIn();
+                }
             }
 
             // A stop that came too late is said on the screen, even when the window was to close

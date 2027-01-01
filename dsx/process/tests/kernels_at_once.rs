@@ -2,7 +2,7 @@
 //! one user's: neither keeps the other from starting.
 #![cfg(windows)]
 
-use dsx_process::contain::Container;
+use dsx_process::contain::{contained, Container};
 use dsx_process::sign::Signing;
 use std::io::Result;
 use std::path::Path;
@@ -74,4 +74,31 @@ fn fr28_the_sign_in_is_offered_for_two_kernels_at_once() {
         found.unwrap();
     }
     assert!(gone.is_err(), "the pipe stayed when nobody kept it");
+}
+
+const LEFT: &str = "x_fr39_a_kernel_that_ends_takes_nothing_from_another_in_its_container";
+
+/// Two kernels of one user share a container and the folder of their programs. The one that goes on starts
+/// a program for each new process of its guest.
+#[test]
+fn x_fr39_a_kernel_that_ends_takes_nothing_from_another_in_its_container() {
+    if contained() {
+        return;
+    }
+    let program = std::env::current_exe().unwrap();
+    let programs = program.parent().unwrap();
+    let name = format!("dsx.test.left.{}", std::process::id());
+    let [ends, goes_on] = [(); 2].map(|()| {
+        let container = Container::open(&name).unwrap();
+        container.admit(programs).unwrap();
+        container
+    });
+    ends.dismiss(programs).unwrap();
+    ends.leave(&name).unwrap();
+    drop(ends);
+    let run = goes_on.start(&program, &["--exact", LEFT]);
+    let ended = run.and_then(|run| run.wait());
+    goes_on.dismiss(programs).unwrap();
+    goes_on.leave(&name).unwrap();
+    assert_eq!(ended.unwrap(), 0);
 }

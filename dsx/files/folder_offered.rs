@@ -31,7 +31,7 @@ use crate::passing::LONGEST;
 use super::coming::{Bringing, Brought, NEWS, WANTS};
 use super::host::{self, For};
 use super::{
-    errno, About, Change, Entry, Errno, Opened, Opener, Own, Passing, Shared, Shelf, FILE,
+    errno, About, Change, Entry, Errno, LentDisk, Opened, Opener, Own, Passing, Shared, Shelf, FILE,
 };
 
 /// How much of an answer one message has. A longer answer goes in several.
@@ -106,6 +106,10 @@ const CHANGE: u8 = 8;
 const CHANGE_OPEN: u8 = 9;
 const LIST: u8 = 10;
 const SYNC: u8 = 11;
+const SHOW_LINKS: u8 = 12;
+const LINK_TEXT: u8 = 13;
+const MAKE_LINK: u8 = 14;
+const LINK: u8 = 15;
 
 /// What a [`Change`] changes.
 const LENGTH: u8 = 0;
@@ -189,7 +193,7 @@ impl<'a> Request<'a> {
             OPEN => ![For::Looking, For::Reading, For::ReadingDirect]
                 .into_iter()
                 .any(|purpose| purpose as u8 == self.how),
-            LOOK | SPELLED | SPACE | LIST | SYNC => false,
+            LOOK | SPELLED | SPACE | LIST | SYNC | SHOW_LINKS | LINK_TEXT => false,
             _ => true,
         }
     }
@@ -224,11 +228,14 @@ impl Rest<'_> {
     fn about(&mut self) -> Option<About> {
         let mut half = || self.take().map(u32::from_le_bytes);
         let [kind, links, read_only, folds] = [half()?, half()?, half()?, half()?];
+        let mode = half()?;
         Some(About {
             kind,
             links,
             read_only,
             folds,
+            mode,
+            rest: 0,
             id: self.number()?,
             born: self.number()? as i64,
             read: self.number()? as i64,
@@ -256,7 +263,13 @@ fn write_entry(entry: &Entry, into: &mut Vec<u8>) {
 }
 
 fn write_about(about: &About, into: &mut Vec<u8>) {
-    for half in [about.kind, about.links, about.read_only, about.folds] {
+    for half in [
+        about.kind,
+        about.links,
+        about.read_only,
+        about.folds,
+        about.mode,
+    ] {
         into.extend(half.to_le_bytes());
     }
     into.extend(about.id.to_le_bytes());
@@ -399,8 +412,19 @@ impl Offered {
         self.offer(name, path, true)
     }
 
+    /// Lends the kernel's process a disk that this program has open, by the folder `name`, in which it is
+    /// `/disk` and nothing else is. That process cannot open the file or the device itself, and has it no
+    /// longer once [`Offered::remove`] returns.
+    pub fn lend_disk(&self, name: &str, disk: LentDisk) -> Result<()> {
+        let only_read = !disk.is_written();
+        self.offer_own(name, Own::of_disk(disk), only_read)
+    }
+
     fn offer(&self, name: &str, path: &Path, only_read: bool) -> Result<()> {
-        let own = Own::unseen(path)?;
+        self.offer_own(name, Own::unseen(path)?, only_read)
+    }
+
+    fn offer_own(&self, name: &str, own: Own, only_read: bool) -> Result<()> {
         let told = {
             let mut state = lock(&self.0);
             if state.shares.iter().any(|share| share.name == name) {
@@ -644,6 +668,7 @@ fn answer(own: &Own, request: &Request<'_>, file: Option<File>) -> Answer {
             let opened = own.open(path, purpose)?;
             write_about(&opened.about, &mut bytes);
             bytes.extend(opened.drive.to_le_bytes());
+            bytes.extend(opened.sector.to_le_bytes());
             let given = opened.about.kind == FILE && !matches!(purpose, For::Looking);
             return Ok((bytes, opened.file.filter(|_| given)));
         }
@@ -663,6 +688,10 @@ fn answer(own: &Own, request: &Request<'_>, file: Option<File>) -> Answer {
             }
         }
         SYNC => own.sync(path, request.id)?,
+        SHOW_LINKS => own.show_links(path)?,
+        LINK_TEXT => bytes.extend(own.link_text(path)?.as_bytes()),
+        MAKE_LINK => write_about(&own.make_link(path, request.other)?, &mut bytes),
+        LINK => own.link(path, request.other)?,
         CHANGE => own.change(path, request.id, request.change().ok_or(errno::EINVAL)?)?,
         CHANGE_OPEN => {
             let file = file.ok_or(errno::EBADF)?;
@@ -855,7 +884,13 @@ impl Opener for Remote {
         let (bytes, file) = self.asking.ask(&request, None)?;
         let mut rest = Rest(&bytes);
         let (about, drive) = (rest.about().zip(rest.number())).ok_or(errno::EIO)?;
-        Ok(Opened { file, drive, about })
+        let sector = rest.number().ok_or(errno::EIO)?;
+        Ok(Opened {
+            file,
+            drive,
+            about,
+            sector,
+        })
     }
 
     fn look(&self, path: &str) -> std::result::Result<About, Errno> {
@@ -902,6 +937,41 @@ impl Opener for Remote {
         Ok(entries)
     }
 
+    fn entries(
+        &self,
+        _folder: &File,
+        _path: &str,
+        _drive: u64,
+    ) -> std::result::Result<Vec<Entry>, Errno> {
+        // An open folder is never given, so nobody has one of these to list.
+        Err(errno::EIO)
+    }
+
+    fn show_links(&self, drives: &str) -> std::result::Result<(), Errno> {
+        self.ask(SHOW_LINKS, 0, drives).map(drop)
+    }
+
+    fn link_text(&self, path: &str) -> std::result::Result<String, Errno> {
+        String::from_utf8(self.ask(LINK_TEXT, 0, path)?).map_err(|_| errno::EIO)
+    }
+
+    fn make_link(&self, path: &str, text: &str) -> std::result::Result<About, Errno> {
+        let request = Request {
+            other: text,
+            ..self.request(MAKE_LINK, 0, path)
+        };
+        let (bytes, _) = self.asking.ask(&request, None)?;
+        Rest(&bytes).about().ok_or(errno::EIO)
+    }
+
+    fn link(&self, from: &str, to: &str) -> std::result::Result<(), Errno> {
+        let request = Request {
+            other: to,
+            ..self.request(LINK, 0, from)
+        };
+        self.asking.ask(&request, None).map(drop)
+    }
+
     fn sync(&self, path: &str, id: u64) -> std::result::Result<(), Errno> {
         let request = Request {
             id,
@@ -937,7 +1007,70 @@ impl Opener for Remote {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use super::super::{Folders, DISK, READ, WRITE};
     use super::*;
+
+    /// The two ends as they are in two processes.
+    #[cfg(unix)]
+    #[test]
+    fn l_fr16_a_disk_that_is_lent_is_read_and_written_and_nothing_else_of_it() {
+        let path = std::env::temp_dir().join(format!("dsx-lent-disk-{}", std::process::id()));
+        std::fs::write(&path, vec![0; 1 << 20]).unwrap();
+        let offered = Arc::new(Offered::new());
+        let serves = Arc::clone(&offered);
+        let connect = Connect::new(move || {
+            let (ours, theirs) = std::os::unix::net::UnixStream::pair()?;
+            let serves = Arc::clone(&serves);
+            std::thread::spawn(move || serves.serve(Passing::new(ours)));
+            Ok(Passing::new(theirs))
+        });
+        let folders = Folders::new(&[]).unwrap();
+        folders.follow(connect).unwrap();
+        let open = || {
+            std::fs::File::options()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap()
+        };
+        offered
+            .lend_disk("disk-1", LentDisk::file(open(), true).unwrap())
+            .unwrap();
+        let folder = folders.find("disk-1").unwrap();
+        let (disk, about) = folders.open(folder, b"/disk", READ | WRITE | DISK).unwrap();
+        assert_eq!((about.size, folders.sector(disk)), (1 << 20, Ok(512)));
+        // Not from a multiple of anything in memory.
+        let bytes: Vec<u8> = (0..1025).map(|at| at as u8).collect();
+        assert_eq!(folders.write(disk, 512, &bytes[1..]), Ok(1024));
+        let mut read = vec![0; 1025];
+        assert_eq!(folders.read(disk, 512, &mut read[1..]), Ok(1024));
+        assert_eq!(read[1..], bytes[1..]);
+        folders.sync(disk).unwrap();
+        for path in [&b"/"[..], b"/other", b"/disk/../x"] {
+            assert!(folders.open(folder, path, READ | DISK).is_err());
+            assert!(folders.look(folder, path).is_err());
+        }
+        assert!(folders
+            .remove(folder, b"/disk", super::super::FILE)
+            .is_err());
+        assert!(offered.remove("disk-1"));
+        assert_eq!(folders.read(disk, 0, &mut [0; 512]), Err(errno::EIO));
+        assert_eq!(std::fs::read(&path).unwrap()[512..1536], bytes[1..]);
+
+        // One that is only read is not written by any way there is.
+        offered
+            .lend_disk("disk-2", LentDisk::file(open(), false).unwrap())
+            .unwrap();
+        let folder = folders.find("disk-2").unwrap();
+        assert_eq!(
+            folders.open(folder, b"/disk", READ | WRITE | DISK).err(),
+            Some(errno::EROFS)
+        );
+        let (disk, _) = folders.open(folder, b"/disk", READ | DISK).unwrap();
+        assert!(folders.write(disk, 0, &[1; 512]).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn x_fr21_a_request_is_read_as_it_was_written() {
@@ -983,6 +1116,8 @@ mod tests {
             links: 6,
             read_only: 1,
             folds: 0,
+            mode: 8,
+            rest: 0,
         };
         let mut bytes = Vec::new();
         write_about(&about, &mut bytes);

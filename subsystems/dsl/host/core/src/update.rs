@@ -25,9 +25,9 @@ use ed25519_dalek::VerifyingKey;
 
 use crate::fetch::web;
 use crate::install::sum_of;
-use crate::lock::Lock;
 use crate::starting::Service;
 use crate::{layout, versions};
+use dsx_files::lock::Lock;
 
 #[cfg(windows)]
 #[path = "update.mingw.rs"]
@@ -46,6 +46,9 @@ const KEYS: Option<&str> = option_env!("DSL_UPDATE_KEYS");
 /// The channel this build was published on. Without it the version says it.
 const CHANNEL: Option<&str> = option_env!("DSL_UPDATE_CHANNEL");
 
+/// Where people find the releases.
+const RELEASES: &str = "https://github.com/thisisthepy/desktop-subsystem-for-everything/releases";
+
 /// The longest list or signature that is read. A list names one file, so a longer one is none.
 const LONGEST_LIST: usize = 64 << 10;
 
@@ -62,11 +65,24 @@ struct Source {
 impl Source {
     /// Of this program, for this computer.
     fn own() -> Result<Source, String> {
-        let (Some(lists), Some(keys)) = (set(LISTS), set(KEYS)) else {
-            let why = "this build of DSL names no list of releases";
-            return Err(ProgramError::Off(why.into()).text(PRODUCT));
+        Source::of(LISTS, KEYS, CHANNEL)
+    }
+
+    /// Of a build that was given these. One without lists, or without the key they are signed with,
+    /// cannot know whether there is a newer DSL, and says that and where the releases are.
+    fn of(
+        lists: Option<&str>,
+        keys: Option<&str>,
+        channel: Option<&str>,
+    ) -> Result<Source, String> {
+        let (Some(lists), Some(keys)) = (set(lists), set(keys)) else {
+            let why = format!(
+                "this build of DSL names no list of releases, so it cannot say whether there is a \
+                 newer one; {RELEASES} has them, and your distributions stay when you install one"
+            );
+            return Err(ProgramError::Off(why).text(PRODUCT));
         };
-        let channel = match set(CHANNEL) {
+        let channel = match set(channel) {
             Some(channel) => ReleaseChannel::parse(channel)?,
             None => ReleaseChannel::of_version(versions::DSL),
         };
@@ -116,7 +132,7 @@ fn list_name(lists: &str, channel: ReleaseChannel, kind: &str) -> String {
 }
 
 /// A value of the build; an empty one, as a script gives for what it does not have, is none.
-fn set(value: Option<&'static str>) -> Option<&'static str> {
+fn set(value: Option<&str>) -> Option<&str> {
     value.filter(|value| !value.is_empty())
 }
 
@@ -234,7 +250,9 @@ pub fn run(state: &Path, words: &[&str]) -> Result<(), String> {
         }
         ["--check", "--json"] => {
             let newest = newer()?.map(|list| list.version);
-            let answer = serde_json::json!({ "version": running, "newer": newest });
+            // Whoever installs it is asked first when it shuts something down.
+            let stops = newest.is_some() && Runs::now(state).any();
+            let answer = serde_json::json!({ "version": running, "newer": newest, "stops": stops });
             println!("{answer}");
             Ok(())
         }
@@ -260,8 +278,7 @@ pub fn run(state: &Path, words: &[&str]) -> Result<(), String> {
 fn install(state: &Path, list: &ProgramManifest, may_stop: bool) -> Result<(), String> {
     let mut consent = Consent {
         given: may_stop,
-        // A service that does not understand this program runs as well.
-        runs: &|| Service::connect(state).map_or(true, |service| service.is_some()),
+        runs: &|| Runs::now(state),
         ask: &ask,
     };
     // Before the download, so that nobody waits for it to be asked.
@@ -280,10 +297,51 @@ fn install(state: &Path, list: &ProgramManifest, may_stop: bool) -> Result<(), S
     done
 }
 
+/// The program that runs while a user's distributions do.
+const SERVICE: &str = if cfg!(windows) {
+    "dsl-hostd.exe"
+} else {
+    "dsl-hostd"
+};
+
+/// Whose distributions run. An update replaces the programs of every user of the computer, so it shuts
+/// them all down.
+#[derive(Clone, Copy)]
+struct Runs {
+    own: bool,
+    others: bool,
+}
+
+impl Runs {
+    fn now(state: &Path) -> Runs {
+        // A service that does not understand this program runs as well.
+        let own = Service::connect(state).map_or(true, |service| service.is_some());
+        let all = dsx_setup::running::count(SERVICE).unwrap_or_else(|why| {
+            eprintln!("dsl: whether another user's distributions run is not known: {why}");
+            0
+        });
+        let others = all > usize::from(own);
+        Runs { own, others }
+    }
+
+    fn any(self) -> bool {
+        self.own || self.others
+    }
+
+    /// Who they are, for a sentence that goes on with what they do.
+    fn whose(self) -> &'static str {
+        match (self.own, self.others) {
+            (true, true) => "Your distributions and those of another user of this computer",
+            (false, true) => "Distributions of another user of this computer",
+            _ => "Your distributions",
+        }
+    }
+}
+
 /// Whether the distributions that run may be shut down, which only the user says.
 struct Consent<'a> {
     given: bool,
-    runs: &'a dyn Fn() -> bool,
+    runs: &'a dyn Fn() -> Runs,
     /// Asks the user; `None` when nobody is there to answer.
     ask: &'a dyn Fn(&str) -> Result<Option<bool>, String>,
 }
@@ -292,23 +350,31 @@ impl Consent<'_> {
     /// Setup shuts them down itself, once the administrator approved it, so nothing is shut down
     /// here.
     fn stop(&mut self) -> Result<(), String> {
-        if self.given || !(self.runs)() {
+        if self.given {
             return Ok(());
         }
-        match (self.ask)("Your distributions run. Shut them down and update DSL? [y/N] ")? {
+        let runs = (self.runs)();
+        if !runs.any() {
+            return Ok(());
+        }
+        let whose = runs.whose();
+        match (self.ask)(&format!(
+            "{whose} run. Shut them down and update DSL? [y/N] "
+        ))? {
             Some(true) => {
                 self.given = true;
                 Ok(())
             }
             Some(false) => Err("DSL was not updated, and the distributions run on".to_owned()),
-            None => Err("your distributions run, and an update shuts them down: \
-                         `dsl update --stop`"
-                .to_owned()),
+            None => Err(format!(
+                "{whose} run, and an update shuts them down: `dsl update --stop`"
+            )),
         }
     }
 }
 
-fn ask(question: &str) -> Result<Option<bool>, String> {
+/// Asks the user in this terminal; `None` when nobody is there to answer.
+pub(crate) fn ask(question: &str) -> Result<Option<bool>, String> {
     let input = io::stdin();
     if !input.is_terminal() || !io::stderr().is_terminal() {
         return Ok(None);
@@ -398,6 +464,29 @@ mod tests {
     }
 
     #[test]
+    fn l_fr17_a_build_without_the_key_never_says_that_it_is_the_newest() {
+        let key = to_hex(SigningKey::from_bytes(&[3; 32]).verifying_key().as_bytes());
+        let lists = "https://dsl.invalid/";
+        // A script gives an empty value for what it does not have.
+        for (lists, keys) in [
+            (None, None),
+            (Some(""), Some("")),
+            (Some(lists), None),
+            (Some(lists), Some("")),
+            (None, Some(&*key)),
+        ] {
+            let said = Source::of(lists, keys, None).err().unwrap();
+            assert!(said.contains("does not update itself"), "{said}");
+            assert!(said.contains(RELEASES), "{said}");
+        }
+        let source = Source::of(Some(lists), Some(&key), Some("prerelease")).unwrap();
+        assert_eq!(source.channel, ReleaseChannel::Prerelease);
+        assert!(source.prerelease.starts_with(lists));
+        // Not a key: nothing is trusted in its place.
+        assert!(Source::of(Some(lists), Some("00"), None).is_err());
+    }
+
+    #[test]
     fn l_fr17_a_newer_dsl_is_found_and_downloaded_and_an_older_one_is_not() {
         let key = SigningKey::from_bytes(&[3; 32]);
         let server = server(&key, b"the new setup");
@@ -453,7 +542,10 @@ mod tests {
             };
             let mut consent = Consent {
                 given,
-                runs: &|| runs,
+                runs: &|| Runs {
+                    own: runs,
+                    others: false,
+                },
                 ask: &ask,
             };
             let done = consent.stop().and_then(|()| consent.stop());
@@ -464,6 +556,35 @@ mod tests {
         assert_eq!(with(false, true, Some(true)), (true, 1));
         assert_eq!(with(false, true, Some(false)), (false, 1));
         assert_eq!(with(false, true, None), (false, 1));
+    }
+
+    #[test]
+    fn l_fr17_who_updates_is_told_that_another_users_distributions_run() {
+        let said = |own, others, answer| {
+            let asked = Cell::new(String::new());
+            let ask = |question: &str| {
+                asked.set(question.to_owned());
+                Ok(answer)
+            };
+            let mut consent = Consent {
+                given: false,
+                runs: &|| Runs { own, others },
+                ask: &ask,
+            };
+            let done = consent.stop();
+            (asked.take(), done)
+        };
+        for own in [false, true] {
+            let (asked, done) = said(own, true, Some(false));
+            assert!(asked.contains("another user"), "{asked}");
+            assert_eq!(asked.contains("Your"), own, "{asked}");
+            assert!(done.is_err());
+            // Nobody is there to ask, so nothing of theirs is shut down.
+            let why = said(own, true, None).1.unwrap_err();
+            assert!(why.contains("another user") && why.contains("dsl update --stop"));
+        }
+        assert!(!said(true, false, Some(true)).0.contains("another"));
+        assert_eq!(said(false, false, None), (String::new(), Ok(())));
     }
 
     #[test]

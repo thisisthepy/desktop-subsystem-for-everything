@@ -567,7 +567,8 @@ impl Table {
         names.map(name).collect()
     }
 
-    /// The file that `id` tells from all others.
+    /// The file that `id` tells from all others. Of several that hold the bytes of one, it is the one that was told of
+    /// first.
     pub fn by_id(&self, id: u64) -> Option<Which> {
         let found = self.ids.first_not(0..self.ids.count(), |it| it < id);
         let is_it = id != 0 && found < self.ids.count() && self.ids.get(found) == id;

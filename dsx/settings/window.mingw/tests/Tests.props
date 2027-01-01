@@ -1,0 +1,22 @@
+<Project>
+  <!--
+    The tests of the window that the settings apps share, for the tests of an app to import. The app
+    embeds its own pages and the shared ones as `pages/<name>.xaml`.
+  -->
+  <Import Project="..\WpfUi\Source.props" />
+
+  <ItemGroup>
+    <Compile Include="$(MSBuildThisFileDirectory)*.cs" Link="Shared\%(Filename)%(Extension)" />
+    <!-- Reads the icon font. -->
+    <Reference Include="PresentationCore" />
+    <Reference Include="WindowsBase" />
+  </ItemGroup>
+
+  <!-- The library's icons: the font that is built into the app, and the character of each name. -->
+  <ItemGroup>
+    <None Include="$(WpfUiSource)Controls\SymbolRegular.cs;$(WpfUiSource)Controls\SymbolFilled.cs"
+          Link="Icons\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="$(WpfUiSource)Resources\Fonts\FluentSystemIcons-Regular.ttf;$(WpfUiSource)Resources\Fonts\FluentSystemIcons-Filled.ttf"
+          Link="Icons\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

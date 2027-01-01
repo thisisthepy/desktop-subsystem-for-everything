@@ -1,0 +1,260 @@
+diff --git a/src/gfxstream/guest/connection-manager/GfxStreamConnectionManager.cpp b/src/gfxstream/guest/connection-manager/GfxStreamConnectionManager.cpp
+index 2d4713a..405aef7 100644
+--- a/src/gfxstream/guest/connection-manager/GfxStreamConnectionManager.cpp
++++ b/src/gfxstream/guest/connection-manager/GfxStreamConnectionManager.cpp
+@@ -19,6 +19,7 @@
+ 
+ struct ThreadInfo {
+     std::unique_ptr<GfxStreamConnectionManager> mgr;
++    std::unique_ptr<GfxStreamConnectionManager> withoutStream;
+ };
+ 
+ static thread_local ThreadInfo sThreadInfo;
+@@ -118,6 +119,18 @@ GfxStreamConnectionManager* GfxStreamConnectionManager::getThreadLocalInstance(
+     return sThreadInfo.mgr.get();
+ }
+ 
++GfxStreamConnectionManager* GfxStreamConnectionManager::threadLocalInstance() {
++    return sThreadInfo.mgr.get();
++}
++
++GfxStreamConnectionManager* GfxStreamConnectionManager::threadLocalWithoutStream(
++    GfxStreamTransportType type, VirtGpuCapset capset) {
++    if (!sThreadInfo.withoutStream) {
++        sThreadInfo.withoutStream = std::make_unique<GfxStreamConnectionManager>(type, capset);
++    }
++    return sThreadInfo.withoutStream.get();
++}
++
+ GfxStreamConnectionManager* GfxStreamConnectionManager::replaceThreadLocalInstance(
+     GfxStreamTransportType type, VirtGpuCapset capset) {
+     auto fresh = std::make_unique<GfxStreamConnectionManager>(type, capset);
+diff --git a/src/gfxstream/guest/connection-manager/GfxStreamConnectionManager.h b/src/gfxstream/guest/connection-manager/GfxStreamConnectionManager.h
+index 57c98ef..1b41ec3 100644
+--- a/src/gfxstream/guest/connection-manager/GfxStreamConnectionManager.h
++++ b/src/gfxstream/guest/connection-manager/GfxStreamConnectionManager.h
+@@ -36,6 +36,12 @@ class GfxStreamConnectionManager {
+ 
+     static GfxStreamConnectionManager* getThreadLocalInstance(GfxStreamTransportType type,
+                                                               VirtGpuCapset capset);
++    // This thread's connection, or nullptr when it has none. It never makes one.
++    static GfxStreamConnectionManager* threadLocalInstance();
++    // What a thread that cannot connect uses instead: it has no stream. It stays until the
++    // thread ends, since a call may still use it while a call within it connects.
++    static GfxStreamConnectionManager* threadLocalWithoutStream(GfxStreamTransportType type,
++                                                                VirtGpuCapset capset);
+     void threadLocalExit();
+     // Connects this thread to the host renderer again, in place of a connection whose stream
+     // ended. The old connection stays if the renderer does not answer yet; nullptr then.
+diff --git a/src/gfxstream/guest/iostream/include/gfxstream/guest/IOStream.h b/src/gfxstream/guest/iostream/include/gfxstream/guest/IOStream.h
+index 0506654..72f21dc 100644
+--- a/src/gfxstream/guest/iostream/include/gfxstream/guest/IOStream.h
++++ b/src/gfxstream/guest/iostream/include/gfxstream/guest/IOStream.h
+@@ -102,6 +102,10 @@ public:
+         return readFully(buf, len);
+     }
+ 
++    // Whether the other side has ended the stream, asked without waiting. A transport that
++    // cannot tell says no.
++    virtual bool ended() { return false; }
++
+     // These two methods are defined and used in GLESv2_enc. Any reference
+     // outside of GLESv2_enc will produce a link error. This is intentional
+     // (technical debt).
+diff --git a/src/gfxstream/guest/vulkan/gfxstream_vk_device.cpp b/src/gfxstream/guest/vulkan/gfxstream_vk_device.cpp
+index 1d7ca8c..13ed109 100644
+--- a/src/gfxstream/guest/vulkan/gfxstream_vk_device.cpp
++++ b/src/gfxstream/guest/vulkan/gfxstream_vk_device.cpp
+@@ -25,31 +25,34 @@
+ 
+ uint32_t gNoRenderControlEnc = 0;
+ 
++// This thread's encoder on `mgr`, never null: every caller uses it as it is. A thread that has
++// no connection (`mgr` is null: the renderer cannot be reached), or one to a renderer that does
++// not know the process, gets an encoder without a stream, whose calls all report
++// VK_ERROR_DEVICE_LOST (dsx_lost_stream.h), as those of a thread whose stream ended do.
+ static gfxstream::vk::VkEncoder* getVulkanEncoder(GfxStreamConnectionManager* mgr) {
+-    if (!gNoRenderControlEnc) {
+-        int32_t ret = renderControlInit(mgr, nullptr);
+-        if (ret) {
+-            mesa_loge("Failed to initialize renderControl when getting VK encoder");
+-            return nullptr;
+-        }
++    if (!mgr) {
++        mgr = GfxStreamConnectionManager::threadLocalWithoutStream(renderControlGetTransport(),
++                                                                   kCapsetGfxStreamVulkan);
+     }
+-
+-    gfxstream::vk::VkEncoder* vkEncoder =
+-        (gfxstream::vk::VkEncoder*)mgr->getEncoder(GFXSTREAM_CONNECTION_VULKAN);
+-
+-    if (vkEncoder == nullptr) {
+-        auto stream = mgr->getStream();
+-        int32_t ret = mgr->addConnection(GFXSTREAM_CONNECTION_VULKAN,
+-                                         std::make_unique<GfxStreamVulkanConnection>(
+-                                             stream, mgr->generation()));
+-        if (ret) {
+-            return nullptr;
+-        }
+-
+-        vkEncoder = (gfxstream::vk::VkEncoder*)mgr->getEncoder(GFXSTREAM_CONNECTION_VULKAN);
++    auto* vkEncoder = (gfxstream::vk::VkEncoder*)mgr->getEncoder(GFXSTREAM_CONNECTION_VULKAN);
++    if (vkEncoder) {
++        return vkEncoder;
+     }
+ 
+-    return vkEncoder;
++    auto* stream = mgr->getStream();
++    uint32_t generation = mgr->generation();
++    if (stream && !gNoRenderControlEnc && renderControlInit(mgr, nullptr) != 0) {
++        mesa_loge("Failed to initialize renderControl when getting VK encoder");
++        stream = nullptr;
++    }
++    if (!stream) {
++        mesa_logw("This thread has no connection to the host renderer: its calls report "
++                  "VK_ERROR_DEVICE_LOST");
++        generation = dsx::kNoGeneration;
++    }
++    mgr->addConnection(GFXSTREAM_CONNECTION_VULKAN,
++                       std::make_unique<GfxStreamVulkanConnection>(stream, generation));
++    return (gfxstream::vk::VkEncoder*)mgr->getEncoder(GFXSTREAM_CONNECTION_VULKAN);
+ }
+ 
+ // Whether this thread's stream to the host renderer ended: a read or a write on it failed, or
+@@ -62,9 +65,26 @@ static bool threadStreamLost(GfxStreamConnectionManager* mgr) {
+     return vkEncoder && vkEncoder->streamLost();
+ }
+ 
++// When this thread last tried to connect in vain.
++static thread_local std::chrono::steady_clock::time_point sLastReconnectAttempt;
++
++// This thread's connection, which its first call makes, or nullptr while the renderer cannot be
++// reached. The attempts are spaced as those of a thread that had one.
+ static GfxStreamConnectionManager* getConnectionManager(void) {
+-    return GfxStreamConnectionManager::getThreadLocalInstance(renderControlGetTransport(),
+-                                                              kCapsetGfxStreamVulkan);
++    if (auto* mgr = GfxStreamConnectionManager::threadLocalInstance()) {
++        return mgr;
++    }
++    const auto now = std::chrono::steady_clock::now();
++    if (!dsx::mayConnect(now, sLastReconnectAttempt)) {
++        return nullptr;
++    }
++    sLastReconnectAttempt = now;
++    auto* mgr = GfxStreamConnectionManager::getThreadLocalInstance(renderControlGetTransport(),
++                                                                   kCapsetGfxStreamVulkan);
++    if (mgr) {
++        sLastReconnectAttempt = {};
++    }
++    return mgr;
+ }
+ 
+ // A thread whose stream is from before the process started Vulkan over connects again, whether
+@@ -72,8 +92,6 @@ static GfxStreamConnectionManager* getConnectionManager(void) {
+ // encoder of the old connection goes with it.
+ // While the renderer does not answer (it is restarting), the thread keeps its lost stream,
+ // whose calls report VK_ERROR_DEVICE_LOST, and tries again later.
+-static thread_local std::chrono::steady_clock::time_point sLastReconnectAttempt;
+-
+ static GfxStreamConnectionManager* renewConnectionManager(void) {
+     auto* mgr = getConnectionManager();
+     if (!mgr || mgr->generation() == dsx::StreamGenerations::current()) {
+@@ -102,6 +120,13 @@ static GfxStreamConnectionManager* renewConnectionManager(void) {
+ static std::mutex sStartOverMutex;
+ 
+ static void startOverAfterStreamLoss(void) {
++    // The renderer may have ended while no thread of this process waited for it, and then no
++    // thread has said so. Read before the process pipe is looked at: when another thread starts
++    // over in between, this says nothing about the generation it begins.
++    const uint32_t generation = dsx::StreamGenerations::current();
++    if (renderControlProcessEnded()) {
++        dsx::StreamGenerations::streamLost(generation);
++    }
+     if (!dsx::StreamGenerations::anyLost()) return;
+     std::lock_guard<std::mutex> lock(sStartOverMutex);
+     if (!dsx::StreamGenerations::anyLost()) return;
+@@ -135,6 +160,10 @@ static const char* const kMesaOnlyDeviceExtensions[] = {
+ 
+ static VkResult SetupInstanceForProcess(void) {
+     startOverAfterStreamLoss();
++    if (!GfxStreamConnectionManager::threadLocalInstance()) {
++        // An instance-level call tries at once, whatever this thread's other calls found.
++        sLastReconnectAttempt = {};
++    }
+     auto mgr = renewConnectionManager();
+     if (!mgr) {
+         mesa_loge("vulkan: Failed to get host connection\n");
+@@ -166,7 +195,7 @@ static VkResult SetupInstanceForProcess(void) {
+         .vkEncoderGetFunc = getVulkanEncoder,
+     });
+     gfxstream::vk::VkEncoder* vkEnc = getVulkanEncoder(mgr);
+-    if (!vkEnc) {
++    if (vkEnc->streamLost()) {
+         mesa_loge("vulkan: Failed to get Vulkan encoder\n");
+         return VK_ERROR_DEVICE_LOST;
+     }
+diff --git a/src/gfxstream/guest/vulkan/stubs/GfxStreamRenderControl.cpp b/src/gfxstream/guest/vulkan/stubs/GfxStreamRenderControl.cpp
+index 969a2e4..05db9fc 100644
+--- a/src/gfxstream/guest/vulkan/stubs/GfxStreamRenderControl.cpp
++++ b/src/gfxstream/guest/vulkan/stubs/GfxStreamRenderControl.cpp
+@@ -23,3 +23,5 @@ GfxStreamTransportType renderControlGetTransport() {
+ int32_t renderControlInit(GfxStreamConnectionManager* mgr, void* vkInfo) { return -EINVAL; }
+ 
+ void renderControlResetProcess(void (*beginNew)()) { beginNew(); }
++
++bool renderControlProcessEnded() { return false; }
+diff --git a/src/gfxstream/guest/vulkan/stubs/GfxStreamRenderControl.h b/src/gfxstream/guest/vulkan/stubs/GfxStreamRenderControl.h
+index 2dfb0e5..ed05b8a 100644
+--- a/src/gfxstream/guest/vulkan/stubs/GfxStreamRenderControl.h
++++ b/src/gfxstream/guest/vulkan/stubs/GfxStreamRenderControl.h
+@@ -16,4 +16,6 @@ int32_t renderControlInit(GfxStreamConnectionManager* mgr, void* vkInfo);
+ 
+ void renderControlResetProcess(void (*beginNew)());
+ 
++bool renderControlProcessEnded();
++
+ #endif
+diff --git a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+index 6688b83..d908390 100644
+--- a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
++++ b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+@@ -3082,16 +3082,10 @@ class HostFenceSignaller {
+             lock.unlock();
+             // Asked for at each fence: the call gives the thread a new connection once the host
+             // renderer it was connected to has restarted.
+-            GfxStreamConnectionManager* connection =
+-                ResourceTracker::threadingCallbacks.hostConnectionRenewFunc();
+-            VkEncoder* enc = connection
+-                                 ? ResourceTracker::threadingCallbacks.vkEncoderGetFunc(connection)
+-                                 : nullptr;
+-            if (!enc) mesa_loge("no host connection to wait for an exported fence on");
+-            const VkResult result =
+-                enc ? enc->vkWaitForFences(job.device, 1, &job.fence, VK_TRUE, UINT64_MAX,
+-                                           true /* do lock */)
+-                    : VK_ERROR_INITIALIZATION_FAILED;
++            // Without a connection the wait reports the lost device, as every call does then.
++            VkEncoder* enc = ResourceTracker::getThreadLocalEncoder();
++            const VkResult result = enc->vkWaitForFences(job.device, 1, &job.fence, VK_TRUE,
++                                                         UINT64_MAX, true /* do lock */);
+             struct dsa_sync_signal signal = {};
+             signal.point = job.point;
+             if (result != VK_SUCCESS) {
+diff --git a/src/gfxstream/guest/vulkan_enc/VulkanStreamGuest.cpp b/src/gfxstream/guest/vulkan_enc/VulkanStreamGuest.cpp
+index d9c74df..7758435 100644
+--- a/src/gfxstream/guest/vulkan_enc/VulkanStreamGuest.cpp
++++ b/src/gfxstream/guest/vulkan_enc/VulkanStreamGuest.cpp
+@@ -171,9 +171,12 @@ uint32_t VulkanStreamGuest::nextSeqno() {
+ 
+ uint32_t VulkanStreamGuest::getFeatureBits() const { return mFeatureBits; }
+ 
+-void VulkanStreamGuest::incStreamRef() { mStream->incRef(); }
++// The encoder of a thread that has no connection has no stream either.
++void VulkanStreamGuest::incStreamRef() {
++    if (mStream) mStream->incRef();
++}
+ 
+-bool VulkanStreamGuest::decStreamRef() { return mStream->decRef(); }
++bool VulkanStreamGuest::decStreamRef() { return mStream && mStream->decRef(); }
+ 
+ uint8_t* VulkanStreamGuest::reserve(size_t size) {
+     if (!mLoss.lost()) {

@@ -40,6 +40,7 @@ use dsx_window::drag::{self, DragChunk, DragItem, DragOffer, DragOut, DragRead};
 use dsx_window::ime::ImeEvent;
 use dsx_window::input::{CaptureInput, InputEvent, PointerEvent, StreamPointers};
 use dsx_window::keys::KeyEvent;
+use dsx_window::notice_board::Board;
 use dsx_window::screenshot::CaptureAsk;
 use dsx_window::tasks::{AppSettingsPage, TaskRequest, TaskRequestError};
 use dsx_window::touch_gestures::TouchGesturesState;
@@ -227,6 +228,11 @@ pub trait UserGuest: Send + Sync {
     /// setting is on. Empty when this guest reads no trust store.
     fn host_certificates(&self) -> Vec<dsx_hal::host_certificates::ImportedCertificate> {
         Vec::new()
+    }
+    /// What the user is told about this guest by a program in their session, which this service is
+    /// not in. `None` when it tells them nothing that way.
+    fn notices(&self) -> Option<Arc<Board>> {
+        None
     }
     /// The print jobs this guest's apps start from now on, and their documents. `None` when
     /// it does not print on the host.
@@ -1181,6 +1187,10 @@ impl<U: ?Sized + UserGuest + 'static> ApiService<U> {
                 self.watch_status(connection, &peer, request.id);
                 return None;
             }
+            if let Some(request::Body::WatchNotices(_)) = request.body {
+                self.watch_notices(connection, &peer, request.id);
+                return None;
+            }
             if let Some(request::Body::WatchPrintJobs(_)) = request.body {
                 self.watch_print_jobs(connection, &peer, request.id);
                 return None;
@@ -2024,6 +2034,50 @@ impl<U: ?Sized + UserGuest + 'static> ApiService<U> {
                 true
             },
             |frame, _| nothing_expected(&frame, peer, "watches the status"),
+        );
+    }
+
+    /// Answers a WatchNotices request, then tells the client each notice of its guest that comes or
+    /// goes, and hears the user's answers, until the client goes away. The notices stay for the
+    /// next client.
+    fn watch_notices(&self, mut connection: Box<dyn Connection>, peer: &Peer, id: u64) {
+        let guest = U::Subsystem::IDENTITY.guest;
+        let board = self.guests.guest(&peer.user).and_then(|android| {
+            let none = || format!("this {guest} tells the user nothing this way");
+            android.notices().ok_or_else(none)
+        });
+        let body = match &board {
+            Ok(_) => response::Body::Done(types::Done {}),
+            Err(why) => error(ErrorCode::Unavailable, why.clone()),
+        };
+        let answer = Response {
+            id,
+            body: Some(body),
+        };
+        let sent = send(&mut *connection, Body::Response(answer));
+        let (Ok(board), Ok(())) = (board, sent) else {
+            return;
+        };
+        let bell = Bell::new();
+        board.ring_on_change(&bell);
+        let mut told = crate::notices::Told::default();
+        carry_stream::<U::Subsystem>(
+            connection,
+            peer,
+            "watches the notices",
+            bell,
+            |out| told.tell(&board, out),
+            |frame, _| match crate::notices::hear(&board, &frame) {
+                Ok(()) => true,
+                Err(why) => {
+                    eprintln!(
+                        "local API: a client of {} sent {why} on a connection that watches the \
+                         notices; closing its connection",
+                        peer.user
+                    );
+                    false
+                }
+            },
         );
     }
 

@@ -769,7 +769,7 @@ fn l_fr21_a_connection_over_a_socket_of_a_guest_process_reaches_another_computer
 }
 
 #[test]
-fn fr28_a_guest_process_answers_names_with_the_resolver_of_the_host() {
+fn fr28_the_names_of_a_guest_process_are_answered_by_the_resolver_of_the_host_and_beside_it() {
     use dsx_names::wire::{self, Name, Rcode, Rdata, TYPE_A};
     use std::io::{Read, Write};
     if !hypervisor() {
@@ -777,9 +777,9 @@ fn fr28_a_guest_process_answers_names_with_the_resolver_of_the_host() {
     }
     let (guest, _second, _pool) = two_threads();
     // Both at once, and while neither of the guest's threads asks for anything.
-    let pipes = [true, false].map(|datagrams| guest.names(datagrams).unwrap());
+    let pipes = [true, false].map(|datagrams| pipe_of(guest.answers().names(datagrams).unwrap()));
     for (number, pipe) in (1..).zip(pipes) {
-        let mut pipe = std::fs::File::from(pipe);
+        let mut pipe = pipe;
         // More than one, one after the other.
         for id in [number, number + 10] {
             let name = Name::from_dotted("localhost").unwrap();
@@ -796,9 +796,32 @@ fn fr28_a_guest_process_answers_names_with_the_resolver_of_the_host() {
             assert!(answer.answers.iter().any(|one| one.data == here));
         }
     }
-    // The process runs on as ever.
+    let (pipe, _fetch) = guest.answers().proxy().unwrap();
+    let head = b"no request at all";
+    let length = (head.len() as u32).to_le_bytes();
+    let mut pipe = pipe_of(pipe);
+    pipe.write_all(&[&length[..], head].concat()).unwrap();
+    pipe.read_exact(&mut [0; 12]).unwrap();
+    // What reads what a program and other computers wrote is in another process, which has none of the
+    // kernel's memory. This one has never asked for it.
+    for library in ["dnsapi.dll", "winhttp.dll"] {
+        assert!(!asked_itself(&guest, library), "{library}");
+        assert!(
+            !libraries_of(&guest).iter().any(|it| it == library),
+            "{library}"
+        );
+    }
+    // It goes with the process.
+    assert_eq!(guest.answers().runs().len(), 1);
     guest.channel.reply(Reply::Exit(3));
     assert_eq!(guest.wait().unwrap().code(), Some(3));
+}
+
+/// A pipe that was given to this test to close it.
+fn pipe_of(end: dsx_kernel::links::PipeEnd) -> std::fs::File {
+    use std::os::windows::io::FromRawHandle;
+    // SAFETY: a handle of this process's that nobody else here has.
+    unsafe { std::fs::File::from_raw_handle(end.reads as _) }
 }
 
 /// The process says which pages of a file it holds, by its own name for the file, and holds none of
@@ -878,6 +901,104 @@ fn fr48_a_thread_starts_in_a_process_whose_other_threads_have_all_ended() {
     third.reply(Reply::SetFrame(frame));
     assert_eq!(number_and_first(third.next()), (GETTID, MARK));
     third.reply(Reply::Exit(4));
+    assert_eq!(guest.wait().unwrap().code(), Some(4));
+}
+
+/// The host's thread of one that ended is the process's next: on the same channel, and with a new
+/// thread's registers.
+#[test]
+fn nfr4_a_thread_that_ended_is_the_processs_next_with_nothing_in_its_registers() {
+    if !hypervisor() {
+        return;
+    }
+    let (guest, second, _pool) = two_threads();
+    assert!(guest.waiting().is_none());
+    assert!(guest.waits_on(&second));
+    second.reply(Reply::Again);
+    // One waits, and no more than one.
+    assert!(!guest.waits_on(&guest.channel));
+    let (third, _) = guest.waiting().unwrap();
+    assert!(Arc::ptr_eq(&third, &second));
+    assert!(guest.waiting().is_none());
+    third.reply(Reply::WantFrame);
+    let Some(Request::Frame(frame)) = third.next() else {
+        panic!("the thread's registers were expected");
+    };
+    // The one before had the mark in its first argument, and the base of its FS.
+    let general = [0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    assert_eq!(general.map(|register| frame[register]), [0; 15]);
+    assert_eq!(frame[FRAME_FS_BASE], 0);
+    let mut frame = entry();
+    frame[FRAME_RIP] = SECOND_AT;
+    frame[FRAME_FS_BASE] = DATA_AT;
+    third.reply(Reply::SetFrame(frame));
+    assert_eq!(number_and_first(third.next()), (GETTID, MARK));
+
+    // It is sent away before another program runs, and a new one is made then.
+    assert!(guest.waits_on(&third));
+    third.reply(Reply::Again);
+    guest.none_waits();
+    assert!(guest.waiting().is_none());
+    let fourth = guest.thread().unwrap();
+    assert!(!Arc::ptr_eq(&fourth, &third));
+    started(fourth.next());
+    // One that is told so before it ran at all is the next as well.
+    assert!(guest.waits_on(&fourth));
+    fourth.reply(Reply::Again);
+    assert!(guest.waiting().is_some());
+    guest.channel.reply(Reply::Exit(4));
+    assert_eq!(guest.wait().unwrap().code(), Some(4));
+}
+
+/// A program that makes threads has the next one there before it asks. Once its threads end it has those, and
+/// none is made that nobody asked for.
+#[test]
+fn nfr4_the_next_thread_is_made_while_none_ended() {
+    if !hypervisor() {
+        return;
+    }
+    let (guest, second, _pool) = two_threads();
+    let guest = Arc::new(guest);
+    let runs = |channel: &dsx_syscall::Channel| {
+        let mut frame = entry();
+        frame[FRAME_RIP] = SECOND_AT;
+        frame[FRAME_FS_BASE] = DATA_AT;
+        channel.reply(Reply::SetFrame(frame));
+        assert_eq!(number_and_first(channel.next()), (GETTID, MARK));
+    };
+    assert!(guest.waiting().is_none());
+    let mut last = second;
+    for _ in 0..3 {
+        guest.clone().makes_next();
+        // Who asks before it is there waits for that very one. One more is not made beside it.
+        guest.clone().makes_next();
+        let (next, _) = guest.waiting().expect("one was being made");
+        assert!(guest.waiting().is_none());
+        assert!(!Arc::ptr_eq(&next, &last));
+        runs(&next);
+        last = next;
+    }
+    // One ends, and is the next. Another is not made for it.
+    assert!(guest.waits_on(&last));
+    last.reply(Reply::Again);
+    let (next, _) = guest.waiting().unwrap();
+    assert!(Arc::ptr_eq(&next, &last));
+    guest.clone().makes_next();
+    assert!(guest.waiting().is_none());
+    // None is left, nor on its way, as another program is to run.
+    guest.clone().makes_next();
+    guest.none_waits();
+    assert!(guest.waiting().is_none());
+    // Whoever made the last one lets go of the process right after it said so.
+    let mut held = guest;
+    let guest = loop {
+        match Arc::try_unwrap(held) {
+            Ok(guest) => break guest,
+            Err(still) => held = still,
+        }
+        std::thread::yield_now();
+    };
+    guest.channel.reply(Reply::Exit(4));
     assert_eq!(guest.wait().unwrap().code(), Some(4));
 }
 
@@ -1431,8 +1552,11 @@ fn x_fr23_a_process_that_emptied_itself_runs_the_next_child_as_a_new_one() {
     assert_eq!(channel.next(), Some(Request::DebugSet { taken: true }));
 
     channel.reply(Reply::Empty);
-    assert_eq!(channel.next(), Some(Request::Emptied));
-    guest.emptied();
+    // The piece with the queue, the only one it had, was the program's.
+    assert_eq!(channel.next(), Some(Request::Emptied { went: 1 }));
+    assert_eq!(channel.pieces_left(1), Some(vec![0]));
+    guest.emptied(Some(&[0]));
+    assert_eq!(guest.given(), []);
     // The old queue is something else by now, and the process reads it no more.
     pool.write(0, &[0xFF; 64]).unwrap();
     let (handle, made) = pool.piece(0).unwrap();

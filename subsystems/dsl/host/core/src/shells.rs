@@ -25,6 +25,7 @@ use dsx_transport::{Connection, FrameSender, Listener, Stop, TransportError};
 
 use crate::channels::{self, Caller};
 use crate::session::Session;
+use crate::systems::kernel_of;
 
 /// How long the guest may take to say which shell a connection is for, which it does at once.
 const FIRST_WORD: Duration = Duration::from_secs(5);
@@ -33,15 +34,15 @@ type Opened = Result<Box<dyn Connection>, String>;
 
 #[derive(Default)]
 struct Now {
-    /// The guest's first program, while it is there.
-    guest: Option<Box<dyn FrameSender>>,
+    /// The first program of each kernel's guest, while it is there.
+    guests: BTreeMap<String, Box<dyn FrameSender>>,
     /// The number of the last shell.
     last: u64,
-    /// Who waits for each shell that is asked for.
-    awaited: BTreeMap<u64, Sender<Opened>>,
+    /// The kernel of each shell that is asked for, and who waits for it.
+    awaited: BTreeMap<u64, (String, Sender<Opened>)>,
 }
 
-/// The shells of this service's guest.
+/// The shells of this service's guests.
 pub struct Shells {
     session: Arc<Session>,
     now: Mutex<Now>,
@@ -60,7 +61,7 @@ impl Shells {
         (SHELL_LINK.to_owned(), channels::link(state, SHELL_LINK))
     }
 
-    /// Where the guest connects for each shell, before the guest starts.
+    /// Where the guests connect for each shell, before any starts.
     pub fn listen(state: &Path) -> Result<LinkListener, String> {
         channels::bind(&Shells::link(state).1, Carries::Frames, Caller::Guest)
     }
@@ -69,7 +70,7 @@ impl Shells {
         self.now.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Takes the guest's connections on a thread that sleeps until one comes. Each says which shell
+    /// Takes the guests' connections on a thread that sleeps until one comes. Each says which shell
     /// it is for on a thread of its own, so one that says nothing holds up no other shell.
     pub fn take(self: &Arc<Self>, mut listener: impl Listener + 'static) -> io::Result<()> {
         let shells = Arc::clone(self);
@@ -103,29 +104,31 @@ impl Shells {
         }
     }
 
-    /// The guest's first program can be asked for shells.
-    pub fn guest_is_there(&self, guest: Option<Box<dyn FrameSender>>) {
-        self.now().guest = guest;
+    /// The first program of `kernel`'s guest can be asked for shells.
+    pub fn guest_is_there(&self, kernel: &str, guest: Option<Box<dyn FrameSender>>) {
+        if let Some(guest) = guest {
+            self.now().guests.insert(kernel.to_owned(), guest);
+        }
     }
 
-    /// Tells the guest's first program something else, by the same way: one message at a time.
-    pub fn tell_guest(&self, body: Body) {
-        if let Some(guest) = &mut self.now().guest {
+    /// Tells the first program of `kernel`'s guest something else, by the same way: one message at a time.
+    pub fn tell_guest(&self, kernel: &str, body: Body) {
+        if let Some(guest) = self.now().guests.get_mut(kernel) {
             // One that is gone hears nothing.
             let _ = guest.send(&encode(body));
         }
     }
 
     /// It cannot any more, and neither can one it was asked for come.
-    pub fn guest_is_gone(&self) {
+    pub fn guest_is_gone(&self, kernel: &str) {
         let mut now = self.now();
-        now.guest = None;
-        now.awaited.clear();
+        now.guests.remove(kernel);
+        now.awaited.retain(|_, (of, _)| of != kernel);
     }
 
     /// The guest answered for the shell `number`. One that nobody waits for is closed.
     pub fn opened(&self, number: u64, how: Opened) {
-        if let Some(waits) = self.now().awaited.remove(&number) {
+        if let Some((_, waits)) = self.now().awaited.remove(&number) {
             let _ = waits.send(how);
         }
     }
@@ -140,10 +143,11 @@ impl Shells {
             now.last += 1;
             let shell = now.last;
             let (answers, answer) = channel();
-            now.awaited.insert(shell, answers);
+            let kernel = kernel_of(&asked.distribution).to_owned();
+            now.awaited.insert(shell, (kernel.clone(), answers));
             asked.shell = shell;
             let ask = encode(Body::OpenShell(asked));
-            let asked = now.guest.as_mut().map(|guest| guest.send(&ask));
+            let asked = now.guests.get_mut(&kernel).map(|guest| guest.send(&ask));
             if !matches!(asked, Some(Ok(()))) {
                 now.awaited.remove(&shell);
                 return Err(gone);
@@ -228,7 +232,7 @@ mod tests {
         let session = Arc::new(Session::new(&["a".into()], &["a".into()]));
         let shells = Arc::new(Shells::new(Arc::clone(&session)));
         let (service, mut guest) = connection_pair();
-        shells.guest_is_there(service.try_clone_sender());
+        shells.guest_is_there("a", service.try_clone_sender());
         let open = |shells: &Arc<Shells>| {
             let shells = Arc::clone(shells);
             std::thread::spawn(move || shells.open(asked()).map(drop))
@@ -257,7 +261,10 @@ mod tests {
 
         let waiting = open(&shells);
         guest.recv(None).unwrap();
-        shells.guest_is_gone();
+        // The end of another kernel is none of its business.
+        shells.guest_is_gone("b");
+        assert!(!waiting.is_finished());
+        shells.guest_is_gone("a");
         assert!(waiting.join().unwrap().is_err());
         assert!(shells.open(asked()).is_err());
     }
@@ -268,7 +275,7 @@ mod tests {
         session.up("a");
         let shells = Arc::new(Shells::new(session));
         let (service, mut guest) = connection_pair();
-        shells.guest_is_there(service.try_clone_sender());
+        shells.guest_is_there("a", service.try_clone_sender());
         let (listener, mut connector) = pair();
         shells.take(listener).unwrap();
         let opening = {

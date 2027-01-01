@@ -176,26 +176,136 @@ nothing_but_a_hand_starts_a_release() {
     [[ "$on" == "  workflow_dispatch:" ]] || fail "a release is started by: $on"
     # No other workflow makes one.
     [[ "$(grep -l 'gh release create' .github/workflows/*.yml)" == "$workflow" ]] || fail "another workflow makes a release"
-    grep -q 'needs: channel$' "$workflow" || fail "the build does not wait for the check of the branch"
+    grep -q 'needs: \[channel, updates\]$' "$workflow" || fail "the build does not wait for the check of the branch"
 }
 
-# Without the key of the owner a build knows no list of releases, says that it does not update
-# itself, and is not signed as if somebody could be asked for it.
-l_fr17_a_release_without_a_key_does_not_look_as_if_it_had_one() {
-    if grep -nE 'secrets\.|DSL_UPDATE_(KEYS|LISTS): |publish-program-list' "$workflow" .github/workflows/build-installers.yml; then
-        fail "a build takes a key, and this test and the notes have to say how it is tested"
-    fi
+# The key of the lists of releases is the owner's secret. Without it a release has no list, says so,
+# and its builds take none; with it each setup file of DSL has a list of the name DSL asks for.
+l_fr17_without_a_key_no_list_is_written_and_it_is_said() {
+    local lists=$scripts/program-lists.sh tool="$work/bin/dsx-release" out="$work/lists" said kind
+    # It stands for the core's program, whose own tests say what it writes.
+    printf '%s\n' '#!/usr/bin/env bash' 'if [ "$1" = public-key ]; then echo "public-of-$DSX_RELEASE_SIGNING_KEY"; exit; fi' \
+        'echo "{\"version\": \"$2\", \"url\": \"$3\"}" > "$5"; echo signed > "$5.sig"' > "$tool"
+    chmod +x "$tool"
+
+    said="$(env -u DSX_RELEASE_SIGNING_KEY GITHUB_OUTPUT="$work/outputs" bash $lists keys "$tool")"
+    [[ "$said" == *"does not update itself"* && "$said" == *DSX_RELEASE_SIGNING_KEY* ]] \
+        || fail "a release without the key does not say so: $said"
+    [[ "$(cat "$work/outputs")" == $'keys=\nlists=' ]] || fail "a release without the key has: $(cat "$work/outputs")"
+    refused env -u DSX_RELEASE_SIGNING_KEY bash $lists write "$tool" 0.0.1 prerelease "$work/out" "$out"
+    [[ "$said" == *DSX_RELEASE_SIGNING_KEY* && ! -e "$out" ]] || fail "a list is written without the key: $said"
+    refused env DSX_RELEASE_SIGNING_KEY=k DSL_UPDATE_KEYS=public-of-another \
+        bash $lists write "$tool" 0.0.1 prerelease "$work/out" "$out"
+
+    rm "$work/outputs"
+    DSX_RELEASE_SIGNING_KEY=k GITHUB_OUTPUT="$work/outputs" bash $lists keys "$tool"
+    grep -qx 'keys=public-of-k' "$work/outputs" && grep -qx 'lists=https://github.com/.*/releases/download/dsl-updates/' "$work/outputs" \
+        || fail "a release with the key has: $(cat "$work/outputs")"
+
+    rm -rf "$work/whole"
+    bash $scripts/assets.sh gather --version 0.0.1 "$work/artifacts" "$work/whole"
+    DSX_RELEASE_SIGNING_KEY=k DSL_UPDATE_KEYS=public-of-k bash $lists write "$tool" 0.0.1 prerelease "$work/whole" "$out" > /dev/null
+    for kind in windows-x64 windows-arm64 linux-x64-deb linux-x64-rpm linux-arm64-deb linux-arm64-rpm macos-arm64; do
+        [[ -f "$out/program-prerelease-$kind.json" && -f "$out/program-prerelease-$kind.json.sig" ]] \
+            || fail "there is no list for $kind"
+        grep -qF "\"$kind\"" subsystems/dsl/host/core/src/update.*.rs || fail "DSL does not ask for $kind"
+    done
+    [[ "$(ls "$out" | wc -l)" == 14 ]] || fail "there are other lists: $(ls "$out")"
+    grep -qF '/releases/download/v0.0.1/DSL-v0.0.1-linux-arm64.rpm' "$out/program-prerelease-linux-arm64-rpm.json" \
+        || fail "a list does not name its file"
+
+    # Only the job that reads the public half and the one that signs see the secret, and no build does.
+    [[ "$(grep -c 'DSX_RELEASE_SIGNING_KEY: ' "$workflow")" == 2 ]] || fail "the key is given to other steps"
+    if grep -n 'secrets\.' .github/workflows/build-installers.yml; then fail "a build takes a secret"; fi
+
     grep -q 'names no list of releases' subsystems/dsl/host/core/src/update.rs || fail "the notes quote dsl update wrongly"
     grep -q 'names no list of releases' $scripts/release-notes.sh || fail "the notes do not say what dsl update says"
+    said="$(bash $scripts/release-notes.sh notes 0.0.1 "$work/CHANGELOG.md" "$work/out" --updates)"
+    [[ "$said" == *"DSL updates itself"* && "$said" != *"does not update itself"* && "$said" == *"## Sources"* ]] \
+        || fail "the notes of a release with lists: $said"
     [[ "$(grep -cF "if (\$env:VERSION -match '-dev\\.') {" .github/workflows/build-installers.yml)" \
         == "$(grep -c New-SelfSignedCertificate .github/workflows/build-installers.yml)" ]] \
         || fail "a release is signed with the certificate of a test"
 }
 
+# The lists go up with their signatures, and one that names a higher version stays. `gh` stands for the
+# release "dsl-updates": its files are those of a folder.
+l_fr17_lists_go_up_with_their_signatures_and_a_higher_version_stays() {
+    local lists=$scripts/program-lists.sh there="$work/there" new="$work/new-lists" file version
+    export GH_THERE="$there"
+    cat > "$work/bin/gh" <<'END'
+#!/usr/bin/env bash
+case "$1 $2" in
+    "release view") [[ -d "$GH_THERE" ]] || exit 1; [[ "$4" != --json ]] || ls "$GH_THERE" ;;
+    "release create") mkdir "$GH_THERE" ;;
+    "release download") cp "$GH_THERE/$5" "$7/" ;;
+    "release upload") cp "$4" "$5" "$GH_THERE/" ;;
+    *) exit 2 ;;
+esac
+END
+    chmod +x "$work/bin/gh"
+    publishes() {
+        rm -rf "$new"
+        mkdir "$new"
+        for file in "$@"; do
+            version="${file#*=}"
+            printf '{\n  "version": "%s"\n}\n' "$version" > "$new/program-${file%%=*}.json"
+            echo "signed $version" > "$new/program-${file%%=*}.json.sig"
+        done
+        env GITHUB_SHA=abc GITHUB_REPOSITORY=thisisthepy/desktop-subsystem-for-everything \
+            bash $lists publish "$new" > /dev/null
+    }
+    publishes prerelease-windows-x64=0.0.9 stable-windows-x64=1.0.0
+    publishes prerelease-windows-x64=0.0.10 stable-windows-x64=0.9.0
+    for file in prerelease-windows-x64=0.0.10 stable-windows-x64=1.0.0; do
+        version="${file#*=}"
+        grep -qF "\"$version\"" "$there/program-${file%%=*}.json" || fail "the list is not of $version: $(cat "$there/program-${file%%=*}.json")"
+        [[ "$(cat "$there/program-${file%%=*}.json.sig")" == "signed $version" ]] || fail "the signature of $file is another list's"
+    done
+    # One without its signature, and what a fork builds, do not go up.
+    echo '{ "version": "0.0.11" }' > "$new/program-prerelease-windows-x64.json"
+    rm "$new"/*.sig
+    refused env GITHUB_REPOSITORY=thisisthepy/desktop-subsystem-for-everything GITHUB_SHA=abc bash $lists publish "$new"
+    refused env GITHUB_REPOSITORY=someone/desktop-subsystem-for-everything GITHUB_SHA=abc bash $lists publish "$new"
+    grep -qF '"0.0.10"' "$there/program-prerelease-windows-x64.json" || fail "a list without its signature went up"
+    # That release's own tag is no version of DSX, so it does not decide what comes next.
+    printf 'dsl-updates\nv0.0.1\n' | bash $scripts/check-release-version.sh check 0.0.2 prerelease > /dev/null \
+        || fail "the release of the lists is taken for a version"
+}
+
+# The Installer test asks DSL for the version that its list names, and the list is written by the
+# program that writes those of a release: over several lines, with a blank after each colon.
+l_fr17_the_installer_test_reads_the_version_of_a_list_as_it_is_written() {
+    local folder="$work/listed" said
+    mkdir -p "$folder"
+    printf '{\n  "format": 1,\n  "version": "0.1.1-dev.31",\n  "setup": {\n    "size": 1\n  }\n}\n' \
+        > "$folder/program-prerelease-linux-x64-deb.json"
+    said="$(. .github/scripts/installer/installed.sh && listed_version "$folder")"
+    [[ "$said" == 0.1.1-dev.31 ]] || fail "the Installer test reads this as the version: $said"
+}
+
+# A script that makes a package ends at an option it does not know, which for macOS shows only when a
+# runner with macOS is there. So the options of each call are looked up in the script it calls.
+x_fr11_a_package_script_knows_every_option_it_is_called_with() {
+    local script option calls
+    for script in subsystems/dsl/host/packaging/{macos/build-package,linux/build-packages}.sh; do
+        # A call is the line with the script's name and those after it, as long as a line ends in "\\".
+        calls="$(awk -v name="${script##*/packaging/}" 'index($0, name) { on = 1 } on { print } !/\\$/ { on = 0 }' \
+            .github/workflows/build-installers.yml)"
+        [[ "$calls" == *--first-files* ]] || fail "no call of $script was found"
+        for option in $(grep -oE -- ' --[a-z-]+' <<< "$calls" | sort -u); do
+            grep -qE -- "^ *$option\)" "$script" || fail "$script is called with $option, which it does not know"
+        done
+    done
+}
+
 readers
 for test in the_branch_decides the_version_follows_the_last_one only_the_official_repository_publishes \
     a_release_has_every_file_and_no_other every_artifact_is_downloaded the_notes_are_the_changelogs the_changelog_has_a_section \
-    nothing_but_a_hand_starts_a_release l_fr17_a_release_without_a_key_does_not_look_as_if_it_had_one; do
+    nothing_but_a_hand_starts_a_release l_fr17_without_a_key_no_list_is_written_and_it_is_said \
+    l_fr17_lists_go_up_with_their_signatures_and_a_higher_version_stays \
+    l_fr17_the_installer_test_reads_the_version_of_a_list_as_it_is_written \
+    x_fr11_a_package_script_knows_every_option_it_is_called_with; do
     "$test"
     echo "ok    $test"
 done

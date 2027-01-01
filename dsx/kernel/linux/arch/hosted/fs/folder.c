@@ -17,6 +17,15 @@
  * are kept in that folder of the guest's own (records.c). A mode the guest gave a file is the
  * guest's alone then, and the host's own mark is only taken away, when the file is to be written.
  *
+ * A mode that WSL wrote beside a file counts where links are shown (below) and the guest said nothing of
+ * the file itself. A record is always the later word, also one of a file whose place another took.
+ *
+ * With "links=<folder>" a link of the host's is a link here, and the guest makes links and gives a
+ * file more names than one. The kernel follows them as those of any file system, so one leads to what
+ * the guest has at its text, and to nothing of the host's that the guest is not shown. <folder> is
+ * where the guest has the host's drives, for a link whose text names a place on one. Without the
+ * option there are no links: a name is the file that a link of the host's leads to, in the folder.
+ *
  * A folder can be taken away while it is mounted (FOLDER_IOC_SHUTDOWN on a folder of it, as other
  * file systems have it). Every call then gives EIO, also of files that are open, a page of a
  * file in a program's memory is SIGBUS when it is touched, and only to unmount it is left.
@@ -77,12 +86,15 @@ struct folder {
 	/* What the guest says of files, or NULL, and where the mount said it is. */
 	struct records *records;
 	char *records_path;
+	/* Where the host's drives are, for a folder whose links are links, or NULL. */
+	char *links;
 	/* It was taken away: the host is asked nothing of it any more. */
 	bool gone;
 };
 
 static const struct inode_operations folder_inode_operations;
 static const struct inode_operations file_inode_operations;
+static const struct inode_operations link_inode_operations;
 static const struct file_operations folder_operations;
 static const struct file_operations file_operations;
 
@@ -145,13 +157,16 @@ static int is_spelled(struct dentry *dentry)
 	return answer;
 }
 
+/* What anybody may do with a link, which is to follow it. */
+#define LINK_MODE	0777
+
 static umode_t mode_of(struct super_block *sb, const struct hosted_about *about)
 {
 	struct folder *folder = folder_of(sb);
-	umode_t mode = about->kind == HOSTED_FOLDER ? S_IFDIR | folder->folder_mode :
-						      S_IFREG | folder->file_mode;
 
-	return about->read_only ? mode & ~0222 : mode;
+	if (about->kind == HOSTED_LINK)
+		return S_IFLNK | LINK_MODE;
+	return about->kind == HOSTED_FOLDER ? S_IFDIR | folder->folder_mode : S_IFREG | folder->file_mode;
 }
 
 /* Whether what the host says is of the file that `inode` stands for. */
@@ -159,7 +174,8 @@ static bool is_same(struct inode *inode, const struct hosted_about *about)
 {
 	return inode->i_ino == about->id &&
 	       (long)inode->i_private == about->born &&
-	       S_ISDIR(inode->i_mode) == (about->kind == HOSTED_FOLDER);
+	       S_ISDIR(inode->i_mode) == (about->kind == HOSTED_FOLDER) &&
+	       S_ISLNK(inode->i_mode) == (about->kind == HOSTED_LINK);
 }
 
 static void learn(struct inode *inode, const struct hosted_about *about)
@@ -168,12 +184,18 @@ static void learn(struct inode *inode, const struct hosted_about *about)
 
 	spin_lock(&inode->i_lock);
 	known->read_only = about->read_only;
-	if (known->recorded) {
+	if (about->mode & HOSTED_MODE_GIVEN)
+		known->mode = about->mode & 0777;
+	else if (about->mode & HOSTED_MODE_LOOKED)
+		known->mode = mode_of(inode->i_sb, about) & 0777;
+	if (known->recorded && !S_ISLNK(inode->i_mode)) {
 		inode->i_mode = (inode->i_mode & S_IFMT) | known->record.mode;
 		if (about->read_only)
 			inode->i_mode &= ~0222;
 	} else {
-		inode->i_mode = mode_of(inode->i_sb, about);
+		inode->i_mode = (inode->i_mode & S_IFMT) | known->mode;
+		if (about->read_only && !S_ISLNK(inode->i_mode))
+			inode->i_mode &= ~0222;
 	}
 	i_size_write(inode, about->size);
 	inode->i_blocks = DIV_ROUND_UP_ULL(about->size, 512);
@@ -216,6 +238,7 @@ static int set_inode(struct inode *inode, void *data)
 	inode->i_ino = about->id;
 	inode->i_private = (void *)about->born;
 	inode->i_mode = mode_of(inode->i_sb, about);
+	folder_inode(inode)->mode = inode->i_mode & 0777;
 	return 0;
 }
 
@@ -224,7 +247,7 @@ static void take_record(struct inode *inode, const struct record *record)
 {
 	struct folder_inode *known = folder_inode(inode);
 	struct folder *folder = folder_of(inode->i_sb);
-	umode_t mode = S_ISDIR(inode->i_mode) ? folder->folder_mode : folder->file_mode;
+	umode_t mode = known->mode;
 
 	spin_lock(&inode->i_lock);
 	known->recorded = record;
@@ -234,6 +257,8 @@ static void take_record(struct inode *inode, const struct record *record)
 	}
 	if (known->read_only)
 		mode &= ~0222;
+	if (S_ISLNK(inode->i_mode))
+		mode = LINK_MODE;
 	inode->i_mode = (inode->i_mode & S_IFMT) | mode;
 	inode->i_uid = record ? record->uid : folder->uid;
 	inode->i_gid = record ? record->gid : folder->gid;
@@ -288,6 +313,8 @@ static struct inode *inode_for(struct super_block *sb, struct dentry *dentry,
 		if (S_ISDIR(inode->i_mode)) {
 			inode->i_op = &folder_inode_operations;
 			inode->i_fop = &folder_operations;
+		} else if (S_ISLNK(inode->i_mode)) {
+			inode->i_op = &link_inode_operations;
 		} else {
 			inode->i_op = &file_inode_operations;
 			inode->i_fop = &file_operations;
@@ -639,7 +666,8 @@ static int folder_iterate(struct file *file, struct dir_context *ctx)
 			const struct hosted_name *name = (const void *)(names + at);
 
 			if (!dir_emit(ctx, name->name, name->length, name->id,
-				      name->kind == HOSTED_FOLDER ? DT_DIR : DT_REG)) {
+				      name->kind == HOSTED_FOLDER ? DT_DIR :
+				      name->kind == HOSTED_LINK ? DT_LNK : DT_REG)) {
 				answer = 0;
 				goto out;
 			}
@@ -667,8 +695,10 @@ static int record_new(struct dentry *dentry, struct inode *inode, umode_t mode)
 	};
 	int error;
 
+	/* A link has the mode of every link. */
 	if (uid_eq(record.uid, folder->uid) && gid_eq(record.gid, folder->gid) &&
-	    record.mode == (directory ? folder->folder_mode : folder->file_mode)) {
+	    (S_ISLNK(inode->i_mode) ||
+	     record.mode == (directory ? folder->folder_mode : folder->file_mode))) {
 		error = records_drop(folder->records, dentry);
 		if (!error)
 			take_record(inode, NULL);
@@ -680,20 +710,13 @@ static int record_new(struct dentry *dentry, struct inode *inode, umode_t mode)
 	return error;
 }
 
-/*
- * Makes a file or a folder of `kind`. The mode the program asks for is not the host's to keep,
- * and one that forbids writing would be in the way of the open that made the file.
- */
-static int make(struct inode *dir, struct dentry *dentry, unsigned long kind, umode_t mode)
+/* Has the guest have what the host just made of `kind`, of which it said `about`, as `dentry`. */
+static int made(struct inode *dir, struct dentry *dentry, unsigned long kind, umode_t mode,
+		struct hosted_about *about)
 {
-	struct hosted_about about;
-	struct inode *inode;
+	struct inode *inode = inode_for(dir->i_sb, dentry, about);
 	long answer;
 
-	ASK(answer, dentry, file_make(folder, path, length, kind, &about));
-	if (answer)
-		return answer;
-	inode = inode_for(dir->i_sb, dentry, &about);
 	if (IS_ERR(inode))
 		return PTR_ERR(inode);
 	if (folder_of(dir->i_sb)->records) {
@@ -708,6 +731,106 @@ static int make(struct inode *dir, struct dentry *dentry, unsigned long kind, um
 	}
 	d_instantiate(dentry, inode);
 	return 0;
+}
+
+/*
+ * Makes a file or a folder of `kind`. The mode the program asks for is not the host's to keep,
+ * and one that forbids writing would be in the way of the open that made the file.
+ */
+static int make(struct inode *dir, struct dentry *dentry, unsigned long kind, umode_t mode)
+{
+	struct hosted_about about;
+	long answer;
+
+	ASK(answer, dentry, file_make(folder, path, length, kind, &about));
+	return answer ?: made(dir, dentry, kind, mode, &about);
+}
+
+static int folder_symlink(struct mnt_idmap *idmap, struct inode *dir, struct dentry *dentry,
+			  const char *text)
+{
+	unsigned long text_length = strlen(text);
+	struct hosted_about about;
+	long answer;
+
+	if (!folder_of(dir->i_sb)->links)
+		return -EPERM;
+	ASK(answer, dentry, file_link_make(folder, path, length, text, text_length, &about));
+	return answer ?: made(dir, dentry, HOSTED_LINK, LINK_MODE, &about);
+}
+
+/* Gives the file that `old` names the name `new` as well. */
+static int folder_link(struct dentry *old, struct inode *dir, struct dentry *new)
+{
+	struct folder *folder = folder_of(dir->i_sb);
+	struct inode *inode = d_inode(old);
+	char *room, *from;
+	long answer;
+
+	if (!folder->links)
+		return -EPERM;
+	room = __getname();
+	if (!room)
+		return -ENOMEM;
+	from = dentry_path_raw(old, room, PATH_MAX);
+	if (IS_ERR(from))
+		answer = PTR_ERR(from);
+	else
+		ASK(answer, new, file_link(folder, from, strlen(from), path, length));
+	__putname(room);
+	if (answer)
+		return answer;
+	/* What the guest says of the file it says by each of its names. */
+	if (folder->records) {
+		struct record record;
+
+		spin_lock(&inode->i_lock);
+		record.uid = inode->i_uid;
+		record.gid = inode->i_gid;
+		record.mode = folder_inode(inode)->recorded ? folder_inode(inode)->record.mode :
+							      folder_inode(inode)->mode;
+		spin_unlock(&inode->i_lock);
+		answer = records_link(folder->records, old, new, inode, &record);
+		if (answer) {
+			long gone;
+
+			ASK(gone, new, file_remove(folder, path, length,
+						   S_ISLNK(inode->i_mode) ? HOSTED_LINK : HOSTED_FILE));
+			if (gone)
+				pr_warn_ratelimited("hosted: %pd stays without its record: %ld\n",
+						    new, gone);
+			return answer;
+		}
+		take_record(inode, &record);
+	}
+	inc_nlink(inode);
+	ihold(inode);
+	d_instantiate(new, inode);
+	return 0;
+}
+
+/* The text of the link that `dentry` names, which is the caller's until `done`. */
+static const char *link_get(struct dentry *dentry, struct inode *inode,
+			    struct delayed_call *done)
+{
+	char *text;
+	long answer;
+
+	/* The host is asked, which may sleep. */
+	if (!dentry)
+		return ERR_PTR(-ECHILD);
+	text = kmalloc(PATH_MAX, GFP_KERNEL);
+	if (!text)
+		return ERR_PTR(-ENOMEM);
+	ASK(answer, dentry, file_link_read(folder, path, length, text, PATH_MAX - 1));
+	if (answer < 0) {
+		kfree(text);
+		/* Another program put something else there since the name was found. */
+		return ERR_PTR(answer == -ENOENT || answer == -EINVAL ? -ESTALE : answer);
+	}
+	text[answer] = 0;
+	set_delayed_call(done, kfree_link, text);
+	return text;
 }
 
 static int folder_create(struct mnt_idmap *idmap, struct inode *dir, struct dentry *dentry,
@@ -747,7 +870,8 @@ static int folder_unlink(struct inode *dir, struct dentry *dentry)
 	struct inode *inode = d_inode(dentry);
 	long answer;
 
-	ASK(answer, dentry, file_remove(folder, path, length, HOSTED_FILE));
+	ASK(answer, dentry, file_remove(folder, path, length,
+					S_ISLNK(inode->i_mode) ? HOSTED_LINK : HOSTED_FILE));
 	if (!answer) {
 		if (inode->i_nlink)
 			drop_nlink(inode);
@@ -858,8 +982,7 @@ static int change_record(struct mnt_idmap *idmap, struct dentry *dentry, struct 
 	spin_lock(&inode->i_lock);
 	record.uid = inode->i_uid;
 	record.gid = inode->i_gid;
-	record.mode = known->recorded ? known->record.mode :
-		      directory ? folder->folder_mode : folder->file_mode;
+	record.mode = known->recorded ? known->record.mode : known->mode;
 	spin_unlock(&inode->i_lock);
 	if (change->ia_valid & ATTR_UID)
 		record.uid = from_vfsuid(idmap, i_user_ns(inode), change->ia_vfsuid);
@@ -1018,6 +1141,8 @@ static int folder_show_options(struct seq_file *m, struct dentry *root)
 		   folder->folder_mode);
 	if (folder->records_path)
 		seq_show_option(m, "records", folder->records_path);
+	if (folder->links)
+		seq_show_option(m, "links", folder->links);
 	return 0;
 }
 
@@ -1103,10 +1228,18 @@ static const struct inode_operations folder_inode_operations = {
 	.mkdir		= folder_mkdir,
 	.unlink		= folder_unlink,
 	.rmdir		= folder_rmdir,
+	.symlink	= folder_symlink,
+	.link		= folder_link,
 	.rename		= folder_rename,
 	.getattr	= folder_getattr,
 	.setattr	= host_setattr,
 	.listxattr	= folder_listxattr,
+};
+
+static const struct inode_operations link_inode_operations = {
+	.get_link	= link_get,
+	.getattr	= folder_getattr,
+	.setattr	= host_setattr,
 };
 
 static const struct inode_operations file_inode_operations = {
@@ -1198,7 +1331,10 @@ static int folder_fill_super(struct super_block *sb, struct fs_context *fc)
 	sb->s_op = &folder_super_operations;
 	set_default_d_op(sb, &folder_dentry_operations);
 
-	answer = hosted_host->file_look(folder->number, "/", 1, &about);
+	answer = folder->links ? hosted_host->file_links(folder->number, folder->links,
+							 strlen(folder->links)) : 0;
+	if (!answer)
+		answer = hosted_host->file_look(folder->number, "/", 1, &about);
 	if (answer)
 		return answer;
 	if (about.kind != HOSTED_FOLDER)
@@ -1220,7 +1356,7 @@ static int folder_fill_super(struct super_block *sb, struct fs_context *fc)
 	return read_record(inode, sb->s_root, &about);
 }
 
-enum { OPT_UID, OPT_GID, OPT_FILE_MODE, OPT_FOLDER_MODE, OPT_RECORDS };
+enum { OPT_UID, OPT_GID, OPT_FILE_MODE, OPT_FOLDER_MODE, OPT_RECORDS, OPT_LINKS };
 
 static const struct fs_parameter_spec folder_parameters[] = {
 	fsparam_uid("uid", OPT_UID),
@@ -1228,6 +1364,7 @@ static const struct fs_parameter_spec folder_parameters[] = {
 	fsparam_u32oct("fmode", OPT_FILE_MODE),
 	fsparam_u32oct("dmode", OPT_FOLDER_MODE),
 	fsparam_string("records", OPT_RECORDS),
+	fsparam_string("links", OPT_LINKS),
 	{}
 };
 
@@ -1257,6 +1394,13 @@ static int folder_parse_param(struct fs_context *fc, struct fs_parameter *param)
 		folder->records_path = param->string;
 		param->string = NULL;
 		break;
+	case OPT_LINKS:
+		if (*param->string != '/')
+			return invalf(fc, "links= names no folder of the guest: %s", param->string);
+		kfree(folder->links);
+		folder->links = param->string;
+		param->string = NULL;
+		break;
 	}
 	return 0;
 }
@@ -1268,6 +1412,7 @@ static int folder_is_same(struct super_block *sb, struct fs_context *fc)
 	return !READ_ONCE(have->gone) && have->number == want->number && uid_eq(have->uid, want->uid) &&
 	       gid_eq(have->gid, want->gid) && have->file_mode == want->file_mode &&
 	       have->folder_mode == want->folder_mode &&
+	       !strcmp(have->links ?: "", want->links ?: "") &&
 	       records_are_same(have->records, want->records);
 }
 
@@ -1322,6 +1467,7 @@ static void folder_free(struct folder *folder)
 		return;
 	records_close(folder->records);
 	kfree(folder->records_path);
+	kfree(folder->links);
 	kfree(folder);
 }
 

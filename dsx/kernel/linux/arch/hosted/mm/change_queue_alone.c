@@ -49,7 +49,7 @@ static unsigned int exchange(unsigned int *word, unsigned int old, unsigned int 
 _Static_assert(sizeof(struct hosted_change) == 32, "four words for each change");
 _Static_assert(__builtin_offsetof(struct hosted_queue, turn) == 16, "the lock is behind two counts");
 _Static_assert(__builtin_offsetof(struct hosted_queue, open) == 20, "and shares a word with this");
-_Static_assert(__builtin_offsetof(struct hosted_queue, changes) == 40, "five words before the changes");
+_Static_assert(__builtin_offsetof(struct hosted_queue, changes) == 80, "ten words before the changes");
 _Static_assert(sizeof(struct hosted_offers) == 8 + 8 * 64, "a count and a word for each place");
 _Static_assert(sizeof(struct hosted_owner) == 16, "two words for each page");
 
@@ -77,18 +77,39 @@ bool hosted_page_stays(unsigned long at, unsigned long space, unsigned long gues
 			  hosted_owner_holds_nothing(at, owner->guest)));
 }
 
-bool hosted_entry_new(unsigned long guest, unsigned long beside, unsigned long offset)
+unsigned long hosted_entry_of_room(unsigned long beside)
 {
-	return guest != beside && offset;
+	return beside;
+}
+
+bool hosted_entry_new(unsigned long guest, unsigned long entry)
+{
+	return guest != entry;
+}
+
+bool hosted_entry_taken(unsigned long guest)
+{
+	return guest;
+}
+
+bool hosted_entry_written(unsigned long guest)
+{
+	return guest;
+}
+
+bool hosted_entry_unwritten(unsigned long guest)
+{
+	return guest;
 }
 
 unsigned long alone_at_once(struct hosted_queue *queue);
 unsigned long alone_at_once(struct hosted_queue *queue)
 {
-	const struct hosted_beside beside = { 0x2000, 0x1000 };
+	struct hosted_beside beside = { 0x2000, 0x1000, 0 };
 	bool lost = 0;
 
-	return hosted_queue_whole(queue, 0x1000, 0x2000) +
+	return hosted_queue_whole(queue, 0x1000, 0x2000, 1) +
+	       hosted_queue_written(queue, 1, 0x1000, 1, 0x2000, 3) +
 	       hosted_queue_at_once(queue, 1, 0x2000, 1, 0x3000, 3, &beside, &lost);
 }
 
@@ -97,8 +118,17 @@ unsigned long alone_queue(struct hosted_queue *queue)
 {
 	unsigned long done = hosted_queue_new(queue, 1, 0x1000, 2, 0x2000, 3);
 
-	return done + hosted_queue_no_writes(queue, 0x1000, 1) + hosted_queue_nothing(queue, 0x1000, 1) +
-	       hosted_queue_behind(queue);
+	return done + hosted_queue_takes(queue, 0x1000, 1, 1) + hosted_queue_no_writes(queue, 0x1000, 1) +
+	       hosted_queue_nothing(queue, 0x1000, 1) + hosted_queue_gone(queue, 0x2000, 2) +
+	       hosted_queue_copied(queue, 0x3000, 0x2000) + hosted_queue_behind(queue);
+}
+
+bool alone_leaves(unsigned long at);
+bool alone_leaves(unsigned long at)
+{
+	const struct hosted_owner *owner = hosted_owner_of(at);
+
+	return owner && hosted_owner_leaves(owner, 1);
 }
 #else
 bool alone_owner(unsigned long at);

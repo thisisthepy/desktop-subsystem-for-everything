@@ -56,6 +56,12 @@ pub const MANAGER: &str = "dsl-wm.exe";
 /// The program that has the windows of one app.
 pub const APP_WINDOW: &str = "dsl-app-window.exe";
 
+/// The program that draws what the apps draw with the GPU, one for each kernel that has such apps.
+pub const RENDERER: &str = "dsl-gfx.exe";
+
+/// The folder beside the service with the guests' driver for it.
+pub const GRAPHICS_FOLDER_HERE: &str = "graphics";
+
 /// The folder of the user's state, for a program of these.
 pub const STATE_ARGUMENT: &str = "--state";
 
@@ -65,6 +71,17 @@ pub const FROM_ARGUMENT: &str = "--from";
 /// Where the apps' window programs connect.
 pub fn hosts(state: &Path) -> String {
     channels::place(state, "app-windows")
+}
+
+/// Where a renderer calls the window manager that started it. `start` is its own among the starts of
+/// that window manager.
+pub fn renderer(state: &Path, start: u64) -> String {
+    channels::place(state, &format!("renderer.{}.{start}", std::process::id()))
+}
+
+/// Where they say what is dragged over the windows and out of them.
+pub fn drags(state: &Path) -> String {
+    channels::place(state, "app-drags")
 }
 
 /// Where they send what the user does in the windows.

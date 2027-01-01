@@ -1,0 +1,20 @@
+Subject: Ask for no alias of an exported image
+
+Vulkan's window code makes a swapchain's images as aliases. The driver took that away only where the
+code asked for scanout, which it does not for an image of a modifier. An image of external memory is
+as an alias without the flag, and the ColorBuffer it is laid out as has none, so the renderer said
+that the two do not match.
+
+diff --git a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+index 51a60b1..3af5d87 100644
+--- a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
++++ b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+@@ -5450,6 +5466,8 @@ VkResult ResourceTracker::on_vkCreateImage(void* context, VkResult, VkDevice dev
+         // another layout.
+         (void)drmFmtMod;
+         (void)drmFmtModList;
++        // Vulkan's window code asks for an alias, which an image of external memory is as it is.
++        localCreateInfo.flags &= ~VK_IMAGE_CREATE_ALIAS_BIT;
+         localCreateInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+         localExtImgCi.handleTypes =
+             VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;

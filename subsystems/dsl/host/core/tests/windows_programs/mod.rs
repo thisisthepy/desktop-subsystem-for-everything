@@ -22,6 +22,7 @@ fn is_elevated(groups: &str) -> bool {
 #[ignore = "needs DSL's kernel and a distribution's image"]
 fn l_fr18_a_program_of_windows_runs_from_the_shell() {
     let shell = shell("windows-programs");
+    shell.has_a_user();
     let code = |command: &[&str]| shell.run(command).status.code();
     assert_eq!(code(&["cmd.exe", "/c", "exit", "3"]), Some(3));
     let found = run_script(&shell, "echo hi | findstr.exe hi");
@@ -41,7 +42,7 @@ fn l_fr18_a_program_of_windows_runs_from_the_shell() {
     assert!(own.is_some() && own < hosts, "{path}");
 
     // systemd clears the kernel's list of formats and fills it anew.
-    shell.must(&["systemctl", "restart", "systemd-binfmt"]);
+    shell.must_as_root(&["systemctl", "restart", "systemd-binfmt"]);
     assert_eq!(code(&["cmd.exe", "/c", "exit", "4"]), Some(4));
 
     // Files as the streams, and paths that become the host's: the current folder and an argument.
@@ -100,7 +101,7 @@ fn l_fr18_a_program_of_windows_runs_from_the_shell() {
 #[ignore = "needs DSL's kernel and a distribution's image"]
 fn l_fr18_a_program_of_windows_has_the_shells_terminal() {
     let shell = shell("windows-console");
-    shell.is_roots();
+    shell.has_a_user();
     let state = shell.state.to_str().unwrap();
     let mut window = terminal::Terminal::start(
         &shell.programs.join("dsl.exe"),

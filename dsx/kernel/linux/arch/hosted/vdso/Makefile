@@ -18,7 +18,8 @@ targets += $(in-vdso) vdso.lds vdso.so.dbg vdso.so offsets.h
 # It runs in a program, not in the kernel, so nothing of the kernel's is called from it: no
 # tracer, no checks of the kernel's.
 not-in-vdso := $(CC_FLAGS_FTRACE) $(CC_FLAGS_LTO) $(CC_FLAGS_CFI) $(CC_FLAGS_SCS) \
-	       $(RANDSTRUCT_CFLAGS) $(KSTACK_ERASE_CFLAGS) $(GCC_PLUGINS_CFLAGS)
+	       $(RANDSTRUCT_CFLAGS) $(KSTACK_ERASE_CFLAGS) $(GCC_PLUGINS_CFLAGS) \
+	       $(HOSTED_BRANCHES_CFLAGS)
 
 CFLAGS_REMOVE_vgettimeofday.o := $(not-in-vdso) -Os -fsanitize=thread
 # A debugger or a program that throws an exception walks the stack through it by its unwind

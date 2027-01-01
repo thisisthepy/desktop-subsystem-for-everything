@@ -69,8 +69,6 @@ struct held {
 static bool hold_page_of(struct mm_struct *mm, struct held *held, unsigned long address,
 			 bool write, bool bring, bool used)
 {
-	p4d_t *p4d;
-	pud_t *pud;
 	pmd_t *pmd, table;
 	pte_t *entry;
 	pte_t pte;
@@ -81,13 +79,9 @@ static bool hold_page_of(struct mm_struct *mm, struct held *held, unsigned long 
 	if (!mm)
 		return false;
 	local_irq_save(held->interrupts);
-	p4d = p4d_offset(pgd_offset(mm, address), address);
-	if (p4d_none(*p4d))
+	pmd = hosted_pmd_of(mm, address, 0, NULL);
+	if (!pmd)
 		goto absent;
-	pud = pud_offset(p4d, address);
-	if (pud_none(*pud))
-		goto absent;
-	pmd = pmd_offset(pud, address);
 	/*
 	 * Read once: the table goes when it is empty while this looks. It can be read, and its lock
 	 * taken, for as long as the interrupts are off, and says that the page is absent then.
@@ -348,20 +342,14 @@ static bool read_unlocked(unsigned long address, void *kernel, unsigned long cou
 	void *page;
 	pmd_t *pmd, table;
 	pte_t *entry, pte;
-	p4d_t *p4d;
-	pud_t *pud;
 
 	if (!mm || irqs_disabled())
 		return false;
 	/* The tables on the way there stay as long as the interrupts are off. */
 	local_irq_disable();
-	p4d = p4d_offset(pgd_offset(mm, address), address);
-	if (p4d_none(*p4d))
+	pmd = hosted_pmd_of(mm, address, 0, NULL);
+	if (!pmd)
 		goto out;
-	pud = pud_offset(p4d, address);
-	if (pud_none(*pud))
-		goto out;
-	pmd = pmd_offset(pud, address);
 	table = pmdp_get_lockless(pmd);
 	if (pmd_none(table))
 		goto out;
@@ -486,7 +474,7 @@ static unsigned long hold_run(const struct held *page, unsigned long address, un
 	pmd_t table;
 	pte_t *pte;
 
-	table = pmdp_get(pmd_offset(pud_offset(p4d_offset(pgd_offset(mm, first), first), first), first));
+	table = pmdp_get(hosted_pmd_of(mm, first, 0, NULL));
 	/* The pages of one large page are few, and each is found alone. */
 	if (pmd_none(table) || pmd_leaf(table))
 		return 1;
@@ -640,6 +628,23 @@ static unsigned long device_bytes(unsigned long address, void *kernel, unsigned 
 	return now;
 }
 
+/*
+ * Fills the new page at `kernel` with the program's own one at `address` (hosted_page_filled()). False, with
+ * nothing done, where that is not in the program's own memory, or not there.
+ */
+static bool fills_at_once(unsigned long address, void *kernel)
+{
+	struct held page;
+	bool done;
+
+	if (offset_in_page(address) || !hold_page(&page, address, false, false))
+		return false;
+	done = page.elsewhere && (hosted_page_filled_here(kernel, address, page.at) ||
+				  hosted_page_filled(kernel, page.at));
+	let_go(&page);
+	return done;
+}
+
 /* Returns how many bytes were not done. */
 static unsigned long user_bytes(unsigned long address, void *kernel, unsigned long count,
 				int what)
@@ -667,9 +672,15 @@ static unsigned long user_bytes(unsigned long address, void *kernel, unsigned lo
 	 * whole page that fills a new one of the program's: its process copies that in its own memory
 	 * (hosted_page_filled()), and what the kernel copied would have to be moved there afterwards.
 	 */
-	direct = what == FROM_USER && hosted_page_fills(kernel, count) ?
-			 0 :
-			 inside_bytes(address, kernel, count, what);
+	if (what == FROM_USER && hosted_page_fills(kernel, count)) {
+		if (fills_at_once(address, kernel))
+			return 0;
+		/* The kernel is to write to it after all, if only zeros. */
+		hosted_page_here(kernel);
+		direct = 0;
+	} else {
+		direct = inside_bytes(address, kernel, count, what);
+	}
 	way.direct = direct;
 	address += direct;
 	kernel += direct;

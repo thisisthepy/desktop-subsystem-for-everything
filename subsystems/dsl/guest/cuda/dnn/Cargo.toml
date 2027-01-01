@@ -1,0 +1,26 @@
+[package]
+name = "dsl-guest-cuda-dnn"
+version = "0.1.0"
+description = "DSL's libcudnn.so.9: NVIDIA's cuDNN of the guest, done by the host's"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[lib]
+name = "cudnn"
+path = "src/lib.rs"
+# As with the runtime: libraries.sh makes the library of it.
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+dsl-cuda-calls = { path = "../calls" }
+dsl-cuda-joined = { path = "../joined" }
+
+[dev-dependencies]
+# The library this one stands on, as a program has it: a test is linked with it.
+dsl-guest-cuda = { path = ".." }
+
+[build-dependencies]
+dsl-cuda-calls = { path = "../calls" }

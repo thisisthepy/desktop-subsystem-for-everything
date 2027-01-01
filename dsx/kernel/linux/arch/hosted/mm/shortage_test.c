@@ -7,6 +7,12 @@
  * second stay, a page that was changed stays, and the free memory goes back in the round that
  * follows at once.
  *
+ * nfr2_a_host_that_is_short_by_turns_has_nothing_taken_for_little
+ *
+ * The host is about as full as it says that it is short with, and says so again and again. Once there is
+ * little left to take, the few pages of a file that are read then stay, and no pass over the free
+ * pages follows, however often it says so. When a program read more meanwhile, that goes the next time.
+ *
  * nfr2_a_guest_nobody_looks_at_drops_the_files_nothing_used_since
  *
  * Then the host says that nobody looks. A guest that keeps files keeps them. One that was started to
@@ -329,6 +335,61 @@ out:
 	hosted_let_go_test_files(files);
 }
 
+/* The host's memory begins to be short once more: with interrupts off. */
+static void __init short_again(void)
+{
+	local_irq_disable();
+	hosted_shortage();
+	local_irq_enable();
+	hosted_shortage_test_wait();
+	/* What it asked for is over, if it asked for any. */
+	hosted_report_round_now();
+}
+
+/* How often the host says so with little to take, and until there is little. */
+#define TURNS	5
+#define SETTLES	20
+
+static void __init turns_test(struct address_space *mapping)
+{
+	unsigned long worth = hosted_shortage_worth(), few = worth / 4, stayed = 0, more = 0;
+	unsigned long before, passes = 0, left, left_before, first;
+	unsigned int at, tries;
+	bool quiet = false;
+
+	invalidate_mapping_pages(mapping, 0, -1);
+	/* Something else in the kernel may have made enough to take meanwhile, so it is tried a few times. */
+	for (tries = 0; tries < 5 && !quiet; tries++) {
+		for (at = 0; at < SETTLES; at++) {
+			hosted_small_test_shortages(&before, &left_before);
+			short_again();
+			hosted_small_test_shortages(&passes, &left);
+			if (passes == before)
+				break;
+		}
+		first = 4 * PAGES + tries * PAGES;
+		for (at = 0; at < few; at++)
+			read_one(mapping, first + at);
+		lru_add_drain_all();
+		for (at = 0; at < TURNS; at++)
+			short_again();
+		hosted_small_test_shortages(&passes, &left);
+		stayed = there(mapping, first, few);
+		quiet = passes == before && left == left_before + TURNS + 1 && stayed == few;
+	}
+	/* Twice what is worth it, read once. */
+	for (at = 0; at < 2 * worth; at++)
+		read_one(mapping, 16 * PAGES + at);
+	lru_add_drain_all();
+	short_again();
+	more = there(mapping, 16 * PAGES, 2 * worth);
+	hosted_small_test_shortages(&before, &left);
+	pr_info("hosted_shortage_turns: %s: as the host was short %u times more, %lu of %lu pages of a file stayed and %lu passes followed; of %lu read then %lu stayed at the next time, with %lu passes\n",
+		quiet && more <= worth && before > passes ? "PASSED" : "FAILED", TURNS, stayed, few,
+		passes, 2 * worth, more, before);
+	invalidate_mapping_pages(mapping, 0, -1);
+}
+
 static int __init shortage_test(void)
 {
 	unsigned long passes, once, again, had, changed, told, read = 0;
@@ -378,6 +439,7 @@ static int __init shortage_test(void)
 	let_go_test(mapping);
 	names_test(mapping);
 	blocks_test(mapping);
+	turns_test(mapping);
 	iput(inode);
 	return 0;
 }
