@@ -2313,3 +2313,173 @@ fn x_fr23_a_file_of_the_last_child_is_the_hosts_again_at_once() {
     }
     let _ = std::fs::remove_file(&path);
 }
+
+/// A guest whose processes write a file that they have mapped, and ask the kernel something after.
+struct Mapping {
+    path: std::path::PathBuf,
+    file: std::fs::File,
+    pool: Arc<Pool>,
+    shown: Shown,
+    guests: Guests,
+}
+
+impl Mapping {
+    fn new(name: &str) -> Option<Self> {
+        if !Compartment::available() {
+            eprintln!("skipped: this computer's hypervisor is off");
+            return None;
+        }
+        let path = std::env::temp_dir().join(format!("dsx-{name}-{}", std::process::id()));
+        std::fs::write(&path, vec![0; PAGE as usize]).unwrap();
+        let file = (std::fs::File::options().read(true).write(true))
+            .open(&path)
+            .unwrap();
+        // again: inc qword [DATA_AT]; syscall; jmp again
+        let code = [
+            0x48, 0xFF, 0x04, 0x25, 0x00, 0x00, 0x60, 0x00, 0x0F, 0x05, 0xEB, 0xF4,
+        ];
+        let pool = Arc::new(Pool::with_room(VIEW, VIEW).unwrap());
+        pool.commit(0, VIEW).unwrap();
+        pool.write(CODE, &code).unwrap();
+        let shown = Shown::new(pool.clone());
+        let guests = Guests::new(HOST.into()).with_ahead(Mode::TakenOver);
+        guests.begin(&pool);
+        guests.on_wake(Box::new(|| {}));
+        Some(Self {
+            path,
+            file,
+            pool,
+            shown,
+            guests,
+        })
+    }
+
+    /// The file is as long as a page again, and a child in the queue of `index` has it mapped.
+    fn child(&self, index: u64) -> (u64, u64) {
+        self.file.set_len(PAGE).unwrap();
+        assert_eq!(self.shown.show(1, &self.file, 0, VIEW, true).unwrap(), PAGE);
+        let guests = &self.guests;
+        let queue = index * QUEUE_PAGES * PAGE;
+        // Another one had it before, and is through with it.
+        let zeros = vec![0; (QUEUE_PAGES * PAGE) as usize];
+        self.pool.write(queue, &zeros).unwrap();
+        let space = guests.open(queue, QUEUE_PAGES).unwrap();
+        guests.begins(space, MAKER, None);
+        guests.map(space, CODE_AT, 1, CODE, Access::READ_EXECUTE);
+        guests.map(space, DATA_AT, 1, VIEW, Access::READ_WRITE);
+        (space, guests.thread_open(space).unwrap())
+    }
+
+    fn runs(&self, thread: u64, processor: usize) -> Left {
+        let mut registers: Registers = [0; REGISTERS];
+        registers[IP] = CODE_AT;
+        registers[FLAGS] = 0x202;
+        (self.guests).run(processor, thread, &mut registers, true, &AtomicU64::new(0))
+    }
+
+    /// The kernel takes the file's page from the program in `space` and has no use for the file any more. The
+    /// host may shorten it from then on.
+    fn forgets(&self, space: u64) {
+        self.guests.unmap(space, DATA_AT, 1);
+        self.shown.hide(VIEW, &self.guests).unwrap();
+        self.file.set_len(0).unwrap();
+    }
+}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Has `test` run to its end, or fails: what it is about is a wait without one.
+fn comes_to_its_end(test: impl FnOnce() + Send + 'static) {
+    let (tell, told) = std::sync::mpsc::channel();
+    let runs = std::thread::spawn(move || {
+        test();
+        let _ = tell.send(());
+    });
+    if told.recv_timeout(Duration::from_secs(120))
+        == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    {
+        panic!("somebody waits for what never comes");
+    }
+    runs.join().unwrap();
+}
+
+/// The kernel forgets a file while the child that has it mapped ends on another processor, and that
+/// child's process is kept for the next one.
+#[test]
+fn x_fr23_a_file_is_forgotten_while_the_process_that_has_it_is_kept() {
+    comes_to_its_end(|| {
+        let Some(mapping) = Mapping::new("kept-meanwhile") else {
+            return;
+        };
+        for index in 2..202 {
+            // The queues take turns: two are never in use at once.
+            let (space, thread) = mapping.child(2 + index % 4);
+            assert_eq!(mapping.runs(thread, 0), Left::Syscall);
+            let kept = mapping.guests.leaves(space, MAKER);
+            assert_eq!(kept, index > 2, "time {index}");
+            mapping.guests.thread_close(thread);
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    // Each time a little later in what the other does.
+                    (0..(index % 50) * 100).for_each(|_| std::hint::spin_loop());
+                    mapping.guests.close(space, false);
+                });
+                start.wait();
+                mapping.forgets(space);
+            });
+        }
+    });
+}
+
+/// Somebody ends the host process of a program that has a file mapped, as a user can with the task manager:
+/// while it waits in the kernel, and while its code runs. The kernel forgets the file at once.
+#[test]
+fn fr51_a_file_is_forgotten_right_after_somebody_ended_the_process_that_has_it() {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+    let ends = |pid: u32| {
+        // SAFETY: plain calls on a process of this test's own, whose handle is closed after them.
+        unsafe {
+            let process = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            assert_ne!(TerminateProcess(process, 1), 0);
+            CloseHandle(process);
+        }
+    };
+    comes_to_its_end(move || {
+        let Some(mapping) = Mapping::new("ended-outside") else {
+            return;
+        };
+        for index in 0..20 {
+            let (space, thread) = mapping.child(2 + index % 4);
+            // A second thread of the same program, in some of them.
+            let second = (index % 3 == 2).then(|| mapping.guests.thread_open(space).unwrap());
+            assert_eq!(mapping.runs(thread, 0), Left::Syscall);
+            let pid = mapping.guests.host_ids()[&space];
+            if index % 2 == 0 {
+                ends(pid);
+                mapping.forgets(space);
+            } else {
+                let start = std::sync::Barrier::new(2);
+                std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        start.wait();
+                        while mapping.runs(thread, 1) == Left::Syscall {}
+                    });
+                    start.wait();
+                    ends(pid);
+                    mapping.forgets(space);
+                });
+            }
+            for thread in [Some(thread), second].into_iter().flatten() {
+                mapping.guests.thread_close(thread);
+            }
+            mapping.guests.close(space, false);
+        }
+    });
+}

@@ -1135,6 +1135,9 @@ struct Space<H: Host> {
     gate: Arc<Mutex<()>>,
     /// The files whose pages the process may have: the handle here, and the process's own.
     files: BTreeMap<(u32, bool), u32>,
+    /// Those that the kernel forgot, which the process has until it applied what is queued: the same two
+    /// handles. They go with the process wherever it goes ([`Guests::forget_file`]).
+    going: Vec<(u32, u32)>,
     /// The first late change waits for the process to take the files it was given before
     /// ([`Process::give_file`]).
     files_full: bool,
@@ -2068,11 +2071,12 @@ struct Held<H: Host> {
     /// The processes whose space is closed and that may not have ended, with the files they were
     /// given, by the handles here ([`Host::HOLDS_FILES_TO_ITS_END`]). Also those that do not end but let
     /// go of all for the next child.
-    ending: Vec<Ending>,
+    ending: Vec<Ending<H::Process>>,
 }
 
 /// A process that lets go of files, as it ends or without ending.
-struct Ending {
+struct Ending<P> {
+    of: Weak<P>,
     end: Arc<End>,
     files: BTreeSet<u32>,
     /// The host's number of one that lets go of them itself, and was not told to end.
@@ -2290,6 +2294,8 @@ pub struct Guests<H: Host = ThisHost> {
     not_found: AtomicU64,
     /// [`Guests::pieces_asked_for`].
     asked_for: AtomicU64,
+    /// How often a process took its files along to another space ([`Spaces::pass`]).
+    files_passed: AtomicU64,
     /// The kernel's code runs in the compartments of the processes too ([`Spaces::kernel_inside`]).
     inside: AtomicBool,
     /// What each process may use of the host, by its space. `None` where nothing is refused by app.
@@ -2377,6 +2383,7 @@ impl<H: Host> Guests<H> {
             cold: Mutex::default(),
             not_found: AtomicU64::new(0),
             asked_for: AtomicU64::new(0),
+            files_passed: AtomicU64::new(0),
             inside: AtomicBool::new(false),
             allowed: None,
             #[cfg(feature = "settle-dump")]
@@ -3769,20 +3776,70 @@ impl<H: Host> Guests<H> {
         fresh
     }
 
-    /// Returns once `guest` does not hold the file it calls `theirs`, whose pages the kernel took
-    /// from it: it did not apply that in the space it was found in. It went on with another program
-    /// since, and applies it there, or it ends.
-    fn let_go_or_end(&self, guest: &Arc<H::Process>, theirs: u32) {
-        let spaces: Vec<(u64, Arc<Mutex<Space<H>>>)> = (self.held().spaces.iter())
+    /// Every space there is, by its number.
+    fn all_spaces(&self) -> Vec<(u64, Arc<Mutex<Space<H>>>)> {
+        (self.held().spaces.iter())
             .map(|(&number, space)| (number, space.clone()))
-            .collect();
-        let now = spaces.into_iter().find(|(_, space)| {
-            (locked(space).guest.as_ref()).is_some_and(|its| Arc::ptr_eq(its, guest))
-        });
-        if now.is_some_and(|(space, _)| self.applied(space)) {
-            guest.take_file(theirs);
-        } else {
-            End::of(&**guest).wait();
+            .collect()
+    }
+
+    /// The space that `guest` is the process of now.
+    fn space_of(&self, guest: &Arc<H::Process>) -> Option<(u64, Arc<Mutex<Space<H>>>)> {
+        loop {
+            let passed = self.files_passed.load(Ordering::SeqCst);
+            let found = self.all_spaces().into_iter().find(|(_, space)| {
+                (locked(space).guest.as_ref()).is_some_and(|its| Arc::ptr_eq(its, guest))
+            });
+            // One that went on meanwhile may have been in neither of the two as each was looked at.
+            if found.is_some() || self.files_passed.load(Ordering::SeqCst) == passed {
+                return found;
+            }
+        }
+    }
+
+    /// Returns once `guest` has nothing mapped of `file`, whose pages the kernel took from it. It lets go of
+    /// them as it applies that, in whatever space it is by then: it may go on with another program, and with
+    /// one more after that. Or its space is closed. Then it ends, or it lets go of every file for the next child
+    /// and lives on, so its end is nothing to wait for.
+    fn lets_go_of(&self, guest: &Arc<H::Process>, file: u32) {
+        loop {
+            let Some((number, space)) = self.space_of(guest) else {
+                // The last one: it may have been the process of a child before this one, and been in here.
+                let closed = (self.held().ending.iter().rev())
+                    .find(|it| it.of.as_ptr() == Arc::as_ptr(guest))
+                    .map(|it| (it.end.clone(), it.process));
+                // Without one it is through with that already.
+                if let Some((end, process)) = closed {
+                    let _waits = process.map(|process| noted(process, Wait::Empty));
+                    end.wait();
+                }
+                return;
+            };
+            if self.applied(number) {
+                let mut space = locked(&space);
+                if !(space.guest.as_ref()).is_some_and(|its| Arc::ptr_eq(its, guest)) {
+                    // Whoever has it next has the file among those that go.
+                    continue;
+                }
+                // Each handle is taken back once, by whoever takes it out of here.
+                space.going.retain(|&(here, theirs)| {
+                    if here == file {
+                        guest.take_file(theirs);
+                    }
+                    here != file
+                });
+                return;
+            }
+            if !H::HOLDS_FILES_TO_ITS_END {
+                return;
+            }
+            // It did not apply it where it still is, so it ends: the host ended it, or this side had it ended.
+            // The space itself does not tell: one that is being closed has its process for a moment after nobody
+            // finds it any more, and that one may live on.
+            if (self.space_of(guest)).is_some_and(|(now, _)| now == number) {
+                End::of(&**guest).wait();
+                return;
+            }
         }
     }
 
@@ -4451,6 +4508,7 @@ impl<H: Host> Space<H> {
             passing: false,
             gate: Arc::default(),
             files: BTreeMap::new(),
+            going: Vec::new(),
             files_full: false,
             host_at: None,
             keeps_thread: false,
@@ -5905,15 +5963,20 @@ impl<H: Host> Spaces for Guests<H> {
         let ending = (self.space(space)).and_then(|its| {
             let its = locked(&its);
             let guest = (its.guest.as_ref())
-                .filter(|_| H::HOLDS_FILES_TO_ITS_END && !its.files.is_empty())?;
+                .filter(|_| H::HOLDS_FILES_TO_ITS_END)
+                .filter(|_| !its.files.is_empty() || !its.going.is_empty())?;
             let goes_on = its.leaves.is_some() && its.renewed.is_some();
             let end = match goes_on {
                 true => until.insert(UntilTheEnd(Arc::default())).0.clone(),
                 false => End::of(&**guest),
             };
+            let going = its.going.iter().map(|&(file, _)| file);
             Some(Ending {
+                of: Arc::downgrade(guest),
                 end,
-                files: its.files.keys().map(|&(file, _)| file).collect(),
+                files: (its.files.keys().map(|&(file, _)| file))
+                    .chain(going)
+                    .collect(),
                 process: goes_on.then(|| guest.host_id()),
             })
         });
@@ -5961,13 +6024,15 @@ impl<H: Host> Spaces for Guests<H> {
             if let Some(places) = &its.places {
                 locked(places).over(its.queue_at);
             }
-            let files = std::mem::take(&mut its.files);
+            let going = std::mem::take(&mut its.going);
+            let files: Vec<u32> = (std::mem::take(&mut its.files).into_values())
+                .chain(going.into_iter().map(|(_, theirs)| theirs))
+                .collect();
             let (guest, reads) = (its.guest.take(), its.reads.take());
             (guest, reads, its.queue_held.clone(), files, freed)
         };
         let (renewed, guest, reads) = match (leaves, renewed, guest, reads) {
             (Some(number), Some(known), Some(guest), Some(reads)) => {
-                let files = files.into_values().collect();
                 self.empties(number, known, (guest, reads, freed), &queue, files, until);
                 drop(threads);
                 drop(its);
@@ -6167,34 +6232,31 @@ impl<H: Host> Spaces for Guests<H> {
     }
 
     fn forget_file(&self, file: u32) {
-        let (spaces, ending) = {
-            let mut held = self.held();
-            let ending: Vec<(Arc<End>, Option<u32>)> = (held.ending.iter_mut())
-                .filter_map(|it| (it.files.remove(&file)).then(|| (it.end.clone(), it.process)))
+        loop {
+            let passed = self.files_passed.load(Ordering::SeqCst);
+            let had: Vec<_> = (self.all_spaces().into_iter())
+                .filter_map(|(_, space)| {
+                    let mut space = locked(&space);
+                    let theirs = [false, true].map(|write| space.files.remove(&(file, write)));
+                    let theirs: Vec<u32> = theirs.into_iter().flatten().collect();
+                    (!theirs.is_empty()).then_some(())?;
+                    let guest = space.guest.clone()?;
+                    (space.going).extend(theirs.into_iter().map(|theirs| (file, theirs)));
+                    Some(guest)
+                })
                 .collect();
-            let spaces: Vec<(u64, Arc<Mutex<Space<H>>>)> = (held.spaces.iter())
-                .map(|(&number, space)| (number, space.clone()))
-                .collect();
-            (spaces, ending)
-        };
-        let had: Vec<_> = (spaces.into_iter())
-            .filter_map(|(number, space)| {
-                let mut space = locked(&space);
-                let theirs = [false, true].map(|write| space.files.remove(&(file, write)));
-                theirs.iter().any(Option::is_some).then_some(())?;
-                Some((number, space.guest.clone()?, theirs))
-            })
-            .collect();
-        for (space, guest, theirs) in had {
             // Also a process none of whose threads runs holds the file until it has applied the
             // changes that took the pages away.
-            let theirs = theirs.into_iter().flatten();
-            if self.applied(space) {
-                theirs.for_each(|theirs| guest.take_file(theirs));
-            } else if H::HOLDS_FILES_TO_ITS_END {
-                theirs.for_each(|theirs| self.let_go_or_end(&guest, theirs));
+            had.iter().for_each(|guest| self.lets_go_of(guest, file));
+            // One that took its files along meanwhile may not have been seen in either space.
+            if self.files_passed.load(Ordering::SeqCst) == passed {
+                break;
             }
         }
+        // Last: a space that was closed until now is in here with its files.
+        let ending: Vec<(Arc<End>, Option<u32>)> = (self.held().ending.iter_mut())
+            .filter_map(|it| (it.files.remove(&file)).then(|| (it.end.clone(), it.process)))
+            .collect();
         // They were told to end before, and have the file mapped until the host is through with that. One
         // that lets go of it itself is ended when it does not come to that.
         for (end, process) in &ending {
@@ -6314,6 +6376,9 @@ impl<H: Host> Spaces for Guests<H> {
         }
         let homed = self.adopt(to, &mut next, claim.as_ref());
         next.files = std::mem::take(&mut old.files);
+        next.going = std::mem::take(&mut old.going);
+        // With both locked: whoever looks at one after the other sees that they changed.
+        self.files_passed.fetch_add(1, Ordering::SeqCst);
         if let Some((space, _)) = self.held().threads.get_mut(&thread) {
             *space = to;
         }
@@ -7460,7 +7525,13 @@ mod tests {
         own: AtomicU64,
         /// What it keeps until it has ended. `None` for one that has.
         keeps: Mutex<Option<Vec<Box<dyn Send + Sync>>>>,
+        /// What happens as it is asked to apply its changes, one after the other, and whether it did then.
+        settles: Mutex<VecDeque<Settles>>,
+        /// The files that were taken back from it.
+        taken: Mutex<Vec<u32>>,
     }
+
+    type Settles = Box<dyn FnOnce() -> bool + Send>;
 
     impl Host for NoHost {
         type Process = NoProcess;
@@ -7564,7 +7635,12 @@ mod tests {
         fn none_waits(&self) {}
 
         fn settle(&self) -> bool {
-            false
+            let next = locked(&self.settles).pop_front();
+            next.is_some_and(|settles| settles())
+        }
+
+        fn take_file(&self, file: u32) {
+            locked(&self.taken).push(file);
         }
 
         fn keep(&self, held: Box<dyn Send + Sync>) {
@@ -7871,6 +7947,144 @@ mod tests {
         told.recv_timeout(Duration::from_secs(20)).unwrap();
         // It has ended, so nobody waits for it again.
         guests.forget_file(2);
+    }
+
+    /// Guests with one process that lives, and that has file 1 in the space that this names.
+    fn one_with_a_file() -> (&'static Guests<NoHost>, Arc<NoProcess>, u64) {
+        let guests: &'static _ = Box::leak(Box::new(Guests::with_host(NoHost)));
+        guests.begin(&Arc::new(Pool::create(4 * VIEW).unwrap()));
+        let guest = Arc::new(NoProcess {
+            keeps: Mutex::new(Some(Vec::new())),
+            ..NoProcess::default()
+        });
+        let number = guests.open(0, 1).unwrap();
+        let space = guests.space(number).unwrap();
+        let mut space = locked(&space);
+        space.files = [((1, false), 70), ((1, true), 71)].into();
+        space.guest = Some(guest.clone());
+        (guests, guest, number)
+    }
+
+    /// The process of `from` goes on with another program, as [`Spaces::pass`] has it. Its new space.
+    fn goes_on_elsewhere(guests: &Guests<NoHost>, from: u64) -> u64 {
+        let to = guests.open(PAGE, 1).unwrap();
+        let (old, new) = (guests.space(from).unwrap(), guests.space(to).unwrap());
+        let (mut old, mut new) = (locked(&old), locked(&new));
+        new.guest = old.guest.take();
+        new.files = std::mem::take(&mut old.files);
+        new.going = std::mem::take(&mut old.going);
+        guests.files_passed.fetch_add(1, Ordering::SeqCst);
+        to
+    }
+
+    /// Has file 1 forgotten on a thread of its own, which says when it is through.
+    fn forgets(guests: &'static Guests<NoHost>) -> mpsc::Receiver<()> {
+        let (tell, told) = mpsc::channel();
+        std::thread::spawn(move || {
+            guests.forget_file(1);
+            let _ = tell.send(());
+        });
+        told
+    }
+
+    const SOON: Duration = Duration::from_secs(20);
+
+    /// A child ends just as the kernel forgets a file of its, and its process is kept for the next child: it
+    /// lives, and it has let go of the file once it is empty.
+    #[test]
+    fn x_fr23_a_file_is_not_waited_for_until_the_end_of_a_process_that_is_kept() {
+        // As closing the space comes to its end, and in the middle of it.
+        for is_through in [true, false] {
+            a_file_goes_as_its_process_is_kept(is_through);
+        }
+    }
+
+    fn a_file_goes_as_its_process_is_kept(is_through: bool) {
+        let (guests, guest, number) = one_with_a_file();
+        let (say, said) = mpsc::channel();
+        let its = guest.clone();
+        locked(&guest.settles).push_back(Box::new(move || {
+            // What closing the space comes to for a process that is to go on ([`Spaces::close`]).
+            let space = guests.space(number).unwrap();
+            let end = Arc::<End>::default();
+            {
+                let mut held = guests.held();
+                held.ending.push(Ending {
+                    of: Arc::downgrade(&its),
+                    end: end.clone(),
+                    files: BTreeSet::new(),
+                    process: Some(0),
+                });
+                held.spaces.remove(&number);
+            }
+            let mut space = locked(&space);
+            if is_through {
+                space.guest = None;
+                assert_eq!(std::mem::take(&mut space.going), [(1, 70), (1, 71)]);
+            }
+            say.send(UntilTheEnd(end)).unwrap();
+            false
+        }));
+        let told = forgets(guests);
+        let empties = said.recv_timeout(SOON).unwrap();
+        assert!(
+            told.recv_timeout(Duration::from_millis(50)).is_err(),
+            "it has the file still"
+        );
+        drop(empties);
+        told.recv_timeout(SOON).unwrap();
+        assert!(locked(&guest.keeps).is_some(), "it lives");
+        // Whoever emptied it took them back.
+        assert_eq!(*locked(&guest.taken), []);
+    }
+
+    /// A process goes on with one program after another as the kernel forgets a file of its.
+    #[test]
+    fn fr51_a_file_is_followed_through_every_program_that_a_process_goes_on_with() {
+        let (guests, guest, number) = one_with_a_file();
+        {
+            let mut settles = locked(&guest.settles);
+            settles.push_back(Box::new(move || {
+                let second = goes_on_elsewhere(guests, number);
+                goes_on_elsewhere(guests, second);
+                false
+            }));
+            let third = number + 2;
+            settles.push_back(Box::new(move || {
+                goes_on_elsewhere(guests, third);
+                false
+            }));
+            settles.push_back(Box::new(|| true));
+        }
+        forgets(guests).recv_timeout(SOON).unwrap();
+        assert_eq!(*locked(&guest.taken), [70, 71], "each once");
+    }
+
+    /// A space that is closed while the kernel forgets a file of its process, which ends with it.
+    #[test]
+    fn fr51_a_file_of_a_process_whose_space_is_closed_meanwhile_is_waited_for_until_its_end() {
+        let (guests, guest, number) = one_with_a_file();
+        locked(&guest.settles).push_back(Box::new(move || {
+            guests.close(number, false);
+            false
+        }));
+        let told = forgets(guests);
+        assert!(told.recv_timeout(Duration::from_millis(50)).is_err());
+        drop(locked(&guest.keeps).take());
+        told.recv_timeout(SOON).unwrap();
+    }
+
+    /// The host ends a process that has a file mapped, as its user can. Nobody waits for more than that end.
+    #[test]
+    fn fr51_a_file_of_a_process_that_somebody_ended_is_let_go_of_with_its_end() {
+        let (guests, guest, _) = one_with_a_file();
+        let told = forgets(guests);
+        assert!(told.recv_timeout(Duration::from_millis(50)).is_err());
+        drop(locked(&guest.keeps).take());
+        told.recv_timeout(SOON).unwrap();
+        let (guests, guest, _) = one_with_a_file();
+        drop(locked(&guest.keeps).take());
+        forgets(guests).recv_timeout(SOON).unwrap();
     }
 
     /// Each process calls a file by a name of its own, and this process by another.
