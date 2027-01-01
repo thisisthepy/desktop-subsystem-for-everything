@@ -1,19 +1,21 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
-  <!-- The DSL symbol: a window with a shell prompt. Draft, drawn in the style of the DSA symbol: one app window with a title bar. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none">
+  <!-- The DSL symbol, drawn for Windows from 32 px up -->
   <defs>
-    <linearGradient id="body" gradientUnits="userSpaceOnUse" x1="8" y1="12" x2="56" y2="60">
-      <stop offset="0" stop-color="#b8571a"/><stop offset="1" stop-color="#4a1c05"/>
-    </linearGradient>
-    <linearGradient id="bar" gradientUnits="userSpaceOnUse" x1="10" y1="2" x2="54" y2="28">
-      <stop offset="0" stop-color="#ffd9a8"/><stop offset=".5" stop-color="#ffa24d"/><stop offset="1" stop-color="#f07a1f"/>
-    </linearGradient>
+  <linearGradient id="w0b" gradientUnits="userSpaceOnUse" x1="8" y1="12" x2="56" y2="60"><stop offset="0" stop-color="#8f5e0f"/><stop offset="1" stop-color="#3a2204"/></linearGradient>
+  <linearGradient id="w0t" gradientUnits="userSpaceOnUse" x1="10" y1="2" x2="54" y2="28"><stop offset="0" stop-color="#fff0a6"/><stop offset="0.5" stop-color="#ffd43a"/><stop offset="1" stop-color="#f5b00a"/></linearGradient>
+  <linearGradient id="w0o" gradientUnits="userSpaceOnUse" x1="14" y1="24" x2="46" y2="58"><stop offset="0" stop-color="#fffaf0"/><stop offset="1" stop-color="#ffe6a6"/></linearGradient>
+  <linearGradient id="w0m" gradientUnits="userSpaceOnUse" x1="10" y1="24" x2="50" y2="58"><stop offset="0" stop-color="#ffd23c"/><stop offset="1" stop-color="#f0a80c"/></linearGradient>
+  <clipPath id="w0c">
+  <path d="M4 22.5H60V49A9 9 0 0 1 51 58H13A9 9 0 0 1 4 49z"/></clipPath>
+  <filter id="w0s" filterUnits="userSpaceOnUse" x="-8" y="-8" width="80" height="80"><feDropShadow dx="0" dy=".15" stdDeviation=".25" flood-color="#2a1500" flood-opacity=".14"/><feDropShadow dx="0" dy=".450" stdDeviation=".500" flood-color="#2a1500" flood-opacity=".17"/></filter>
   </defs>
-  <g>
-    <path d="M13 12h38a9 9 0 0 1 9 9v28a9 9 0 0 1-9 9H13a9 9 0 0 1-9-9V21a9 9 0 0 1 9-9z" fill="url(#body)"/>
-    <path d="M13 12h38a9 9 0 0 1 9 9v4H4v-4a9 9 0 0 1 9-9z" fill="url(#bar)"/>
-    <circle cx="40" cy="18.5" r="2.3" fill="#6b2a08"/>
-    <circle cx="48" cy="18.5" r="2.3" fill="#6b2a08"/>
-    <path d="M15 33l8 6-8 6" stroke="#ffd9a8" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
-    <path d="M28 47h14" stroke="#ffd9a8" stroke-width="3.6" stroke-linecap="round"/>
+  <path d="M4 22.5H60V49A9 9 0 0 1 51 58H13A9 9 0 0 1 4 49z" fill="url(#w0b)"/>
+  <g clip-path="url(#w0c)">
+  <g filter="url(#w0s)">
+  <path d="M15.500 32 25 40.500 15.500 49" stroke="url(#w0o)" stroke-width="5.600" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M31.500 49H46" stroke="url(#w0m)" stroke-width="5.600" stroke-linecap="round"/>
   </g>
-</svg>
+  </g>
+  <path d="M13 10H51A9 9 0 0 1 60 19V23H4V19A9 9 0 0 1 13 10z" fill="url(#w0t)"/>
+  <circle cx="40" cy="16.500" r="2.300" fill="#694006"/>
+  <circle cx="48" cy="16.500" r="2.300" fill="#694006"/></svg>

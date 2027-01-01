@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none">
+  <!-- DSG in the tray of Linux: a symbolic icon -->
+  <defs>
+  <mask id="t16" maskUnits="userSpaceOnUse" x="0" y="0" width="16" height="16">
+  <rect width="16" height="16" fill="#fff"/>
+  <g stroke="#000" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M.5 5.500h15"/>
+  <path d="M5 11.900 6.500 8.300C6.650 7.950 6.850 7.800 7.200 7.800H9C9.350 7.800 9.550 7.950 9.700 8.300L11.200 11.900"/>
+  <path d="M1.800 11.500 2.600 9.900H4.500M11.700 9.400H13.300L14.200 11.400" stroke-width=".9"/>
+  <path d="M.5 12.700q1.250-1.300 2.500 0t2.500 0 2.500 0 2.500 0 2.500 0 2.500 0" stroke-width=".9"/>
+  <circle cx="3.3" cy="3.5" r="0.62" fill="#000" stroke="none"/>
+  <circle cx="5.5" cy="3.5" r="0.62" fill="#000" stroke="none"/>
+  </g></mask>
+  </defs>
+  <g mask="url(#t16)">
+  <g fill="#000000">
+  <rect x="0" y="1" width="16" height="14" rx="3"/>
+  </g>
+  </g></svg>

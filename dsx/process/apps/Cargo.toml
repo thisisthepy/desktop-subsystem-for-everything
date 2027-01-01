@@ -11,9 +11,11 @@ publish.workspace = true
 path = "lib.rs"
 
 [features]
-default = ["admin"]
+default = ["admin", "consent"]
 # The small service. A subsystem whose own service has an administrator's rights leaves it out.
 admin = ["dep:dsx-admin-protocol", "dep:dsx-transport"]
+# Windows Hello, the credential prompt and User Account Control.
+consent = ["dep:windows", "dep:windows-core", "dep:windows-future"]
 
 # Not a part of `dsx-process`: the kernel's program and every guest process have that one, and none of this.
 [dependencies]
@@ -38,4 +40,17 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Services",
     # The ends of the processes of an app's windows.
     "Win32_System_Threading",
+    # What asks for the consent of the person at the computer.
+    "Win32_Graphics_Gdi",
+    "Win32_Security_Credentials",
+    "Win32_Security_Cryptography",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ] }
+windows = { version = "0.62", optional = true, features = ["Security_Credentials", "Storage_Streams"] }
+windows-core = { version = "0.62", optional = true }
+windows-future = { version = "0.3", optional = true }

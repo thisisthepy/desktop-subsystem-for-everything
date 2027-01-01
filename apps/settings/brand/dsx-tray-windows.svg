@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none">
+  <!-- DSX in the tray of Windows: one colour, black where the taskbar's ink goes -->
+  <g stroke="#000000" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M4.500 1.500h7M2.500 4h11"/>
+  <rect x=".5" y="6.500" width="15" height="9" rx="2"/>
+  <path d="M.5 10.500h15"/>
+  </g>
+  <g stroke="#000000" stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="10.5" cy="8.5" r="0.62" fill="#000000" stroke="none"/>
+  <circle cx="12.7" cy="8.5" r="0.62" fill="#000000" stroke="none"/>
+  </g></svg>

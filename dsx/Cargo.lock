@@ -525,6 +525,9 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.1",
+ "windows",
+ "windows-core",
+ "windows-future",
  "windows-sys 0.61.2",
 ]
 

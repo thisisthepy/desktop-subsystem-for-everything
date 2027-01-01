@@ -96,6 +96,7 @@ pub mod png;
 pub mod process_states;
 pub mod resize_trace;
 pub mod sandbox;
+pub mod secret;
 #[cfg(target_os = "macos")]
 #[path = "security.macos.rs"]
 pub mod security;
@@ -110,8 +111,8 @@ pub mod user_folders;
 #[cfg(windows)]
 #[path = "wait.mingw.rs"]
 pub mod wait;
+pub mod web_link;
 #[cfg(windows)]
 #[path = "windows_build.mingw.rs"]
 pub mod windows_build;
-pub mod web_link;
 pub mod wiped_heap;

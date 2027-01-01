@@ -96,7 +96,10 @@
 struct disk {
 	/* The host's number for the open file. */
 	unsigned long open;
-	/* The file is read and written in pieces of so many bytes: a page, or a sector of somebody else's disk. */
+	/*
+	 * The file is read and written in pieces of so many bytes: a page, or a sector of a disk that is only read or
+	 * is somebody else's. The disk's logical blocks are as large, so nobody asks for less.
+	 */
 	unsigned int unit;
 	bool foreign;
 	/* Its pages, for a disk that is only read. */
@@ -285,7 +288,7 @@ static int disk_crypt(struct disk *disk, char *bytes, unsigned long at, unsigned
 static int disk_move(struct disk *disk, char *bytes, unsigned long at, unsigned long length,
 		     bool write)
 {
-	unsigned long done = 0, some;
+	unsigned long done = 0, some, whole;
 	long moved;
 
 	do {
@@ -300,9 +303,10 @@ static int disk_move(struct disk *disk, char *bytes, unsigned long at, unsigned 
 		else
 			moved = hosted_host->file_read(open, from, bytes + done, some);
 		/* The host's volume was full after some of it: the next call says so. */
-		if (moved > 0)
-			done += round_down(moved, disk->unit);
-	} while (done < length && (moved == (long)some || (write && moved >= (long)disk->unit)));
+		whole = moved > 0 ? round_down((unsigned long)moved, disk->unit) : 0;
+		done += whole;
+		/* Only after a call that got further is there another. */
+	} while (done < length && whole && (whole == some || write));
 	if (done == length)
 		return 0;
 	/* A user's disk has a way out (room.c), and another's user hears of it. */
@@ -784,6 +788,17 @@ static void disk_submit(struct bio *bio)
 	struct disk *disk = bio->bi_bdev->bd_disk->private_data;
 	int error = 0;
 
+	/*
+	 * A part of a unit cannot be read or written alone: a page of a disk with a key is encrypted as a whole. The
+	 * block layer looks at that for programs and file systems, and not for who makes a bio itself.
+	 */
+	if (bio->bi_iter.bi_size &&
+	    !IS_ALIGNED((u64)bio->bi_iter.bi_sector << SECTOR_SHIFT | bio->bi_iter.bi_size, disk->unit)) {
+		bio->bi_status = BLK_STS_INVAL;
+		bio_endio(bio);
+		return;
+	}
+
 	if (bio_op(bio) == REQ_OP_WRITE && disk_gather(disk, bio))
 		return;
 
@@ -952,7 +967,8 @@ static int disk_add(struct device *parent, const char *name, const char *path, b
 		return error;
 	}
 	disk->foreign = foreign;
-	disk->unit = PAGE_SIZE;
+	/* One that is only read goes through the host's cache, which gives any part of the file. */
+	disk->unit = writable ? PAGE_SIZE : SECTOR_SIZE;
 	pieces_start(&disk->pieces, disk->open, about.size >> PAGE_SHIFT, disk->name);
 	if (foreign) {
 		long sector = hosted_host->file_sector(disk->open);
