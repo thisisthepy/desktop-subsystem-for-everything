@@ -88,6 +88,9 @@ fn main() {
     let run = || -> std::io::Result<u32> {
         let program = std::env::current_exe()?;
         let folder = program.parent().unwrap_or(Path::new("."));
+        // The kernel's own program has it open for as long as the guest runs, and the service opens it once more
+        // for each app that it shows as one.
+        let _kernels = Container::open_for(NAME, user)?;
         let container = Container::open_for(NAME, user)?;
         container.admit(folder)?;
         let ended = File::open("NUL")

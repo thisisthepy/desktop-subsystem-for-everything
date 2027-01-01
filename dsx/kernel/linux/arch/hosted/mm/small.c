@@ -13,8 +13,8 @@
  * - Android lets go of a wake lock, which it does each time the screen goes off;
  * - the host says that nobody looks at the guest any more (HOSTED_IRQ_LET_GO), as it does when it
  *   has the guest's processes let go of what they only keep;
- * - the host's memory ran short, and the kernel dropped pages of files (shortage.c). This one does not
- *   wait for the two seconds below.
+ * - the host's memory ran short, and there is enough to give back, with the pages of files that the
+ *   kernel dropped for it (shortage.c). This one does not wait for the two seconds below.
  *
  * The pass is part of the round of reports that follows, which comes two seconds after memory was
  * freed, so what ends together makes one pass. A block that was told is marked as reporting marks
@@ -34,6 +34,7 @@
 #include <linux/errno.h>
 #include <linux/ktime.h>
 #include <linux/list.h>
+#include <linux/log2.h>
 #include <linux/mm.h>
 #include <linux/mm_types.h>
 #include <linux/mmzone.h>
@@ -44,6 +45,7 @@
 #include <linux/sizes.h>
 #include <linux/vmstat.h>
 
+#include <asm/aside.h>
 #include <asm/host.h>
 #include <asm/own.h>
 #include <asm/records.h>
@@ -76,6 +78,8 @@ static atomic_long_t asked_by_ends = ATOMIC_LONG_INIT(0);
 static atomic_long_t asked_by_rest = ATOMIC_LONG_INIT(0);
 static atomic_long_t asked_by_host = ATOMIC_LONG_INIT(0);
 static atomic_long_t asked_by_shortage = ATOMIC_LONG_INIT(0);
+/* The shortages with too little to give back for a pass. */
+static atomic_long_t shortages_left = ATOMIC_LONG_INIT(0);
 static struct {
 	unsigned long passes, blocks, pages, refused, looked, last_us, longest_us, closed, close_us;
 } done;
@@ -115,9 +119,38 @@ void hosted_small_let_go(void)
 	ask(&asked_by_host);
 }
 
-/* The kernel dropped what it could, and the host waits for the memory. */
-void hosted_small_shortage(void)
+/* How many pages are free in blocks that a pass tells of, whether the host was told of them or not. */
+static unsigned long small_free(void)
 {
+	unsigned int at, order = ilog2(SZ_64K >> PAGE_SHIFT);
+	unsigned long pages = 0;
+	struct zone *zone;
+
+	for_each_populated_zone(zone)
+		for (at = 0; at < order; at++)
+			pages += READ_ONCE(zone->free_area[at].nr_free) << at;
+	return pages;
+}
+
+/*
+ * The kernel dropped what it could, and the host waits for the memory. Larger free blocks go by themselves within
+ * two seconds. What the processors keep is not counted: they take as much again at once.
+ */
+void hosted_small_shortage(unsigned long dropped, unsigned long worth)
+{
+	struct hosted_free free;
+
+	if (dropped < worth)
+		dropped += hosted_stacks_new();
+	/* Those that the host was not told of are only looked for where there may be enough. */
+	if (dropped < worth && dropped + small_free() >= worth) {
+		hosted_free_count(&free);
+		dropped += free.held - free.kept;
+	}
+	if (dropped < worth) {
+		atomic_long_inc(&shortages_left);
+		return;
+	}
 	ask(&asked_by_shortage);
 	hosted_report_now();
 }
@@ -230,17 +263,31 @@ static void tell_list(struct zone *zone, unsigned int order, int type)
 {
 	unsigned long left = READ_ONCE(zone->free_area[order].nr_free);
 	struct page *blocks[AT_ONCE];
-	unsigned int count, at;
-	unsigned long told;
+	struct hosted_aside free[AT_ONCE];
+	unsigned int count, asks, at;
+	unsigned long told, asked;
 
 	while (left) {
 		count = take(zone, order, type, blocks, &left);
 		told = 0;
 		for (at = 0; at < count; at++)
 			hosted_used_goes(page_to_pfn(blocks[at]), order, "the pass of small blocks");
-		for (at = 0; at < count; at++)
-			if (!test_refuses(blocks[at]) &&
-			    hosted_host->memory_free(page_to_phys(blocks[at]), PAGE_SIZE << order))
+		asked = 0;
+		asks = 0;
+		for (at = 0; at < count; at++) {
+			if (test_refuses(blocks[at]))
+				continue;
+			free[asks++] = (struct hosted_aside){
+				.what = HOSTED_ASIDE_MEMORY_FREE,
+				.at = page_to_phys(blocks[at]),
+				.length = PAGE_SIZE << order,
+			};
+			__set_bit(at, &asked);
+		}
+		hosted_aside(free, asks);
+		asks = 0;
+		for_each_set_bit(at, &asked, count)
+			if (free[asks++].result)
 				__set_bit(at, &told);
 		if (count)
 			put_back(zone, order, blocks, count, told);
@@ -335,6 +382,12 @@ unsigned long hosted_small_passes(void)
 	return READ_ONCE(done.passes);
 }
 
+void hosted_small_test_shortages(unsigned long *passes, unsigned long *left)
+{
+	*passes = atomic_long_read(&asked_by_shortage);
+	*left = atomic_long_read(&shortages_left);
+}
+
 void hosted_small_test(void)
 {
 	WRITE_ONCE(wanted, true);
@@ -348,10 +401,10 @@ static int small_show(struct seq_file *out, void *unused)
 
 	hosted_records_emptied(&records, &records_ns, &records_longest);
 	/* The host is asked once for each block. */
-	seq_printf(out, "passes %lu\nasked_by_ends %lu\nasked_by_rest %lu\nasked_by_host %lu\nasked_by_shortage %lu\nblocks %lu\npages %lu\nlooked_at %lu\nlast_us %lu\nlongest_us %lu\nstack_pages %lu\nclosed %lu\nclose_us %lu\nmade_again %lu\nstacks_us %lu\nstack_longest_ns %lu\nrefused %lu\nrecords_under_lock %lu\nrecords_us %lu\nrecords_longest_ns %lu\n",
+	seq_printf(out, "passes %lu\nasked_by_ends %lu\nasked_by_rest %lu\nasked_by_host %lu\nasked_by_shortage %lu\nshortages_left %lu\nblocks %lu\npages %lu\nlooked_at %lu\nlast_us %lu\nlongest_us %lu\nstack_pages %lu\nclosed %lu\nclose_us %lu\nmade_again %lu\nstacks_us %lu\nstack_longest_ns %lu\nrefused %lu\nrecords_under_lock %lu\nrecords_us %lu\nrecords_longest_ns %lu\n",
 		   done.passes, atomic_long_read(&asked_by_ends), atomic_long_read(&asked_by_rest),
 		   atomic_long_read(&asked_by_host), atomic_long_read(&asked_by_shortage),
-		   done.blocks, done.pages, done.looked, done.last_us, done.longest_us,
+		   atomic_long_read(&shortages_left), done.blocks, done.pages, done.looked, done.last_us, done.longest_us,
 		   hosted_stacks_given(), done.closed, done.close_us, hosted_pieces_again(),
 		   hosted_stacks_us(), hosted_stacks_longest_ns(), done.refused, records,
 		   records_ns / NSEC_PER_USEC, records_longest);

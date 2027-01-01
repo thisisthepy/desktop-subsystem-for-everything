@@ -4,7 +4,7 @@
 //! The paths are the core's rule between host and guest ([`to_guest_path`]). What is in a drive is
 //! under `/mnt`, as with `wsl.exe`. A folder the distribution sees while it does not see the
 //! drives has a place in the user's home that only the guest knows, so it is named to the guest by
-//! the name the kernel mounts it by.
+//! the name the kernel mounts it by. A folder below `\\dsx\<id>` is one of the distribution's own.
 
 use std::cmp::Reverse;
 use std::path::{Path, PathBuf, MAIN_SEPARATOR};
@@ -13,9 +13,10 @@ use dsx_files::file_share::FOLDERS;
 use dsx_process::terminal::{to_guest_path, to_host_path, PathPlaces, SharedFolder, Sharing};
 
 use super::shares::{host_folders, Chosen, Shares};
+use crate::programs::SHOWN_AT;
 
 /// Where the guest has the drives.
-const DRIVES_AT: &str = "/mnt";
+pub(crate) const DRIVES_AT: &str = "/mnt";
 
 /// The folder a shell is asked to start in, as the local API says it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -37,13 +38,16 @@ pub struct Places {
     off: Vec<(String, PathBuf)>,
     /// The host user's home.
     home: Option<String>,
+    /// Where the host shows the distribution's own files, if it does.
+    shown_at: Option<String>,
     separator: char,
 }
 
 impl Places {
-    /// What a distribution sees for which the user chose this.
-    pub fn of(chosen: &Chosen) -> Places {
-        let shares = Shares::now(chosen);
+    /// What the distribution `id` sees, as the user chose it.
+    pub fn of(state: &Path, id: &str) -> Places {
+        let chosen = Chosen::read(state, id);
+        let shares = Shares::now(&chosen);
         let host = host_folders();
         let off = FOLDERS
             .iter()
@@ -59,12 +63,26 @@ impl Places {
                 .collect(),
             off,
             home: std::env::var("HOME").ok(),
+            shown_at: cfg!(windows).then(|| shown_at(id)),
             separator: MAIN_SEPARATOR,
         }
     }
 
+    /// The guest's path for the host's `path`, when that is one of the files of the distribution's own.
+    fn own(&self, path: &str) -> Option<String> {
+        let places = PathPlaces {
+            view_root: Some(self.shown_at.clone()?),
+            separator: self.separator,
+            ..PathPlaces::default()
+        };
+        to_guest_path(path, &places).ok()
+    }
+
     /// The guest's path for the host's `path`, or why the guest does not see it.
     pub(crate) fn guest(&self, path: &str) -> Result<String, String> {
+        if let Some(own) = self.own(path) {
+            return Ok(own);
+        }
         // The deepest first: a drive may be in another's folders, and so may a shared folder.
         let deepest = |folders: &[(String, PathBuf)], sharing: Sharing| {
             let mut folders: Vec<SharedFolder> = folders
@@ -103,7 +121,7 @@ impl Places {
         Ok(format!("{name}:{below}"))
     }
 
-    /// What a distribution sees of a Windows host with these drives.
+    /// What a distribution `ubuntu` sees of a host like this one with these drives.
     #[cfg(test)]
     pub(crate) fn with_drives(drives: &[(&str, &str)]) -> Places {
         let one = |(name, root): &(&str, &str)| (name.to_string(), root.into());
@@ -113,13 +131,13 @@ impl Places {
             seen: Vec::new(),
             off: Vec::new(),
             home: None,
-            separator: '\\',
+            shown_at: cfg!(windows).then(|| shown_at("ubuntu")),
+            separator: MAIN_SEPARATOR,
         }
     }
 
     /// The host's path for a place the guest names: `drives:c/a`, `share-1a2b:a`, or a whole path
     /// of the distribution's own, which the host shows below `shown_at`.
-    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn host(&self, place: &str, shown_at: &str) -> Result<String, String> {
         let shared = |folders: &[(String, PathBuf)]| {
             let one = |(name, root): &(String, PathBuf)| SharedFolder {
@@ -222,9 +240,18 @@ impl Places {
             }
             return at(below.map_or_else(|| cd.to_owned(), |below| format!("~/{below}")));
         }
+        // The distribution says itself whether it has that one: the host may not see into all of them.
+        if let Some(own) = self.own(cd) {
+            return at(own);
+        }
         let path = host(cd).ok_or_else(|| format!("{cd} is not a folder on this computer"))?;
         at(self.guest(&path)?)
     }
+}
+
+/// Where programs of a Windows host find the files of the distribution `id`.
+pub(crate) fn shown_at(id: &str) -> String {
+    format!(r"{SHOWN_AT}\{id}")
 }
 
 fn host_folder(path: &str) -> Option<String> {
@@ -258,6 +285,7 @@ mod tests {
             seen: Vec::new(),
             off: Vec::new(),
             home: None,
+            shown_at: Some(r"\\dsx\ubuntu".into()),
             separator: '\\',
         }
     }
@@ -299,6 +327,7 @@ mod tests {
             seen: folders(&[("share-1", "/home/me/Documents")]),
             off: folders(&[("Music", "/home/me/Music")]),
             home: Some("/home/me".into()),
+            shown_at: None,
             separator: '/',
         }
     }
@@ -323,6 +352,29 @@ mod tests {
             (r"C:\", "/mnt/c"),
         ] {
             assert_eq!(now(&places, host), (folder(guest, true), None), "{host}");
+        }
+    }
+
+    #[test]
+    fn lfr12_a_folder_below_dsx_is_the_distributions_own() {
+        // Also while it sees no drive of the host's.
+        for places in [windows(true), windows(false)] {
+            let none = |_: &str| None;
+            for (host, guest) in [
+                (r"\\dsx\ubuntu", "/"),
+                (r"\\dsx\ubuntu\home\me\a b", "/home/me/a b"),
+                (r"\\DSX\Ubuntu\home\Me", "/home/Me"),
+                ("//dsx/ubuntu/srv", "/srv"),
+            ] {
+                assert_eq!(now(&places, host), (folder(guest, true), None), "{host}");
+                let cd = places.chosen_with(host, &none);
+                assert_eq!(cd, Ok(folder(guest, false)), "{host}");
+            }
+            // Another distribution's, and a way out of its own.
+            for other in [r"\\dsx\ubuntu-two\home", r"\\dsx\ubuntu\..\ubuntu-two"] {
+                assert!(now(&places, other).1.is_some(), "{other}");
+                assert!(places.chosen_with(other, &none).is_err(), "{other}");
+            }
         }
     }
 

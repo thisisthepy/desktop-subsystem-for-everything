@@ -23,6 +23,10 @@ use windows_sys::Win32::Storage::FileSystem::{
     ReOpenFile, ReadFile, FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
+use windows_sys::Win32::System::Memory::{
+    CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS,
+    PAGE_READONLY,
+};
 use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentProcess};
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
@@ -127,6 +131,88 @@ fn duplicated(from: HANDLE, handle: HANDLE, access: u32, options: u32) -> Result
     }
     // SAFETY: made just now, and nobody else has it.
     Ok(unsafe { OwnedHandle::from_raw_handle(made.cast()) })
+}
+
+/// A lent part of a file as memory of this process, which nobody writes: the host's file cache has its
+/// pages once, for everybody who has the file open. A program that writes the file meanwhile changes what is
+/// here as well, as it does for the lender.
+pub struct MappedFile {
+    /// Where the view begins, and where in it the part does.
+    view: MEMORY_MAPPED_VIEW_ADDRESS,
+    before: usize,
+    len: u64,
+}
+
+// SAFETY: memory that is only read, for as long as this value is there.
+unsafe impl Send for MappedFile {}
+// SAFETY: as above.
+unsafe impl Sync for MappedFile {}
+
+impl MappedFile {
+    /// A view of a file begins at a multiple of this.
+    const WHOLE: u64 = 64 << 10;
+
+    /// Maps what `lender`'s process lent. `lender` allows its handles to be duplicated.
+    pub fn new(lent: &LentFile, lender: BorrowedHandle<'_>) -> Result<Self> {
+        let lender = lender.as_raw_handle().cast();
+        let theirs = duplicated(lender, lent.file as HANDLE, 0, DUPLICATE_SAME_ACCESS)?;
+        let from = lent.from / Self::WHOLE * Self::WHOLE;
+        let before = (lent.from - from) as usize;
+        let len = usize::try_from(lent.len).map_err(|_| Error::from(ErrorKind::OutOfMemory))?;
+        // SAFETY: an open file, and a view of a part that the host refuses when the file has less. The view
+        // keeps the mapping, and that the file.
+        unsafe {
+            let mapping = CreateFileMappingW(
+                theirs.as_raw_handle().cast(),
+                null(),
+                PAGE_READONLY,
+                0,
+                0,
+                null(),
+            );
+            if mapping.is_null() {
+                return Err(Error::last_os_error());
+            }
+            let mapping = OwnedHandle::from_raw_handle(mapping.cast());
+            let view = MapViewOfFile(
+                mapping.as_raw_handle().cast(),
+                FILE_MAP_READ,
+                (from >> 32) as u32,
+                from as u32,
+                before + len,
+            );
+            if view.Value.is_null() {
+                return Err(Error::last_os_error());
+            }
+            Ok(Self {
+                view,
+                before,
+                len: lent.len,
+            })
+        }
+    }
+
+    /// Where the part begins.
+    pub fn as_ptr(&self) -> *const u8 {
+        // SAFETY: inside the view.
+        unsafe { self.view.Value.cast::<u8>().add(self.before) }
+    }
+
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// Whether nothing is lent. Something always is.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl Drop for MappedFile {
+    fn drop(&mut self) {
+        // SAFETY: this value's own view, which nobody has any more.
+        unsafe { UnmapViewOfFile(self.view) };
+    }
 }
 
 /// A read that may be under way.

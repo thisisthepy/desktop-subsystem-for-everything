@@ -41,38 +41,55 @@
  * user suspends the process, or it has a low priority on a busy computer. So a lock says which
  * processor has it, a waiter has the host run that one, and sleeps until the lock is let go of.
  *
- * Its word, 0 when it is free:
+ * Its word, 0 when it is free and nobody sleeps for it:
  *
  *   bits 0 to 13   the processor that has it, plus 1
- *   bit 15         somebody has a place among those that wait: who lets go of it wakes
- *   bits 16 to 29  the processor that gets it next, plus 1
+ *   bit 14         somebody waits awake, and takes it as soon as it is free: who lets go of it wakes nobody
+ *   bit 15         somebody has a place among those that wait
+ *   bits 16 to 29  the processor that gets it next, plus 1, or with bit 31 how often it was taken since the one
+ *                  that has waited longest is that
  *
- * One that begins to sleep has a place on the host, which it keeps until it has the lock, also while
- * an interrupt has it awake. A lock that is let go of goes to the processor that gets it next, without
- * being free between. Otherwise it is free, the bit that somebody waits stays, and the one of those
- * that sleep which has waited longest is woken. Another one may be faster. But whoever takes a lock
- * that was free while somebody has a place makes the one that has waited longest the next, asleep or
- * not. Only who has the lock does that, or takes the bit away, so nobody else is in its way.
+ * To wake a thread takes a hundred times as long as most locks are held for. So a lock that is let go of is free
+ * for whoever comes first, and one that waits awake is as a rule the first. Were it given to one that sleeps,
+ * everybody would wait for that one to wake, come to sleep meanwhile, and be woken in turn each: with many
+ * threads on one lock nobody would ever wait awake again.
  *
- * So of two that get the lock one after the other, one had waited longest. A processor with a place,
- * and with the bit in the word, that A others are before is passed by 2 * A + 1 times at most: by each
- * of the A and by one that was faster before it, and by one that is faster before its own turn. One
- * that is the next already is among the A. Each other processor is before it once at most, as its next
- * place is behind.
+ * One that begins to sleep has a place on the host, which it keeps until it has the lock, also while an interrupt
+ * has it awake. The one that has waited longest is woken where nobody waits awake, and once as the lock was taken
+ * HOSTED_LOCK_WAKES times since. After HOSTED_LOCK_PASSES times it is made the next, asleep or not, and gets the
+ * lock without its being free between. Only who has the lock does that. So a processor with a place that A others
+ * are before is passed by (A + 1) * HOSTED_LOCK_PASSES times at most.
+ *
+ * Bit 15 is taken away by the last one that has a place, as it has the lock. One that set it and has the lock
+ * before it got a place looks as well whether anybody has one. So it is gone once nobody waits.
+ *
+ * Bit 14 is set only beside bit 15, by one that waits awake. Whoever takes the lock takes it away, and who set it
+ * does before it sleeps. It may be gone too early, and somebody is woken for nothing then. While it is there
+ * somebody is awake who takes it away. Should the host keep that one from running just as the lock is free,
+ * whoever comes takes the lock, and one that sleeps looks again at the next interrupt.
  *
  * Both changes of the word, taking it and letting go of it, may be done twice by the same processor
  * with nothing lost, as the process whose thread did the first may end before it knew. One that was
  * seen free and has this processor's number was taken by it. One that has another number, or none,
  * was let go of. A lock that this processor had already is seen taken, and is never taken twice. The
- * bit that somebody waits is set by an instruction that may be done twice as well.
+ * bits that somebody waits are changed by instructions that may be done twice as well.
  *
  * Order: both are full barriers. x86-64's locked instruction is one, and on ARM64 the kernel's own
  * exchange has one on each side.
  */
 
 #define HOSTED_LOCK_OWNER	0x3fffU
+#define HOSTED_LOCK_AWAKE	0x4000U
 #define HOSTED_LOCK_SLEEPS	0x8000U
 #define HOSTED_LOCK_NEXT	16
+#define HOSTED_LOCK_COUNTS	0x80000000U
+#define HOSTED_LOCK_NUMBER	0x3fffU
+
+#define HOSTED_LOCK_WAKES	16U
+#define HOSTED_LOCK_PASSES	64U
+
+/* What lock_got() of the host's table says beside a number: who asked had waited longest. */
+#define HOSTED_LOCK_FIRST	(1UL << 31)
 
 /* What lock_wait() of the host's table is told: the processor takes interrupts, and it has a place. */
 #define HOSTED_WAIT_INTERRUPTS	1UL
@@ -88,6 +105,12 @@
 #else
 #define HOSTED_LOCK_LOOKS	128
 #endif
+/* One that waits for a lock looks so often while the same processor has it, and so often in all. */
+#define HOSTED_LOCK_SAME	(2 * HOSTED_LOCK_LOOKS)
+#define HOSTED_LOCK_MOST	(8 * HOSTED_LOCK_LOOKS)
+
+/* The most pages whose entries the kernel's code changes at once, with the lock of the queue held. */
+#define HOSTED_QUEUE_ENTRIES	512
 
 /*
  * The queue of what a program's process is to change in its memory. The host's part of the kernel's
@@ -131,6 +154,20 @@ struct hosted_queue {
 	 * the process only notes them, in their turn, when it comes to it.
 	 */
 	unsigned long needed;
+	/*
+	 * How many were queued up to the last one with which the kernel's code gave pages of the process's own
+	 * back (HOSTED_CHANGE_DROP) or has one copied (HOSTED_CHANGE_COPY). Until that is applied the host reads and
+	 * writes none in the process.
+	 */
+	unsigned long dropped;
+	/*
+	 * How often a thread of the process began to run in the compartment, and how often one was done with that:
+	 * the host counts both. And how often the kernel's code took something from the process's tables there by
+	 * itself, for a thread that was not in there then: its processor forgets the tables before it runs again. The
+	 * host counts nobody where the kernel's code has no way to the tables. The last word is the kernel's: how many
+	 * pages the process is to give back that no thread leaves the compartment for (hosted_queue_gone()).
+	 */
+	unsigned long entered, left, took, owed;
 	struct hosted_change changes[];
 };
 
@@ -156,11 +193,16 @@ struct hosted_offers {
 /* They are the process's own, at this place of its own memory, in pages. */
 #define HOSTED_CHANGE_OWN	(1UL << 10)
 #define HOSTED_CHANGE_SLOT	32
+/* The process's own pages at that place are free: their memory is the host's again. They are nowhere by then. */
+#define HOSTED_CHANGE_DROP	(1UL << 12)
+/* The process's own page at `at`, which is new, holds what its own page at `guest` of the kernel's memory does then. */
+#define HOSTED_CHANGE_COPY	(1UL << 17)
 /* What is there is not written any more. */
 #define HOSTED_CHANGE_READ_ONLY	(1UL << 16)
 /*
  * With HOSTED_CHANGE_MAP and HOSTED_CHANGE_OWN: the pages are in the process's tables already, which the
- * kernel's code wrote (hosted_queue_at_once()).
+ * kernel's code wrote (hosted_queue_at_once(), hosted_queue_written()). With HOSTED_CHANGE_READ_ONLY: the tables
+ * say that too, and by itself that nothing is there (hosted_queue_takes()).
  */
 #define HOSTED_CHANGE_NOTED	(1UL << 19)
 /*
@@ -168,18 +210,37 @@ struct hosted_offers {
  * says so in the entry of that page, which is at `guest`. Room takes no memory.
  */
 #define HOSTED_CHANGE_WHOLE	(1UL << 20)
+/* With it: the process is to have memory for the pages of the piece behind that one, which it touches next. */
+#define HOSTED_CHANGE_FILLED	(1UL << 21)
 /* How large such a piece is, the least that a host gives room for at once. */
 #define HOSTED_WHOLE_SHIFT	16
 /* Nothing is there any more. */
 #define HOSTED_CHANGE_NOTHING	0UL
 
 /*
- * In the compartment, and the one part of this that each processor has its own way for: has the program's
- * tables lead from `guest`, where they have nothing, to the page that is `offset` bytes from the one they have
- * at `beside`, to be read and written. False, with nothing done, where they have something, where a table is
- * missing, where the process has not said that there is room, and outside of the compartment.
+ * In the compartment, and the part of this that each processor has its own way for: the entry that the program's
+ * tables have at `beside`, where the process said that it has room for the whole piece of the page there, and that
+ * page is read and written. An entry for any other page of the piece is as many bytes further on. 0 for none.
  */
-bool hosted_entry_new(unsigned long guest, unsigned long beside, unsigned long offset);
+unsigned long hosted_entry_of_room(unsigned long beside);
+/*
+ * The same way: has the program's tables have `entry` for `guest`, where they have nothing. False, with nothing
+ * done, where they have something, where a table is missing, and outside of the compartment.
+ */
+bool hosted_entry_new(unsigned long guest, unsigned long entry);
+/*
+ * As above: has the program write to the page that its tables have at `guest`, which it could only read, or could
+ * write already. False, with nothing done, where they have none or one whose bytes may be run, and outside of the
+ * compartment.
+ */
+bool hosted_entry_written(unsigned long guest);
+/*
+ * As above: has the program write to nothing at `guest`, whatever its tables have there. False, with nothing done,
+ * outside of the compartment. A processor may remember the entry as it was.
+ */
+bool hosted_entry_unwritten(unsigned long guest);
+/* As that: has the program's tables have nothing for `guest`. */
+bool hosted_entry_taken(unsigned long guest);
 
 /*
  * Where the bytes of one page of the kernel's memory are. `space` is 0 when they are there, or
@@ -274,10 +335,8 @@ HOSTED_INLINE unsigned int hosted_lock_seen(const unsigned int *word)
  */
 #define hosted_lock_me	((unsigned int)HOSTED_THIS_CPU + 1)
 
-/*
- * One that is free while others wait is not taken here: they come first, or who waits with them.
- */
-HOSTED_INLINE int hosted_lock_try(unsigned int *word, unsigned int me)
+/* One that is free while others wait is not taken here. */
+HOSTED_INLINE int hosted_lock_try_first(unsigned int *word, unsigned int me)
 {
 	unsigned int had;
 
@@ -289,12 +348,27 @@ HOSTED_INLINE int hosted_lock_try(unsigned int *word, unsigned int me)
 
 /* The lock is another processor's, or others wait for it. */
 void hosted_spin_lock_slow(unsigned int *word);
+/* Others wait for the lock, or did: whether this processor has it now. */
+int hosted_spin_try_slow(unsigned int *word);
 /* Letting go of the lock found `had` in its word, which is more than that this processor has it. */
 void hosted_spin_unlock_slow(unsigned int *word, unsigned int had);
 
+/*
+ * It takes any lock that nobody has. Some of the kernel's code only ever tries, again and again, and one that others
+ * sleep for may be free for as long as it takes the host to wake them.
+ */
+HOSTED_INLINE int hosted_lock_try(unsigned int *word, unsigned int me)
+{
+	unsigned int seen = hosted_lock_seen(word);
+
+	if (seen & HOSTED_LOCK_OWNER)
+		return 0;
+	return __builtin_expect(!seen, 1) ? hosted_lock_try_first(word, me) : hosted_spin_try_slow(word);
+}
+
 HOSTED_INLINE void hosted_lock_take(unsigned int *word, unsigned int me)
 {
-	if (__builtin_expect(!hosted_lock_try(word, me), 0))
+	if (__builtin_expect(!hosted_lock_try_first(word, me), 0))
 		hosted_spin_lock_slow(word);
 }
 
@@ -317,7 +391,7 @@ HOSTED_INLINE void hosted_lock_let_go(unsigned int *word, unsigned int me)
  * then finishes.
  *
  * A waiter waits awake for a moment first, as most locks are held for less than it takes to sleep and
- * be woken. It does not when another one sleeps already: then the lock was held for that long.
+ * be woken, and again as it was woken. It does so for longer while the lock goes from one to the next.
  */
 
 HOSTED_STATIC void HOSTED_LOCK_CODE hosted_lock_sleep(const unsigned int *word, unsigned int value,
@@ -332,42 +406,92 @@ HOSTED_STATIC void HOSTED_LOCK_CODE hosted_lock_wake(const unsigned int *word, u
 	HOSTED_HOST->lock_kick(word, who);
 }
 
-/* Gives back this processor's place, if it has one. The one that has waited longest, plus 1, or 0. */
-HOSTED_STATIC unsigned int HOSTED_LOCK_CODE hosted_lock_longest(const unsigned int *word)
+/* Who gets the lock next, plus 1, and 0 where the word names nobody. */
+HOSTED_INLINE unsigned int hosted_lock_next(unsigned int word)
 {
-	return HOSTED_HOST->lock_got(word);
+	return word & HOSTED_LOCK_COUNTS ? 0 : word >> HOSTED_LOCK_NEXT;
+}
+
+/* How often it was taken since the one that has waited longest is that. */
+HOSTED_INLINE unsigned int hosted_lock_passed(unsigned int word)
+{
+	return word & HOSTED_LOCK_COUNTS ? word >> HOSTED_LOCK_NEXT & HOSTED_LOCK_NUMBER : 0;
 }
 
 /*
- * This processor has the lock, and the word says that somebody waits. Nobody but it makes a processor
- * the next or takes that bit away, so neither exchange finds another word.
+ * This processor has the lock, and the word says that somebody waits. It gives back its place, if it has one, and
+ * names the next one where that was passed by often enough. Beside it only those that wait change the word: they
+ * say that they do.
  */
 HOSTED_STATIC void HOSTED_LOCK_CODE hosted_lock_settle(unsigned int *word, bool given)
 {
-	unsigned int mine = hosted_lock_me | HOSTED_LOCK_SLEEPS, next = hosted_lock_longest(word);
+	unsigned int me = hosted_lock_me, seen, new;
+	unsigned long said = HOSTED_HOST->lock_got(word);
+	unsigned int next = said & HOSTED_LOCK_NUMBER;
 
-	if (next) {
-		/* After one that was given it, one that is faster may have it once. */
-		if (!given)
-			hosted_lock_exchange(word, mine, mine | next << HOSTED_LOCK_NEXT);
-		return;
-	}
+	do {
+		seen = hosted_lock_seen(word);
+		if (!next)
+			new = me;
+		/* It may have said itself that it waits awake. */
+		else if (given)
+			new = me | HOSTED_LOCK_SLEEPS;
+		else if (said & HOSTED_LOCK_FIRST)
+			new = me | (seen & (HOSTED_LOCK_AWAKE | HOSTED_LOCK_SLEEPS));
+		else if (hosted_lock_passed(seen) >= HOSTED_LOCK_PASSES)
+			new = me | (seen & (HOSTED_LOCK_AWAKE | HOSTED_LOCK_SLEEPS)) |
+			      next << HOSTED_LOCK_NEXT;
+		else
+			return;
+	} while (hosted_lock_exchange(word, seen, new) != seen);
 	/*
 	 * One that got its place since may have set the bit before it was taken away here. One that gets
 	 * its place after this looks at the word again before it sleeps.
 	 */
-	hosted_lock_exchange(word, mine, hosted_lock_me);
-	if (hosted_lock_longest(word))
+	if (!next && HOSTED_HOST->lock_got(word))
 		hosted_lock_sleeps(word);
+}
+
+/*
+ * Takes the lock, which was free as its word was `seen`, with `place` where this processor has one. `asked` says that
+ * it set the bit that somebody waits. False where another one was faster.
+ */
+HOSTED_STATIC bool HOSTED_LOCK_CODE hosted_lock_takes_free(unsigned int *word, unsigned int seen, bool place,
+							   bool asked)
+{
+	unsigned int sleeps = place ? HOSTED_LOCK_SLEEPS : seen & HOSTED_LOCK_SLEEPS;
+	unsigned int passed = hosted_lock_passed(seen) + 1, me = hosted_lock_me, new = me | sleeps, had;
+
+	if (passed > HOSTED_LOCK_PASSES)
+		passed = HOSTED_LOCK_PASSES;
+	if (sleeps)
+		new |= HOSTED_LOCK_COUNTS | passed << HOSTED_LOCK_NEXT;
+	had = hosted_lock_exchange(word, seen, new);
+	if (had != seen && (had & HOSTED_LOCK_OWNER) != me)
+		return 0;
+	if (sleeps && (place || asked || passed == HOSTED_LOCK_PASSES))
+		hosted_lock_settle(word, 0);
+	return 1;
+}
+
+int HOSTED_LOCK_CODE hosted_spin_try_slow(unsigned int *word)
+{
+	unsigned int seen;
+
+	/* Those that wait may change what else the word says at any time. */
+	while (!((seen = hosted_lock_seen(word)) & HOSTED_LOCK_OWNER))
+		if (hosted_lock_takes_free(word, seen, 0, 0))
+			return 1;
+	return 0;
 }
 
 void HOSTED_LOCK_CODE hosted_spin_lock_slow(unsigned int *word)
 {
-	unsigned int me = hosted_lock_me, looks = 0;
-	bool place = 0;
+	unsigned int me = hosted_lock_me, same = 0, looks = 0, last = 0;
+	bool place = 0, mine = 0, asked = 0;
 
 	for (;;) {
-		unsigned int seen = hosted_lock_seen(word), sleeps, had;
+		unsigned int seen = hosted_lock_seen(word);
 		unsigned int owner = seen & HOSTED_LOCK_OWNER;
 
 		/* It was given to this processor. Without a place it had the lock before, and waits. */
@@ -377,25 +501,39 @@ void HOSTED_LOCK_CODE hosted_spin_lock_slow(unsigned int *word)
 			return;
 		}
 		if (!owner) {
-			sleeps = place ? HOSTED_LOCK_SLEEPS : seen & HOSTED_LOCK_SLEEPS;
-			had = hosted_lock_exchange(word, seen, me | sleeps);
-			if (had != seen && (had & HOSTED_LOCK_OWNER) != me)
-				continue;
-			if (sleeps)
-				hosted_lock_settle(word, 0);
-			return;
+			if (hosted_lock_takes_free(word, seen, place, asked))
+				return;
+			continue;
+		}
+		if (owner != last) {
+			last = owner;
+			same = 0;
+		}
+		if (same < HOSTED_LOCK_SAME && looks < HOSTED_LOCK_MOST) {
+			if ((seen & (HOSTED_LOCK_AWAKE | HOSTED_LOCK_SLEEPS)) == HOSTED_LOCK_SLEEPS) {
+				/* Before it is there: the thread may end between the two. */
+				mine = 1;
+				hosted_lock_exchange(word, seen, seen | HOSTED_LOCK_AWAKE);
+			}
+			same++;
+			looks++;
+			HOSTED_PAUSE();
+			continue;
+		}
+		if (mine && (seen & HOSTED_LOCK_AWAKE)) {
+			if (hosted_lock_exchange(word, seen, seen & ~HOSTED_LOCK_AWAKE) == seen)
+				mine = 0;
+			continue;
 		}
 		if (!(seen & HOSTED_LOCK_SLEEPS)) {
-			if (!place && looks < HOSTED_LOCK_LOOKS) {
-				looks++;
-				HOSTED_PAUSE();
-			} else {
-				hosted_lock_sleeps(word);
-			}
+			asked = 1;
+			hosted_lock_sleeps(word);
 			continue;
 		}
 		hosted_lock_sleep(word, seen, owner, owner == me ? 0 : HOSTED_WAIT_PLACE);
 		place = owner != me;
+		same = 0;
+		looks = 0;
 	}
 }
 
@@ -404,11 +542,16 @@ void HOSTED_LOCK_CODE hosted_spin_unlock_slow(unsigned int *word, unsigned int h
 	unsigned int me = hosted_lock_me;
 
 	while ((had & HOSTED_LOCK_OWNER) == me) {
-		unsigned int next = had >> HOSTED_LOCK_NEXT;
-		unsigned int seen = hosted_lock_exchange(word, had, next | (had & HOSTED_LOCK_SLEEPS));
+		unsigned int next = hosted_lock_next(had);
+		unsigned int new = next ? next | (had & (HOSTED_LOCK_AWAKE | HOSTED_LOCK_SLEEPS)) :
+					  had & ~HOSTED_LOCK_OWNER;
+		unsigned int seen = hosted_lock_exchange(word, had, new);
 
 		if (seen == had) {
-			hosted_lock_wake(word, next ? next : HOSTED_KICK_LONGEST);
+			if (next)
+				hosted_lock_wake(word, next);
+			else if (!(had & HOSTED_LOCK_AWAKE) || hosted_lock_passed(had) == HOSTED_LOCK_WAKES)
+				hosted_lock_wake(word, HOSTED_KICK_LONGEST);
 			return;
 		}
 		had = seen;
@@ -449,6 +592,8 @@ HOSTED_STATIC void hosted_queue_put(struct hosted_queue *queue, unsigned long wr
 	HOSTED_STORE(change->flags, flags);
 	/* Whoever sees the count finds the change. */
 	__atomic_store_n(&queue->written, written + 1, __ATOMIC_RELEASE);
+	if (flags & (HOSTED_CHANGE_DROP | HOSTED_CHANGE_COPY))
+		__atomic_store_n(&queue->dropped, written + 1, __ATOMIC_RELEASE);
 	/* Behind the count: what has to be applied is there to be taken. */
 	if (!(flags & HOSTED_CHANGE_NOTED))
 		__atomic_store_n(&queue->needed, written + 1, __ATOMIC_RELEASE);
@@ -538,6 +683,11 @@ HOSTED_INLINE unsigned long hosted_queue_new(struct hosted_queue *queue, unsigne
 struct hosted_beside {
 	/* Where it is in the kernel's memory, and in the process's. */
 	unsigned long at, guest;
+	/*
+	 * What hosted_entry_of_room() said of it once, or 0. The process keeps the room for as long as the kernel gives
+	 * pages of the piece, whatever becomes of that one page.
+	 */
+	unsigned long entry;
 };
 
 /*
@@ -552,7 +702,7 @@ struct hosted_beside {
  */
 HOSTED_STATIC unsigned long hosted_queue_at_once(struct hosted_queue *queue, unsigned long space,
 						 unsigned long guest, unsigned long pages, unsigned long at,
-						 unsigned int access, const struct hosted_beside *beside,
+						 unsigned int access, struct hosted_beside *beside,
 						 bool *lost)
 {
 	unsigned long done = 0;
@@ -571,7 +721,9 @@ HOSTED_STATIC unsigned long hosted_queue_at_once(struct hosted_queue *queue, uns
 		    written - applied >= HOSTED_LOAD(queue->capacity) / 2 ||
 		    !hosted_page_goes(one, space, there))
 			break;
-		if (hosted_entry_new(there, beside->guest, one - beside->at))
+		if (!beside->entry)
+			beside->entry = hosted_entry_of_room(beside->guest);
+		if (beside->entry && hosted_entry_new(there, beside->entry + (one - beside->at)))
 			flags |= HOSTED_CHANGE_NOTED;
 		else
 			*lost = 1;
@@ -582,8 +734,47 @@ HOSTED_STATIC unsigned long hosted_queue_at_once(struct hosted_queue *queue, uns
 	return done;
 }
 
-/* Has the process have room for the piece of the page at `at`, which was queued to be at `guest`. */
-HOSTED_STATIC bool hosted_queue_whole(struct hosted_queue *queue, unsigned long guest, unsigned long at)
+/*
+ * As hosted_queue_new(), for pages that the process has at `guest` already and is to write to as well as read: the
+ * kernel's code changes their entries itself, and the process notes that later. Nobody is to forget anything for
+ * it: a processor that remembers the entry as it was comes with a fault, and has forgotten it by that.
+ *
+ * As in hosted_queue_at_once() the process has nothing left to apply then: so what is at `guest` is what it was
+ * told of last, which is this page. It is noted also where the entry says so already. The thread may have ended
+ * between the two before, and the process has to know of each page that can be written.
+ */
+HOSTED_STATIC unsigned long hosted_queue_written(struct hosted_queue *queue, unsigned long space,
+						 unsigned long guest, unsigned long pages, unsigned long at,
+						 unsigned int access)
+{
+	unsigned long written, applied, done = 0;
+
+	hosted_lock_take(&queue->turn, hosted_lock_me);
+	written = HOSTED_LOAD(queue->written);
+	applied = __atomic_load_n(&queue->applied, __ATOMIC_ACQUIRE);
+	if (HOSTED_LOAD(queue->open) && HOSTED_LOAD(queue->open) != HOSTED_QUEUE_OFFERS &&
+	    (long)(applied - HOSTED_LOAD(queue->needed)) >= 0 &&
+	    written - applied < HOSTED_LOAD(queue->capacity) / 2) {
+		while (done < pages && hosted_page_stays(at + (done << PAGE_SHIFT), space,
+							 guest + (done << PAGE_SHIFT)) &&
+		       hosted_entry_written(guest + (done << PAGE_SHIFT)))
+			done++;
+		if (done)
+			hosted_queue_put(queue, written, guest, done, at,
+					 access | HOSTED_CHANGE_MAP | HOSTED_CHANGE_OWN |
+						 HOSTED_CHANGE_NOTED |
+						 (at >> PAGE_SHIFT) << HOSTED_CHANGE_SLOT);
+	}
+	hosted_lock_let_go(&queue->turn, hosted_lock_me);
+	return done;
+}
+
+/*
+ * Has the process have room for the piece of the page at `at`, which was queued to be at `guest`, and with `fill`
+ * memory for the pages behind it.
+ */
+HOSTED_STATIC bool hosted_queue_whole(struct hosted_queue *queue, unsigned long guest, unsigned long at,
+				      bool fill)
 {
 	unsigned long written;
 	bool done;
@@ -593,7 +784,8 @@ HOSTED_STATIC bool hosted_queue_whole(struct hosted_queue *queue, unsigned long 
 	done = HOSTED_LOAD(queue->open) != HOSTED_QUEUE_OFFERS && hosted_queue_has_room(queue, written);
 	if (done)
 		hosted_queue_put(queue, written, guest, 1, at,
-				 HOSTED_CHANGE_WHOLE | (at >> PAGE_SHIFT) << HOSTED_CHANGE_SLOT);
+				 HOSTED_CHANGE_WHOLE | (fill ? HOSTED_CHANGE_FILLED : 0) |
+					 (at >> PAGE_SHIFT) << HOSTED_CHANGE_SLOT);
 	hosted_lock_let_go(&queue->turn, hosted_lock_me);
 	return done;
 }
@@ -617,6 +809,60 @@ HOSTED_INLINE bool hosted_queue_range(struct hosted_queue *queue, unsigned long 
 	return done;
 }
 
+/*
+ * Whether no thread is in the compartment but this one. One that begins to run after this looked finds what was
+ * counted in `took` before, and its processor forgets the tables first.
+ */
+HOSTED_STATIC bool hosted_queue_alone(const struct hosted_queue *queue)
+{
+	unsigned long left = __atomic_load_n(&queue->left, __ATOMIC_ACQUIRE);
+
+	return __atomic_load_n(&queue->entered, __ATOMIC_ACQUIRE) - left == 1;
+}
+
+/*
+ * As hosted_queue_no_writes() and, with `all`, as hosted_queue_nothing(), where this thread is the only one in the
+ * compartment: the kernel's code changes the entries itself, and the process notes that later. The caller has this
+ * processor forget them before anybody uses the program's memory.
+ *
+ * False when the process has to do it, as when somebody came meanwhile, also one that left again: the host's thread
+ * takes some entries out for a while and counts as one that came. What is out looks as if it was gone, and comes
+ * back. So nothing is noted then. The process takes the whole range, whatever its tables say of it, and finds in
+ * `took` that its processors have to forget.
+ */
+HOSTED_STATIC bool hosted_queue_takes(struct hosted_queue *queue, unsigned long guest,
+				      unsigned long pages, bool all)
+{
+	unsigned long written, applied, entered, at = 0;
+	bool done = 0;
+
+	if (pages > HOSTED_QUEUE_ENTRIES)
+		return 0;
+	hosted_lock_take(&queue->turn, hosted_lock_me);
+	written = HOSTED_LOAD(queue->written);
+	applied = __atomic_load_n(&queue->applied, __ATOMIC_ACQUIRE);
+	entered = __atomic_load_n(&queue->entered, __ATOMIC_ACQUIRE);
+	/* As in hosted_queue_at_once(). */
+	if (HOSTED_LOAD(queue->open) && HOSTED_LOAD(queue->open) != HOSTED_QUEUE_OFFERS &&
+	    (long)(applied - HOSTED_LOAD(queue->needed)) >= 0 &&
+	    written - applied < HOSTED_LOAD(queue->capacity) / 2 && hosted_queue_alone(queue)) {
+		while (at < pages && (all ? hosted_entry_taken(guest + (at << PAGE_SHIFT)) :
+					    hosted_entry_unwritten(guest + (at << PAGE_SHIFT))))
+			at++;
+		/* Written as a value, by whoever has the lock alone. */
+		HOSTED_STORE(queue->took, HOSTED_LOAD(queue->took) + 1);
+		hosted_lock_barrier();
+		done = at == pages && hosted_queue_alone(queue) &&
+		       __atomic_load_n(&queue->entered, __ATOMIC_ACQUIRE) == entered;
+		if (done)
+			hosted_queue_put(queue, written, guest, pages, 0,
+					 (all ? HOSTED_CHANGE_NOTHING : HOSTED_CHANGE_READ_ONLY) |
+						 HOSTED_CHANGE_NOTED);
+	}
+	hosted_lock_let_go(&queue->turn, hosted_lock_me);
+	return done;
+}
+
 /* Has the process write nothing in the `pages` pages from `guest` any more, as hosted_queue_range(). */
 HOSTED_INLINE bool hosted_queue_no_writes(struct hosted_queue *queue, unsigned long guest,
 					  unsigned long pages)
@@ -629,6 +875,62 @@ HOSTED_INLINE bool hosted_queue_nothing(struct hosted_queue *queue, unsigned lon
 					unsigned long pages)
 {
 	return hosted_queue_range(queue, guest, pages, HOSTED_CHANGE_NOTHING);
+}
+
+/*
+ * The most pages, 64 KiB, that a process has for the host and that its thread goes on with in its program. They go
+ * back with the next thing that a thread leaves the compartment for, as each does that is to wait. No page of them
+ * comes to the program meanwhile but behind that: only one of a piece that it had none of gets there without
+ * (hosted_queue_at_once()).
+ */
+#define HOSTED_QUEUE_OWED	16
+
+/*
+ * Has the process give the host back its own `pages` pages from `at`, which nothing leads to once what was
+ * queued before is applied. For pages whose place goes by their number alone. The caller has them to itself
+ * until their entries say that they are the kernel's again. False when there is no room for that.
+ */
+HOSTED_STATIC bool hosted_queue_gone(struct hosted_queue *queue, unsigned long at, unsigned long pages)
+{
+	unsigned long written;
+	bool done;
+
+	hosted_lock_take(&queue->turn, hosted_lock_me);
+	written = HOSTED_LOAD(queue->written);
+	done = HOSTED_LOAD(queue->open) != HOSTED_QUEUE_OFFERS && hosted_queue_has_room(queue, written);
+	if (done) {
+		unsigned long applied = __atomic_load_n(&queue->applied, __ATOMIC_ACQUIRE), owed = pages, noted = 0;
+
+		if ((long)(HOSTED_LOAD(queue->dropped) - applied) > 0)
+			owed += HOSTED_LOAD(queue->owed);
+		/* Where the thread has to leave for something else, it goes with that. */
+		if (owed <= HOSTED_QUEUE_OWED && (long)(HOSTED_LOAD(queue->needed) - applied) <= 0 &&
+		    written - applied < HOSTED_LOAD(queue->capacity) / 2)
+			noted = HOSTED_CHANGE_NOTED;
+		HOSTED_STORE(queue->owed, owed);
+		hosted_queue_put(queue, written, 0, pages, at,
+				 HOSTED_CHANGE_DROP | noted | (at >> PAGE_SHIFT) << HOSTED_CHANGE_SLOT);
+	}
+	hosted_lock_let_go(&queue->turn, hosted_lock_me);
+	return done;
+}
+
+/*
+ * Has the process fill its own page at `at`, which is new and nowhere yet, with its own page at `from`: both as
+ * bytes of the kernel's memory. False when there is no room for that.
+ */
+HOSTED_STATIC bool hosted_queue_copied(struct hosted_queue *queue, unsigned long at, unsigned long from)
+{
+	unsigned long written;
+	bool done;
+
+	hosted_lock_take(&queue->turn, hosted_lock_me);
+	written = HOSTED_LOAD(queue->written);
+	done = HOSTED_LOAD(queue->open) != HOSTED_QUEUE_OFFERS && hosted_queue_has_room(queue, written);
+	if (done)
+		hosted_queue_put(queue, written, from, 1, at, HOSTED_CHANGE_COPY);
+	hosted_lock_let_go(&queue->turn, hosted_lock_me);
+	return done;
 }
 
 /*
@@ -731,6 +1033,21 @@ HOSTED_STATIC bool hosted_owner_stays(const struct hosted_owner *owner, unsigned
 }
 
 /*
+ * Whether the page whose entry is `owner` is one of the process of `space` that the kernel's code may give back
+ * by itself (hosted_queue_gone()). The caller has the page to itself: nobody else holds it, or can come to.
+ *
+ * The host may be about to take back what the kernel's memory holds of a page that is a process's. It has the
+ * entry say EMPTY only after it did, and does so with none that says it already. So with the mark there, the page
+ * may be anything else at once. Of one that a driver holds, or that is in both memories, the host has more to do.
+ */
+HOSTED_STATIC bool hosted_owner_leaves(const struct hosted_owner *owner, unsigned long space)
+{
+	return HOSTED_LOAD(owner->space) == space &&
+	       (HOSTED_LOAD(owner->guest) &
+		(HOSTED_PAGE_EMPTY | HOSTED_PAGE_DOUBLE | HOSTED_PAGE_HELD)) == HOSTED_PAGE_EMPTY;
+}
+
+/*
  * The new page at `at` is the process's of the host's space `space` from here on, at `guest`. False
  * when it is no such page.
  *
@@ -752,6 +1069,9 @@ HOSTED_INLINE bool hosted_owner_goes(unsigned long at, unsigned long space, unsi
 	if (!hosted_owner_new(owner, said))
 		return 0;
 	says = guest | (said & ((1UL << PAGE_SHIFT) - 1));
+	/* Nobody writes to it there from here on, whatever comes to be behind the pages beside it. */
+	if (!hosted_part_ready(at))
+		says |= HOSTED_PAGE_EMPTY;
 	had_space = HOSTED_PAGE_NEW;
 	had_guest = said;
 #ifdef __x86_64__

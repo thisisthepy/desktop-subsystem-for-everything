@@ -67,11 +67,36 @@ static pte_t __init only_read(pte_t pte)
 	return pte_wrprotect(pte);
 }
 
+/*
+ * A driver entered one more page of its memory in the tables, and the program came for it: the host is told
+ * of that one. When the program comes for it once more, the host has less than it was told, and hears of all.
+ */
+static const char *__init given(struct mm_struct *mm)
+{
+	const enum hosted_spent_why why = HOSTED_SPENT_FAULT;
+	const unsigned long page = AT + 5 * PAGE_SIZE;
+	struct vm_area_struct *vma = vma_lookup(mm, AT);
+	const char *wrong = NULL;
+
+	vm_flags_set(vma, VM_MIXEDMAP);
+	rewrite(mm, page, as_it_was);
+	said(why, 0, 0);
+	if (!hosted_space_given(vma, page, false) || !said(why, 1, PAGES - 1))
+		wrong = "the host was told of more of a driver's memory than it did not know";
+	else if (!hosted_space_given(vma, page, true) || !said(why, 0, PAGES))
+		wrong = "the host was told again of a driver's memory that the fault told it of";
+	else if (!hosted_space_given(vma, page, false) || !said(why, PAGES, 0))
+		wrong = "the host was not told of a driver's memory that it lost";
+	vm_flags_clear(vma, VM_MIXEDMAP);
+	return wrong;
+}
+
 static const char *__init told(struct mm_struct *mm)
 {
 	const enum hosted_spent_why why = HOSTED_SPENT_FLUSH_RANGE;
 	struct vm_area_struct *vma;
 	unsigned long at, word;
+	const char *wrong;
 
 	if (vm_mmap(NULL, AT, PAGES * PAGE_SIZE, PROT_READ | PROT_WRITE,
 		    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, 0) != AT)
@@ -109,6 +134,11 @@ static const char *__init told(struct mm_struct *mm)
 	/* Whoever changes what is behind an entry has all of it told. */
 	hosted_space_sync(mm, AT, END);
 	mmap_read_unlock(mm);
+	mmap_write_lock(mm);
+	wrong = given(mm);
+	mmap_write_unlock(mm);
+	if (wrong)
+		return wrong;
 	/* Pages that are not there any more are no pages the host is told of, or knows. */
 	if (do_madvise(mm, AT, 8 * PAGE_SIZE, MADV_DONTNEED))
 		return "the pages were not let go of";

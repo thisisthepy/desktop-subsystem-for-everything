@@ -24,6 +24,10 @@ void hosted_relaxed(void);
  * seqlock, a mutex whose owner runs) cannot sleep, as nobody would wake it. What it waits for may be
  * at a processor that the host does not run. So the host is told now and then, and runs all of them
  * (kernel/lock_wait.c).
+ *
+ * To tell it a thread leaves its compartment, and the rest of its call is done in the kernel's process. So each call
+ * begins to count anew (kernel/door.c), and what ends its wait by itself does not count: hosted_pause() for a loop
+ * that sleeps after so many, and hosted_looked_long() for one that asks it.
  */
 #define hosted_relax_counted()							\
 do {										\
@@ -47,7 +51,7 @@ do {										\
 void hosted_relax(void);
 #endif
 
-static inline void cpu_relax(void)
+static inline void hosted_pause(void)
 {
 #if defined(CONFIG_HOSTED_WASM) && !defined(BUILD_VDSO)
 	hosted_relax();
@@ -56,6 +60,11 @@ static inline void cpu_relax(void)
 #else
 	__builtin_ia32_pause();
 #endif
+}
+
+static inline void cpu_relax(void)
+{
+	hosted_pause();
 	hosted_relax_counted();
 }
 

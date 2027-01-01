@@ -1,12 +1,12 @@
 //! A channel's shared memory and its two wake-ups on Windows: a section of the paging file
 //! that both processes map, and one auto-reset event for each side that can sleep.
 
-use super::{Side, Slot};
+use super::{Side, Slot, Woken};
 use std::io::{Error, Result};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_TIMEOUT,
+    CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_READ, FILE_MAP_WRITE,
@@ -14,7 +14,7 @@ use windows_sys::Win32::System::Memory::{
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentThread, GetThreadTimes, SetEvent, SignalObjectAndWait,
-    WaitForSingleObject, INFINITE,
+    WaitForMultipleObjects, WaitForSingleObject, INFINITE,
 };
 
 const LEN: usize = crate::pass::CHANNEL_LEN;
@@ -247,6 +247,22 @@ impl Shared {
         // SAFETY: the event is open for as long as `self` lives.
         let ended = unsafe { WaitForSingleObject(self.event(side), most) };
         ended != WAIT_TIMEOUT
+    }
+
+    /// As [`Shared::sleep`], which the event `beside` ends as well.
+    pub(crate) fn sleep_beside(&self, side: Side, beside: usize, most: Option<Duration>) -> Woken {
+        const BESIDE: u32 = WAIT_OBJECT_0 + 1;
+        let most = most.map_or(INFINITE, |most| most.as_millis() as u32);
+        // Of two that are set the first is taken, and the other stays set.
+        let both = [self.event(side), beside as HANDLE];
+        // SAFETY: the first event is open for as long as `self` lives, and the other one is this process's.
+        match unsafe { WaitForMultipleObjects(2, both.as_ptr(), 0, most) } {
+            BESIDE => Woken::Beside,
+            WAIT_TIMEOUT => Woken::Late,
+            // Nobody slept: whoever took this for a wake would wait again at once, and never sleep.
+            WAIT_FAILED => Woken::Refused,
+            _ => Woken::Itself,
+        }
     }
 
     /// [`Shared::wake`] of the other side and [`Shared::sleep`] as `side`, in one call. A wake that comes

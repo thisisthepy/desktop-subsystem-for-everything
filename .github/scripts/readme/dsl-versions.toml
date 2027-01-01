@@ -1,18 +1,31 @@
-# The Ubuntu Server versions DSL supports.
+# The distributions DSL supports.
 #
 # DSL ships its own kernel and runs a distribution's user space on it. The default
-# distribution is Ubuntu Server; DSL supports its LTS versions from 24.04 on, and an LTS
-# leaves this list when Canonical ends its standard support. After editing, run:
+# distribution is Ubuntu; DSL supports its LTS versions from 24.04 on. A version leaves
+# this list when its publisher ends its standard support. After editing, run:
 #
 #   uv run .github/scripts/readme/version-timeline.py dsl
 #
-# label: the version as the README shows it.
+# id: what `dsl install` knows it by.
+# label: its name, as DSL and the README show it.
 # released: the version's release date.
 
 [[version]]
-label = "24.04 LTS"
+id = "ubuntu-24.04"
+label = "Ubuntu 24.04 LTS"
 released = 2024-04-25
 
 [[version]]
-label = "26.04 LTS"
+id = "ubuntu-26.04"
+label = "Ubuntu 26.04 LTS"
 released = 2026-04-23
+
+[[version]]
+id = "debian-13"
+label = "Debian 13"
+released = 2025-08-09
+
+[[version]]
+id = "fedora-45"
+label = "Fedora Linux 45"
+released = 2026-11-03

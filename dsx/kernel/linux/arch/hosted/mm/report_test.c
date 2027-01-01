@@ -11,19 +11,55 @@
  * nfr2_what_of_the_free_memory_the_host_has_not_back_is_counted
  *
  * Memory just freed is counted as free, whether the host was told of it by then or not.
+ *
+ * x_nfr7_one_round_of_reports_is_under_way_at_a_time
+ *
+ * While that report keeps its blocks, every processor asks for another round, at once, as a shortage of the
+ * host's memory does. None begins before the first one is over.
  */
 
+#include <linux/cpu.h>
 #include <linux/gfp.h>
 #include <linux/init.h>
 #include <linux/jiffies.h>
 #include <linux/list.h>
 #include <linux/mm.h>
 #include <linux/sched.h>
+#include <linux/workqueue.h>
 
 #include <asm/report.h>
 
 /* As much as the kernel's stack for a new process, which is what failed this way. */
 #define NEEDED_ORDER	2
+
+static long asks_for_a_round(void *unused)
+{
+	hosted_report_round();
+	return hosted_report_now();
+}
+
+static long does_nothing(void *unused)
+{
+	return 0;
+}
+
+/* A round is under way, and does not go on before this returns. */
+static void __init two_test(void)
+{
+	unsigned int asked = 0, processors = 0, cpu;
+
+	cpus_read_lock();
+	for_each_online_cpu(cpu) {
+		processors++;
+		asked += work_on_cpu(cpu, asks_for_a_round, NULL);
+		/* What was queued on that processor before this has begun by the time this is through. */
+		work_on_cpu(cpu, does_nothing, NULL);
+	}
+	cpus_read_unlock();
+	pr_info("hosted_report: %s: %u of %u processors asked for a round while one was under way, and %s\n",
+		asked && !hosted_report_test_two() ? "PASSED" : "FAILED", asked, processors,
+		hosted_report_test_two() ? "two were at once" : "none began meanwhile");
+}
 
 static int __init report_test(void)
 {
@@ -63,6 +99,7 @@ static int __init report_test(void)
 		pr_info("hosted_report: FAILED: no report of free memory began\n");
 		return 0;
 	}
+	two_test();
 	held = hosted_report_test_held();
 	/*
 	 * Everything else that is free, down to the reserve, without memory of the host behind

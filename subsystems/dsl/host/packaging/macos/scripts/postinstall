@@ -1,3 +1,6 @@
 #!/bin/sh
-# DSL's files are in place: it may start again.
-exec /usr/local/lib/dsl/packaging/every-user.sh go-on
+# DSL's files are in place: it may start again, and whoever installs it for the first time sees where it
+# is set up.
+/usr/local/lib/dsl/packaging/every-user.sh go-on
+/usr/local/lib/dsl/packaging/open-settings.sh
+exit 0

@@ -21,6 +21,7 @@ message Envelope {
     SettingsRead settings_read = 14;
     MemoryUse memory_use = 15;
     DisksRemoved disks_removed = 16;
+    DiskDone disk_done = 17;
 
     // Host to guest, from 20 on.
     OpenShell open_shell = 20;
@@ -31,6 +32,10 @@ message Envelope {
     PowerOff power_off = 25;
     RemoveDisks remove_disks = 26;
     HostTimeZone host_time_zone = 27;
+    HostName host_name = 28;
+    AttachDisk attach_disk = 29;
+    DetachDisk detach_disk = 30;
+    HostProxy host_proxy = 31;
   }
 }
 
@@ -52,6 +57,18 @@ message HostTimeZone {
   // As the IANA database has it, such as `Asia/Seoul`: the name of today, and behind it one from before that an older
   // database may have instead.
   repeated string names = 1;
+}
+
+// The host's name, sent before anything starts and when it changes. A distribution that was given none has it.
+message HostName {
+  // As Linux takes it. Empty for a host without one that Linux can have.
+  string name = 1;
+}
+
+// Whether the host's user goes through a proxy, for some destinations or all: sent when that changes, and before
+// anything starts when it is known by then. Until then there is none.
+message HostProxy {
+  bool is_there = 1;
 }
 
 // All that a distribution is told to start is up.
@@ -87,6 +104,16 @@ message OpenShell {
   // not start, or with `user_or_root` it is root's and says why.
   string user = 9;
   bool user_or_root = 10;
+  // Variables of the host's that the user has the shell get.
+  repeated Variable variables = 11;
+}
+
+message Variable {
+  string name = 1;
+  string value = 2;
+  // The paths that the value names, one or a list: each a whole path of the distribution's, or one below a folder of
+  // the host's by the name the kernel mounts it by. The shell has the distribution's paths in place of the value.
+  repeated string places = 3;
 }
 
 // This connection carries the shell from here on, in the shell messages of the core's local API.
@@ -115,6 +142,10 @@ message Settings {
   optional bool windows_path = 8;
   // Whether the distribution has the host's time zone.
   optional bool time_zone = 9;
+  // Whether a program that comes with a CUDA runtime of its own has the host's in its place.
+  optional bool cuda_runtime = 10;
+  // Whether the distribution's programs go by the host's proxy.
+  optional bool proxy = 11;
 }
 
 // The guest is to start a distribution that does not run. It answers with SettingsRead, and then
@@ -136,6 +167,9 @@ message StartDistribution {
   // Its system comes to the host in pieces, and the host hears what its user installs
   // (packages.rs of the integration).
   bool in_pieces = 7;
+  // Of a desktop with files of its own: the name that was set for its distribution, which it has
+  // when none was set for it.
+  optional string distribution_host_name = 8;
 }
 
 message WindowsPrograms {
@@ -194,4 +228,49 @@ message DisksRemoved {
   string id = 1;
   // Why a disk stays. Empty when all of them are closed, or none was open.
   string failure = 2;
+}
+
+// The guest is to have a disk of the host's, which the host lends its kernel, and to mount its file system
+// in each system of the distribution. It answers with DiskDone.
+message AttachDisk {
+  // Chosen by the sender; DiskDone has it again.
+  uint64 request = 1;
+  // What the disk is called in the guest's `/dev`.
+  string disk = 2;
+  // The name the kernel knows the folder by that the disk is in. Empty when the guest has the disk already.
+  string folder = 3;
+  // Nobody may write it.
+  bool only_read = 4;
+  // Only the disk is wanted: nothing is mounted.
+  bool bare = 5;
+  // Which of its partitions is mounted, from 1 on. 0 is the disk itself, or the only partition that it has.
+  uint32 partition = 6;
+  // The file system. Empty when the guest is to look which one it is.
+  string kind = 7;
+  // As `mount -o` takes them.
+  string options = 8;
+  // The folder in `/media` that it goes over, by its name.
+  string name = 9;
+}
+
+// The guest is to unmount all that is mounted of a disk and to let go of it, once what was written is on it.
+// It answers with DiskDone.
+message DetachDisk {
+  // Chosen by the sender; DiskDone has it again.
+  uint64 request = 1;
+  string disk = 2;
+  // The folders in `/media` that it is mounted at, by their names.
+  repeated string names = 3;
+}
+
+message DiskDone {
+  uint64 request = 1;
+  // Why it was not done. Empty when it was.
+  string failure = 2;
+  // What went wrong although it was done.
+  string warning = 3;
+  // The names of the partitions that the disk has, in the guest's `/dev`.
+  repeated string partitions = 4;
+  // Those of DetachDisk.names that are mounted still.
+  repeated string left = 5;
 }

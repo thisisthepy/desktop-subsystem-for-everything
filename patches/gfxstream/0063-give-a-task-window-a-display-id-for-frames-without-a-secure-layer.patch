@@ -1,0 +1,25 @@
+Subject: Give a task window a second display ID for frames without a secure layer
+
+DSA's hwcomposer posts a task's frame to the task's display when the frame holds a secure layer
+(or it does not know), and to the same ID with 64 added when it holds none, so that the word
+travels with the frame (dsx_display_id.h). Displays made by ID may therefore go up to 127.
+
+Applies after 0062.
+---
+diff --git a/host/GfxStreamAgents.cpp b/host/GfxStreamAgents.cpp
+index 8b5094d..dd6be3a 100644
+--- a/host/GfxStreamAgents.cpp
++++ b/host/GfxStreamAgents.cpp
+@@ -33,8 +33,10 @@
+ #endif
+ 
+ static std::map<uint32_t, android::MultiDisplayInfo> mMultiDisplay;
+-// The most displays DSA's hwcomposer creates by ID: display 0 and one per task window.
+-static constexpr uint32_t kDsaMaxDisplays = 64;
++// The most displays DSA's hwcomposer creates by ID: display 0, one per task window (1 to 63), and
++// one per task window for the frames that hold no secure layer (the same with 64 added,
++// dsx_display_id.h). A window has one of its two at a time.
++static constexpr uint32_t kDsaMaxDisplays = 128;
+ 
+ using namespace android;
+ 

@@ -252,7 +252,7 @@ impl Visits {
                     Came::To(Exit::Outside)
                 }
                 Left::Called { number: door::RING } => Came::To(Exit::Rings {
-                    number: on.get(&[Reg::X0])?[0],
+                    number: self.read().rings,
                 }),
                 Left::Vector {
                     entry: FROM_EL0,
@@ -272,12 +272,12 @@ impl Visits {
                     address,
                     syndrome,
                 } => match kernels(at) {
-                    Some(from) => Came::To(Exit::KernelMemory { from }),
+                    // A page of the program's may be the kernel's memory too, and its own code reaches for
+                    // that by an address of the program's.
+                    Some(from) if !self.in_own(on)? => Came::To(Exit::KernelMemory { from }),
                     // A page of the program's that the kernel's code reached for: its process goes on.
-                    None if self.in_kernel(on)? => {
-                        Came::To(Exit::KernelFault { syndrome, address })
-                    }
-                    None => Came::Other(Left::Memory {
+                    _ if self.in_kernel(on)? => Came::To(Exit::KernelFault { syndrome, address }),
+                    _ => Came::Other(Left::Memory {
                         at,
                         address,
                         syndrome,
@@ -297,10 +297,19 @@ impl Visits {
     }
 
     fn in_kernel(&self, on: &impl Processor) -> Result<bool, Error> {
+        Ok(self.stands_in(on)? == Stands::Kernel)
+    }
+
+    /// Whether the thread is in its own code.
+    fn in_own(&self, on: &impl Processor) -> Result<bool, Error> {
+        Ok(self.stands_in(on)? == Stands::Own)
+    }
+
+    fn stands_in(&self, on: &impl Processor) -> Result<Stands, Error> {
         let [at, state] = on.get(&[Reg::Pc, Reg::Pstate])?[..] else {
             unreachable!("two registers")
         };
-        Ok(stands(at, state) == Stands::Kernel)
+        Ok(stands(at, state))
     }
 
     /// A stop took the thread out at `at`. `None` when it is on the way in or out, from where it goes on:
@@ -351,10 +360,15 @@ impl Visits {
     /// The thread left its own code for [`Exit::Stopped`], as an interrupt waits for the kernel's processor
     /// that runs it. Its next run is the kernel's code, which takes the interrupt, and then its own.
     pub(super) fn takes_interrupts(&self, on: &mut impl Processor) -> Result<(), Error> {
-        let [at, state, elr, spsr] =
-            on.get(&[Reg::Pc, Reg::Pstate, Reg::ElrEl1, Reg::SpsrEl1])?[..]
-        else {
-            unreachable!("four registers")
+        const WANTED: [Reg; 5] = [
+            Reg::Pc,
+            Reg::Pstate,
+            Reg::ElrEl1,
+            Reg::SpsrEl1,
+            Reg::SctlrEl1,
+        ];
+        let [at, state, elr, spsr, sctlr] = on.get(&WANTED)?[..] else {
+            unreachable!("five registers")
         };
         let (at, state) = goes_on(at, state, elr, spsr);
         on.set(&[
@@ -362,7 +376,7 @@ impl Visits {
             (Reg::SpsrEl1, state),
             (Reg::FarEl1, 0),
             (Reg::Pc, Doorway::get().interrupt),
-            (Reg::Pstate, aarch64::EL1_MASKED),
+            (Reg::Pstate, aarch64::el1_state(sctlr)),
         ])
     }
 }
@@ -560,6 +574,7 @@ mod tests {
                 (Reg::Pstate, _) if self.el1 => aarch64::EL1_MASKED,
                 (Reg::Pstate, _) => self.cpu.system[&way::SPSR],
                 (Reg::TpidrEl0, _) => 0,
+                (Reg::SctlrEl1, _) => aarch64::SCTLR,
                 other => panic!("{other:?} is not read here"),
             }
         }
@@ -688,7 +703,7 @@ mod tests {
         let (mut thread, visits) = Thread::raised(way::CALL, Kernel::Rings(7));
         let came = visits.run(&mut thread, &mut false, NOTHING).unwrap();
         assert_eq!(came, Came::To(Exit::Rings { number: 7 }));
-        assert_eq!(thread.cpu.pc, Doorway::get().ring + 4);
+        assert_eq!(thread.cpu.pc, Doorway::get().ring + 12);
     }
 
     #[test]
@@ -768,6 +783,8 @@ mod tests {
                 }),
             ),
             (0x5000, false, None),
+            // The program's own page, which is in the kernel's memory.
+            (0x9000, false, None),
         ] {
             let (mut thread, visits) = Thread::raised(way::CALL, Kernel::Returns);
             (thread.cpu.pc, thread.el1) = (way::ENTER, in_kernel);
@@ -789,7 +806,7 @@ mod tests {
         assert_eq!(came, Came::To(Exit::Rings { number: 3 }));
         thread.cpu.x[30] = way::ENTER + 0x40;
         // Before the host had it leave, and after.
-        for at in [way.ring, way.ring + 4] {
+        for at in [0, 4, 8, 12].map(|n| way.ring + n) {
             thread.cpu.pc = at;
             let registers = thread.get(&left_registers()).unwrap();
             assert_eq!(words_of(&registers, 0, 0), None, "it can go on by itself");

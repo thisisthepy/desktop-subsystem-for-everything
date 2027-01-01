@@ -92,6 +92,14 @@ struct hosted_left {
 #define HOSTED_SPACE_OUT	0UL
 #define HOSTED_SPACE_LEFT	1UL
 
+/* The calls that memory_aside makes. */
+#define HOSTED_ASIDE_MEMORY_FREE	0UL
+#define HOSTED_ASIDE_MEMORY_RETIRE	1UL
+#define HOSTED_ASIDE_KERNEL_FREE	2UL
+#define HOSTED_ASIDE_KERNEL_APART	3UL
+#define HOSTED_ASIDE_PIECES_AWAY	4UL
+#define HOSTED_ASIDE_OWNERS_FREE	5UL
+
 /*
  * The calls on a passed descriptor that the host's kernel carries out (pass_file,
  * pass_rights): reads and writes of a stream, reads and writes at a place the call names,
@@ -122,17 +130,28 @@ struct hosted_about {
 	long read;
 	long changed;
 	unsigned long size;
-	/* HOSTED_FILE or HOSTED_FOLDER. */
+	/* HOSTED_FILE, HOSTED_FOLDER or HOSTED_LINK. */
 	unsigned int kind;
 	unsigned int links;
 	/* 1 when the host lets nobody write it. */
 	unsigned int read_only;
 	/* The host finds a file by other spellings of its name too. */
 	unsigned int folds;
+	/*
+	 * What a Linux of the host's user (WSL) wrote beside the file: HOSTED_MODE_GIVEN and the bits of its mode, or
+	 * HOSTED_MODE_LOOKED alone for nothing. 0 says nothing: nobody looked.
+	 */
+	unsigned int mode;
+	unsigned int rest;
 };
+
+#define HOSTED_MODE_GIVEN	(1U << 16)
+#define HOSTED_MODE_LOOKED	(1U << 17)
 
 #define HOSTED_FILE	1U
 #define HOSTED_FOLDER	2U
+/* Only in a folder of which file_links was said. */
+#define HOSTED_LINK	3U
 
 /* What a file is opened to do (file_open), either or both, and the place of its end. */
 #define HOSTED_READ	1UL
@@ -144,6 +163,11 @@ struct hosted_about {
 #define HOSTED_DIRECT	4UL
 /* With both: the file is this kernel's alone, as every one that is written HOSTED_DIRECT is. */
 #define HOSTED_OWN	8UL
+/*
+ * With HOSTED_READ, or with both: somebody else's disk, which a program of the host lends. The bytes are those of the
+ * disk that the file holds, in whole sectors of that (file_sector).
+ */
+#define HOSTED_DISK	16UL
 #define HOSTED_END	(~0UL)
 /* A place in the kernel's memory that is read into (file_read_parts). */
 struct hosted_part {
@@ -296,9 +320,13 @@ struct hosted_network {
 
 #define HOSTED_ASKS_TICK	1	/* the word of timer_asks for a tick's length */
 #define HOSTED_ASKS_FIRST	8	/* processor 0's word of timer_asks */
-/* How many words timer_asks has, and where those begin that say whether a processor sleeps. */
-#define HOSTED_ASKS_COUNT(processors)	(HOSTED_ASKS_FIRST + 3 * (processors))
+/*
+ * How many words timer_asks has, and where those begin that say whether a processor sleeps, and those that say what
+ * a program's thread waits for that sleeps in its place: the number for hosted_ring(), 0 where none may.
+ */
+#define HOSTED_ASKS_COUNT(processors)	(HOSTED_ASKS_FIRST + 4 * (processors))
 #define HOSTED_ASKS_SLEEPS(processors)	(HOSTED_ASKS_FIRST + 2 * (processors))
+#define HOSTED_ASKS_NEARS(processors)	(HOSTED_ASKS_FIRST + 3 * (processors))
 
 #define HOSTED_ACCESS_READ	1U
 #define HOSTED_ACCESS_WRITE	2U
@@ -354,6 +382,11 @@ struct hosted_network {
 #define HOSTED_IRQ_PIECES	2097152UL
 /* The host wants pieces of a file to go (file_goes). Only the first processor gets it. */
 #define HOSTED_IRQ_GOES		4194304UL
+/*
+ * The host wants to know what every task waits for (hosted_tasks_interrupt()). Only the first processor gets it, and
+ * only a kernel made to be measured answers.
+ */
+#define HOSTED_IRQ_TASKS	8388608UL
 /* In a number that file_goes gives: the piece stays when a program has it in its memory. */
 #define HOSTED_PIECE_UNUSED	(1UL << 63)
 /* How a program waits for a piece that cannot come now (file_waits). */
@@ -362,13 +395,17 @@ struct hosted_network {
 #define HOSTED_WAITS_ENDS	4UL
 
 /*
- * What a process is to the user (space_state): one they notice, one that works out of sight, one
- * that does nothing and is only kept, and one that works for every other and shows nothing itself.
+ * What a process is to the user (space_state): the one they work with, one that works out of sight, one
+ * that does nothing and is only kept, one that works for every other and shows nothing itself, one
+ * they notice beside the first, and one that has windows of which they see none and hear nothing. A guest
+ * that says nothing else of its processes says this one.
  */
 #define HOSTED_STATE_FRONT	0UL
 #define HOSTED_STATE_BACKGROUND	1UL
 #define HOSTED_STATE_CACHED	2UL
 #define HOSTED_STATE_UNSEEN	3UL
+#define HOSTED_STATE_NOTICED	4UL
+#define HOSTED_STATE_AWAY	5UL
 
 /* In counter_state: the counter is not to be used, as while the computer goes to sleep. */
 #define HOSTED_COUNTER_RESTS	(1UL << 32)
@@ -521,6 +558,11 @@ void hosted_pieces_interrupt(void);
 /* Says what files that come `mm`, which nobody has any more, had in its memory. */
 void hosted_pieces_exit(struct mm_struct *mm);
 void hosted_goes_interrupt(void);
+/*
+ * Nobody looks at the guest any more: the pieces go of files of the host that no program has a page of, and the
+ * records of their pages. Says how many went. May wait.
+ */
+unsigned long hosted_pieces_rest(void);
 
 /*
  * As the host's calls of these names. When its volume is full, pieces of files that can come again go first, and
@@ -545,6 +587,11 @@ static inline void hosted_pieces_exit(struct mm_struct *mm)
 
 static inline void hosted_goes_interrupt(void)
 {
+}
+
+static inline unsigned long hosted_pieces_rest(void)
+{
+	return 0;
 }
 
 #define hosted_file_write	hosted_host->file_write

@@ -16,7 +16,6 @@ use dsx_transport::{Closer, Connection};
 use super::{line, switches, Line, Programs};
 use crate::channels::{self, Caller};
 use crate::integration::listen;
-use crate::integration::shares::Chosen;
 use crate::integration::shell_folder::Places;
 use crate::parts::{Given, Part, Running};
 
@@ -126,7 +125,7 @@ fn asked(
     let Body::RunProgram(asked) = decode(&frame)? else {
         return Err("the guest did not say what to run".into());
     };
-    let places = Places::of(&Chosen::read(&programs.state, &id));
+    let places = Places::of(&programs.state, &id);
     let line = line(&asked, &places, &id)?;
     Ok(Some((asked, line)))
 }

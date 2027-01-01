@@ -76,7 +76,7 @@ static const char *const memory[MEMORY] = {
 
 static const char *const ways[WAYS] = {
 	[WAY_READ] = "wanted", [WAY_BROUGHT] = "fetched", [WAY_ELSEWHERE] = "elsewhere", [WAY_ABSENT] = "absent",
-	[WAY_AROUND] = "around", [WAY_AGAIN] = "again",
+	[WAY_AROUND] = "around", [WAY_AGAIN] = "again", [WAY_DRAINED] = "drained",
 };
 
 enum { LEFT, HANDLED, ASKED, PROGRAM };

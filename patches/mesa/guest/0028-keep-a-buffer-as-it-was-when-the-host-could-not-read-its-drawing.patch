@@ -1,0 +1,79 @@
+Subject: Keep a buffer as it was when the host could not read its drawing
+
+A read back for the CPU went through the shared staging memory, and when the host refused or
+failed the read it fell back to a read through the stream, whose pixels start as zeros and stay
+zeros when the host has nothing to read. Either way the buffer a CPU reads was overwritten with
+zeros: screencap gave an all-zero picture while the display showed the screen.
+
+The host now answers -2 when it read nothing (gfxstream 0059). The buffer then keeps what it
+held, and the log says which ColorBuffer could not be read. A failed wait for the device's work,
+which skipped the read back without a word, is logged too, and a read back the size of a display,
+which only a capture asks for, gets one line saying it ran and how.
+
+Applies after 0027 in patches/mesa/guest, on Mesa 224e91e39836d3ca31f80df2e0379e55c70574f8.
+---
+diff --git a/src/gfxstream/guest/android/GrallocMinigbm.cpp b/src/gfxstream/guest/android/GrallocMinigbm.cpp
+--- a/src/gfxstream/guest/android/GrallocMinigbm.cpp
++++ b/src/gfxstream/guest/android/GrallocMinigbm.cpp
+@@ -440,13 +440,21 @@
+     const uint8_t* pixels = nullptr;
+     if (staging && staging->holds(needed) && hostSharesGraphicsMemory(rcEnc)) {
+         rcEnc->bindDmaDirectly(staging->ptr, staging->dmaAddress());
+-        if (rcEnc->rcReadColorBufferDMA(rcEnc, hostHandle, 0, 0, static_cast<GLint>(width),
+-                                        static_cast<GLint>(height), format.glFormat,
+-                                        format.glType, staging->ptr,
+-                                        static_cast<uint32_t>(needed)) == 0) {
++        const int read = rcEnc->rcReadColorBufferDMA(
++            rcEnc, hostHandle, 0, 0, static_cast<GLint>(width), static_cast<GLint>(height),
++            format.glFormat, format.glType, staging->ptr, static_cast<uint32_t>(needed));
++        rcEnc->bindDmaDirectly(nullptr, 0);
++        if (read == 0) {
+             pixels = staging->ptr;
++        } else if (read != -1) {
++            // The host found nothing to read: the staging memory and a stream read would both
++            // hold zeros, which a CPU reader would take for the drawing. The buffer keeps what
++            // it had.
++            mesa_loge("%s: the host could not read ColorBuffer %u of buffer %u (%ux%u, %d); "
++                      "the buffer keeps what it held",
++                      __func__, hostHandle, cros_handle->id, width, height, read);
++            return -EIO;
+         }
+-        rcEnc->bindDmaDirectly(nullptr, 0);
+     }
+     if (!pixels) {
+         copy.resize(needed);
+diff --git a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+--- a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
++++ b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+@@ -1908,7 +1908,13 @@
+     }
+     if (buffers.empty()) return;
+     // The host answers once the device's work is done, so the ColorBuffers hold the drawing.
+-    if (enc->vkDeviceWaitIdle(device, true /* do lock */) == VK_SUCCESS) {
++    const VkResult idle = enc->vkDeviceWaitIdle(device, true /* do lock */);
++    if (idle != VK_SUCCESS) {
++        mesa_loge("readBackForCpu: the device's work did not finish (%d); %zu buffers a CPU reads "
++                  "are not read back",
++                  idle, buffers.size());
++    }
++    if (idle == VK_SUCCESS) {
+         uint64_t largest = 0;
+         AHardwareBuffer* largestBuffer = nullptr;
+         for (AHardwareBuffer* ahb : buffers) {
+@@ -1929,7 +1935,15 @@
+         std::lock_guard<std::mutex> stagingLock(mSharedStagingMutex);
+         const dsx::SharedStaging* staging = sharedStagingLocked(enc, device, largest, purpose);
+         for (AHardwareBuffer* ahb : buffers) {
+-            mGralloc->readBackForCpu(mGralloc->getNativeHandle(ahb), staging);
++            const native_handle_t* handle = mGralloc->getNativeHandle(ahb);
++            const int read = mGralloc->readBackForCpu(handle, staging);
++            // One line for a picture the size of a display, which only a capture reads back:
++            // it says that the capture's buffer was read and how.
++            if (mGralloc->cpuReadbackBytes(handle) >= (4u << 20)) {
++                mesa_logi("readBackForCpu: read back a %ux%u buffer for a CPU (%d, %s)",
++                          mGralloc->getWidth(ahb), mGralloc->getHeight(ahb), read,
++                          staging ? "through shared staging" : "through the stream");
++            }
+         }
+         // A capture of a whole display needs a grant few copies need again.
+         releaseLargeStagingLocked(enc, device);

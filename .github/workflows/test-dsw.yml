@@ -25,7 +25,7 @@ env:
 jobs:
   # Only this image of the runners has Windows' whole driver kit.
   driver:
-    name: Build the driver of the guest's disk
+    name: Build the guest's drivers
     runs-on: windows-2022
     timeout-minutes: 15
     steps:
@@ -35,9 +35,13 @@ jobs:
         shell: pwsh
         run: |
           ./subsystems/dsw/guest/disk/build.ps1 -Out .scratch/driver
+          ./subsystems/dsw/guest/screen/build.ps1 -Out .scratch/driver
+          ./subsystems/dsw/guest/input/build.ps1 -Out .scratch/driver
           $left = Get-ChildItem .scratch/driver | Where-Object Extension -in '.pfx', '.pvk', '.key'
           if ($left) { throw "a key was left: $($left.Name)" }
-          (Get-AuthenticodeSignature .scratch/driver/dswdisk.sys).SignerCertificate.Subject
+          foreach ($name in 'dswdisk', 'dswscreen', 'dswinput') {
+            (Get-AuthenticodeSignature ".scratch/driver/$name.sys").SignerCertificate.Subject
+          }
 
       - name: Keep it
         uses: actions/upload-artifact@v4

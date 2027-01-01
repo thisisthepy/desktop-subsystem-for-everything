@@ -38,6 +38,11 @@ impl Alarm {
         self.rung.notify_one();
     }
 
+    /// No other process rings it: no program's thread carries a processor on these hosts.
+    pub(super) fn number(&self) -> Option<usize> {
+        None
+    }
+
     /// Lets go of `held`, sleeps until `until` (with none, for good) or until [`ring`], and
     /// takes the lock again. It may also return earlier; the caller looks at the time again.
     ///

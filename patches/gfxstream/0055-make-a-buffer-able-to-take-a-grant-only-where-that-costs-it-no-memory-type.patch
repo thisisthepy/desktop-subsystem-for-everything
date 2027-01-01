@@ -1,0 +1,278 @@
+diff --git a/host/vulkan/VkDecoderGlobalState.cpp b/host/vulkan/VkDecoderGlobalState.cpp
+--- a/host/vulkan/VkDecoderGlobalState.cpp
++++ b/host/vulkan/VkDecoderGlobalState.cpp
+@@ -2348,11 +2348,15 @@ class VkDecoderGlobalState::Impl {
+         VkExternalMemoryBufferCreateInfo externalCI = {
+             VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
+         // DSA: a buffer of a device whose host-visible memory may be a grant of the graphics
+-        // memory shared with the guest, which is imported host memory: the buffer must say so
+-        // to be bound to it (dsx_graphics_memory.h).
+-        if (m_vkEmulation->getFeatures().VulkanAllocateHostMemory.enabled ||
+-            (dsaDeviceMapsSharedMemory(device) &&
+-             !vk_find_struct<VkExternalMemoryBufferCreateInfo>(pCreateInfo))) {
++        // memory shared with the guest, which is imported host memory, must say so to be bound
++        // to it (dsx_graphics_memory.h); where saying so would cost the buffer a memory type the
++        // guest may want, it is made plain and never meets a grant (dsx_buffer_import.h).
++        const bool dsaShares = dsaDeviceMapsSharedMemory(device) &&
++                               !vk_find_struct<VkExternalMemoryBufferCreateInfo>(pCreateInfo);
++        if (dsaShares && !m_vkEmulation->getFeatures().VulkanAllocateHostMemory.enabled) {
++            return dsaCreateSharingBuffer(device, vk, pCreateInfo, pAllocator, pBuffer);
++        }
++        if (m_vkEmulation->getFeatures().VulkanAllocateHostMemory.enabled || dsaShares) {
+             localCreateInfo = *pCreateInfo;
+             // Hint that we 'may' use host allocation for this buffer. This will only be used for
+             // host visible memory.
+@@ -2380,6 +2384,107 @@ class VkDecoderGlobalState::Impl {
+         return result;
+     }
+ 
++    // DSA: makes a buffer of a device whose host-visible memory may be a grant of the graphics
++    // memory shared with the guest, with the host-allocation handle type where that costs it no
++    // memory type and plain where it would (dsx_buffer_import.h). Which way is asked of the
++    // driver once for each flags and usage on the device, by making the buffer both ways.
++    VkResult dsaCreateSharingBuffer(VkDevice device, VulkanDispatch* vk,
++                                    const VkBufferCreateInfo* pCreateInfo,
++                                    const VkAllocationCallbacks* pAllocator, VkBuffer* pBuffer) {
++        VkExternalMemoryBufferCreateInfo externalCI = {
++            VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, pCreateInfo->pNext,
++            VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT};
++        VkBufferCreateInfo externalInfo = *pCreateInfo;
++        externalInfo.pNext = &externalCI;
++        // Another struct in the chain (usage flags 2) may change the buffer's memory types, so
++        // only a buffer without one shares the answer of its flags and usage.
++        const bool keyed = pCreateInfo->pNext == nullptr;
++        const uint64_t key = (static_cast<uint64_t>(pCreateInfo->flags) << 32) |
++                             static_cast<uint64_t>(pCreateInfo->usage);
++        std::optional<dsx::BufferImportChoice> known;
++        uint32_t importTypes = 0;
++        {
++            std::lock_guard<std::mutex> lock(mMutex);
++            auto* deviceInfo = android::base::find(mDeviceInfo, device);
++            if (!deviceInfo) return VK_ERROR_DEVICE_LOST;
++            importTypes = deviceInfo->dsaImportTypes;
++            if (keyed) {
++                auto found = deviceInfo->dsaBufferImports.find(key);
++                if (found != deviceInfo->dsaBufferImports.end()) known = found->second;
++            }
++        }
++        VkResult result = VK_SUCCESS;
++        dsx::BufferImportChoice choice;
++        if (known) {
++            choice = *known;
++            result = vk->vkCreateBuffer(device, choice.external ? &externalInfo : pCreateInfo,
++                                        pAllocator, pBuffer);
++            if (result != VK_SUCCESS) return result;
++        } else {
++            VkBuffer plain = VK_NULL_HANDLE;
++            VkBuffer external = VK_NULL_HANDLE;
++            result = vk->vkCreateBuffer(device, pCreateInfo, pAllocator, &plain);
++            if (result != VK_SUCCESS) return result;
++            result = vk->vkCreateBuffer(device, &externalInfo, pAllocator, &external);
++            if (result != VK_SUCCESS) {
++                // A driver that cannot make it for imported host memory at all: plain, and
++                // kept from every type a grant may be.
++                choice = {false, importTypes};
++                *pBuffer = plain;
++            } else {
++                VkMemoryRequirements plainReqs = {};
++                VkMemoryRequirements externalReqs = {};
++                vk->vkGetBufferMemoryRequirements(device, plain, &plainReqs);
++                vk->vkGetBufferMemoryRequirements(device, external, &externalReqs);
++                uint32_t typeFlags[VK_MAX_MEMORY_TYPES] = {};
++                uint32_t typeCount = 0;
++                {
++                    std::lock_guard<std::mutex> lock(mMutex);
++                    auto* physicalDevice = android::base::find(mDeviceToPhysicalDevice, device);
++                    auto* physdevInfo =
++                        physicalDevice ? android::base::find(mPhysdevInfo, *physicalDevice)
++                                       : nullptr;
++                    if (physdevInfo) {
++                        const auto& host = physdevInfo->memoryPropertiesHelper
++                                               ->getHostMemoryProperties();
++                        typeCount = host.memoryTypeCount;
++                        for (uint32_t i = 0; i < typeCount; ++i) {
++                            typeFlags[i] = host.memoryTypes[i].propertyFlags;
++                        }
++                    }
++                }
++                choice = dsx::chooseBufferImport(plainReqs.memoryTypeBits,
++                                                 externalReqs.memoryTypeBits, importTypes,
++                                                 typeFlags, typeCount);
++                if (!choice.external) {
++                    INFO("graphics memory: buffers of usage 0x%x are made without the host "
++                         "allocation handle type, which would keep them to memory types 0x%x "
++                         "of 0x%x; they are offered types 0x%x, whose memory is never shared",
++                         pCreateInfo->usage, externalReqs.memoryTypeBits,
++                         plainReqs.memoryTypeBits,
++                         plainReqs.memoryTypeBits & ~choice.hiddenTypes);
++                }
++                *pBuffer = choice.external ? external : plain;
++                vk->vkDestroyBuffer(device, choice.external ? plain : external, pAllocator);
++            }
++            if (keyed) {
++                std::lock_guard<std::mutex> lock(mMutex);
++                auto* deviceInfo = android::base::find(mDeviceInfo, device);
++                if (deviceInfo) deviceInfo->dsaBufferImports[key] = choice;
++            }
++        }
++
++        std::lock_guard<std::mutex> lock(mMutex);
++        VALIDATE_NEW_HANDLE_INFO_ENTRY(mBufferInfo, *pBuffer);
++        auto& bufInfo = mBufferInfo[*pBuffer];
++        bufInfo.device = device;
++        bufInfo.usage = pCreateInfo->usage;
++        bufInfo.size = pCreateInfo->size;
++        bufInfo.dsaHiddenTypes = choice.external ? 0 : choice.hiddenTypes;
++        *pBuffer = new_boxed_non_dispatchable_VkBuffer(*pBuffer);
++        return VK_SUCCESS;
++    }
++
+     void destroyBufferWithExclusiveInfo(VkDevice device, VulkanDispatch* deviceDispatch,
+                                         VkBuffer buffer, BufferInfo& bufferInfo,
+                                         const VkAllocationCallbacks* pAllocator) {
+@@ -4724,6 +4829,8 @@ class VkDecoderGlobalState::Impl {
+         }
+ 
+         vk->vkGetBufferMemoryRequirements(device, buffer, pMemoryRequirements);
++        // DSA: a buffer made plain is not offered a type whose memory may be a grant.
++        pMemoryRequirements->memoryTypeBits &= ~mBufferInfo[buffer].dsaHiddenTypes;
+ 
+         auto& physicalDeviceMemHelper = physicalDeviceInfo->memoryPropertiesHelper;
+         physicalDeviceMemHelper->transformToGuestMemoryRequirements(pMemoryRequirements);
+@@ -4771,6 +4878,9 @@ class VkDecoderGlobalState::Impl {
+             vk->vkGetBufferMemoryRequirements(device, pInfo->buffer,
+                                               &pMemoryRequirements->memoryRequirements);
+         }
++        // DSA: a buffer made plain is not offered a type whose memory may be a grant.
++        pMemoryRequirements->memoryRequirements.memoryTypeBits &=
++            ~mBufferInfo[pInfo->buffer].dsaHiddenTypes;
+ 
+         auto& physicalDeviceMemHelper = physicalDeviceInfo->memoryPropertiesHelper;
+         physicalDeviceMemHelper->transformToGuestMemoryRequirements(
+@@ -5907,11 +6017,13 @@ class VkDecoderGlobalState::Impl {
+                                                         void** mappedPtr) {
+         uint64_t owner = 0;
+         bool maps = false;
++        uint32_t importTypes = 0;
+         {
+             std::lock_guard<std::mutex> lock(mMutex);
+             auto* deviceInfo = android::base::find(mDeviceInfo, device);
+             maps = deviceInfo && deviceInfo->dsaMapsSharedMemory;
+             owner = maps ? deviceInfo->dsaGuestProcess : 0;
++            importTypes = maps ? deviceInfo->dsaImportTypes : 0;
+         }
+         if (!maps) {
+             // This one used to go without a word.
+@@ -5956,6 +6068,15 @@ class VkDecoderGlobalState::Impl {
+             dsx::noteAllocation(dsx::AllocationWhy::ImportAlignment);
+             return std::nullopt;
+         }
++        // Only a type the device's buffers made plain are kept from may be a grant, so no
++        // plain buffer is ever bound to one (dsx_buffer_import.h). A type the driver imports
++        // host memory into is always one of them; this refuses before the region is touched.
++        if (!(importTypes & (1u << allocInfo.memoryTypeIndex))) {
++            dsaSayCopied(8, "the driver does not take the shared memory for the memory type "
++                            "asked for");
++            dsx::noteAllocation(dsx::AllocationWhy::TypeRefused);
++            return std::nullopt;
++        }
+         dsx::GrantRefusal why = dsx::GrantRefusal::NotRefused;
+         auto grant = dsx::graphicsMemory().allocate(allocInfo.allocationSize, owner, &why);
+         if (!grant) {
+@@ -6421,6 +6542,60 @@ class VkDecoderGlobalState::Impl {
+                 if (!deviceInfo) return VK_ERROR_DEVICE_LOST;
+                 deviceInfo->dsaMapsSharedMemory = true;
+                 deviceInfo->dsaGuestProcess = dsx::currentGraphicsOwner();
++                // Which types the driver imports the shared memory into, asked once of the
++                // table the service shares as it shares the window: a grant is only ever one
++                // of them, and a buffer made plain is kept from them (dsx_buffer_import.h).
++                auto vk = dispatch_VkDevice(boxed_device);
++                VkMemoryHostPointerPropertiesEXT hostPointer = {
++                    VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT, nullptr, 0};
++                uint32_t importTypes = ~0u;
++                if (m_vkEmulation->supportsExternalMemoryHostProperties() &&
++                    vk->vkGetMemoryHostPointerPropertiesEXT && dsx::graphicsMemory().table() &&
++                    vk->vkGetMemoryHostPointerPropertiesEXT(
++                        device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
++                        dsx::graphicsMemory().table(), &hostPointer) == VK_SUCCESS) {
++                    importTypes = hostPointer.memoryTypeBits;
++                }
++                // Otherwise not known before a grant: every type may be one, and each
++                // allocation asks the driver for its own pages. Either way only a type some
++                // buffer made for imported host memory may be bound to is granted: Dozen gives
++                // such a buffer no host-visible type, so there no memory is shared and every
++                // buffer keeps its host-visible types.
++                VkExternalMemoryBufferCreateInfo importCI = {
++                    VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, nullptr,
++                    VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT};
++                VkBufferCreateInfo importBufferCI = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
++                                                     &importCI};
++                importBufferCI.size = 65536;
++                importBufferCI.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
++                uint32_t importBufferTypes = 0;
++                for (uint32_t usage : dsx::kSingleBufferUsages) {
++                    importBufferCI.usage = usage;
++                    VkBuffer probe = VK_NULL_HANDLE;
++                    if (vk->vkCreateBuffer(device, &importBufferCI, nullptr, &probe) !=
++                        VK_SUCCESS) {
++                        continue;
++                    }
++                    VkMemoryRequirements reqs = {};
++                    vk->vkGetBufferMemoryRequirements(device, probe, &reqs);
++                    vk->vkDestroyBuffer(device, probe, nullptr);
++                    importBufferTypes |= reqs.memoryTypeBits;
++                }
++                // A grant is host memory the guest maps: never a type it cannot map.
++                uint32_t hostVisibleTypes = 0;
++                if (auto* physdevInfo =
++                        android::base::find(mPhysdevInfo, deviceInfo->physicalDevice)) {
++                    const auto& host =
++                        physdevInfo->memoryPropertiesHelper->getHostMemoryProperties();
++                    for (uint32_t i = 0; i < host.memoryTypeCount && i < 32; ++i) {
++                        if (host.memoryTypes[i].propertyFlags &
++                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
++                            hostVisibleTypes |= 1u << i;
++                        }
++                    }
++                }
++                deviceInfo->dsaImportTypes =
++                    dsx::grantTypes(importTypes, importBufferTypes, hostVisibleTypes);
+                 *pAddress = dsx::kGraphicsMemoryHello;
+                 *pSize = dsx::graphicsMemory().length();
+                 *pHostmemId = dsx::graphicsMemory().regionId();
+diff --git a/host/vulkan/VkDecoderInternalStructs.h b/host/vulkan/VkDecoderInternalStructs.h
+--- a/host/vulkan/VkDecoderInternalStructs.h
++++ b/host/vulkan/VkDecoderInternalStructs.h
+@@ -34,6 +34,7 @@
+ #include "Handle.h"
+ #include "VkEmulatedPhysicalDeviceMemory.h"
+ #include "VkEmulatedPhysicalDeviceQueue.h"
++#include "dsx_buffer_import.h"
+ #include "aemu/base/files/Stream.h"
+ #include "aemu/base/memory/SharedMemory.h"
+ #include "aemu/base/synchronization/ConditionVariable.h"
+@@ -232,6 +233,14 @@ struct DeviceInfo {
+     bool dsaMapsSharedMemory = false;
+     // The guest process this device belongs to, which its grants are for.
+     uint64_t dsaGuestProcess = 0;
++    // The host memory types the driver imports the shared graphics memory into, asked when the
++    // guest said it maps it: the only types a grant may be, and the ones a buffer made without
++    // the host-allocation handle type is not offered (dsx_buffer_import.h).
++    uint32_t dsaImportTypes = 0;
++    // How buffers of each flags and usage are made on this device, which the Vulkan
++    // specification makes the same for every buffer of those flags and usage: the key is
++    // flags << 32 | usage.
++    std::unordered_map<uint64_t, dsx::BufferImportChoice> dsaBufferImports;
+ 
+     // True if this is a compressed image that needs to be decompressed on the GPU (with our
+     // compute shader)
+@@ -272,6 +281,9 @@ struct BufferInfo {
+     VkDeviceSize memoryOffset = 0;
+     VkDeviceSize size;
+     std::shared_ptr<bool> alive{new bool(true)};
++    // DSA: memory types the guest is not offered for this buffer, which was made without the
++    // host-allocation handle type and so may never be bound to a grant (dsx_buffer_import.h).
++    uint32_t dsaHiddenTypes = 0;
+ };
+ 
+ struct ImageInfo {

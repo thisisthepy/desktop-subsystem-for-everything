@@ -1,0 +1,292 @@
+# NVIDIA's CUDA runtime as DSL carries it (libcudart.so.12), beside the driver API of cuda.calls,
+# whose types these are. How a line is read is said in src/generate.rs. The names and arguments are
+# those of NVIDIA's public documentation of the runtime.
+#
+# The runtime and the driver have the same streams, events, memory, graphs and contexts, by its
+# documentation. So the guest's library does by the driver API what that has a call for, and asks
+# the host's runtime for what only the runtime has: which device a thread uses, a program's own
+# kernels, and what it says of them.
+
+struct cudaDeviceProp 1032
+struct cudaFuncAttributes 144
+struct cudaDeviceProp13 1008
+
+bent cudaGetDeviceCount sync (count: out i32)
+bent cudaGetDevice sync (device: out i32)
+bent cudaGetDeviceProperties_v2 sync (prop: out cudaDeviceProp, device: i32)
+bent cudaGetDeviceProperties_in13 sync (prop: out cudaDeviceProp13, device: i32)
+bent cudaDeviceGetAttribute sync (value: out i32, attr: u32, device: i32)
+bent cudaDeviceCanAccessPeer sync (canAccessPeer: out i32, device: i32, peerDevice: i32)
+bent cudaDeviceEnablePeerAccess sync (peerDevice: i32, flags: u32)
+bent cudaDeviceGetPCIBusId sync (pciBusId: out u8[len], len: i32, device: i32)
+bent cudaDeviceGetByPCIBusId sync (device: out i32, pciBusId: text)
+bent cudaRuntimeGetVersion sync (runtimeVersion: out i32)
+# A function is what the program knows it by, which is no address here.
+bent cudaFuncGetAttributes sync (attr: out cudaFuncAttributes, func: ptr)
+bent cudaFuncSetAttribute sync (func: ptr, attr: u32, value: i32)
+bent cudaOccupancyMaxActiveBlocksPerMultiprocessor sync (numBlocks: out i32, func: ptr, blockSize: i32, dynamicSMemSize: usize)
+bent cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags sync (numBlocks: out i32, func: ptr, blockSize: i32, dynamicSMemSize: usize, flags: u32)
+
+# What the guest's own code asks the host's side for.
+# Has the runtime use a device on this thread: this one, or for -1 the one it would.
+host begin sync forget (device: i32)
+host runtime_text sync (which: u32, error: i32, text: out u8[room], room: usize, size: out usize)
+# Kernels and variables of the program, with the code they are in (src/parts.rs).
+host register sync (parts: in u8[size], size: usize)
+host unregister async (part: u64)
+host function sync (found: out CUfunction, func: ptr)
+# The kernel itself and not its function on this device, as a program compiled by CUDA 13 runs them.
+host kernel_of sync (found: out CUkernel, func: ptr)
+host variable sync (at: out CUdeviceptr, size: out usize, variable: ptr)
+
+# What a compiler has a program of the host call, by which its kernels are registered there.
+library __cudaRegisterFatBinary (wrapper: ptr) -> text
+library __cudaRegisterFatBinaryEnd (part: ptr)
+library __cudaUnregisterFatBinary (part: ptr)
+library __cudaRegisterFunction (part: ptr, func: ptr, deviceFun: ptr, deviceName: ptr, thread_limit: i32, tid: ptr, bid: ptr, bDim: ptr, gDim: ptr, wSize: ptr)
+library __cudaRegisterVar (part: ptr, variable: ptr, deviceAddress: ptr, deviceName: ptr, external: i32, size: usize, constant: i32, global: i32)
+
+# What the driver API is asked for, or the guest answers itself.
+guest cudaSetDevice (device: i32)
+guest cudaDeviceSynchronize ()
+guest cudaDeviceReset ()
+guest cudaDeviceGetDefaultMemPool (memPool: ptr, device: i32)
+guest cudaDeviceGetMemPool (memPool: ptr, device: i32)
+guest cudaDeviceSetMemPool (device: i32, memPool: u64)
+guest cudaDeviceGetStreamPriorityRange (leastPriority: ptr, greatestPriority: ptr)
+guest cudaDriverGetVersion (driverVersion: ptr)
+guest cudaEventCreate (event: ptr)
+guest cudaEventCreateWithFlags (event: ptr, flags: u32)
+guest cudaEventDestroy (event: u64)
+guest cudaEventElapsedTime (ms: ptr, start: u64, end: u64)
+guest cudaEventQuery (event: u64)
+guest cudaEventRecord (event: u64, stream: u64)
+guest cudaEventRecordWithFlags (event: u64, stream: u64, flags: u32)
+guest cudaEventSynchronize (event: u64)
+guest cudaMalloc (devPtr: ptr, size: usize)
+guest cudaMallocHost (ptr: ptr, size: usize)
+guest cudaMallocManaged (devPtr: ptr, size: usize, flags: u32)
+guest cudaMallocAsync (devPtr: ptr, size: usize, stream: u64)
+guest cudaFree (devPtr: u64)
+guest cudaFreeAsync (devPtr: u64, stream: u64)
+guest cudaFreeHost (ptr: u64)
+guest cudaHostAlloc (pHost: ptr, size: usize, flags: u32)
+guest cudaHostRegister (ptr: u64, size: usize, flags: u32)
+guest cudaHostUnregister (ptr: u64)
+guest cudaHostGetDevicePointer (pDevice: ptr, pHost: u64, flags: u32)
+guest cudaHostGetFlags (pFlags: ptr, pHost: u64)
+guest cudaGetDriverEntryPoint (symbol: ptr, funcPtr: ptr, flags: u64, driverStatus: ptr)
+guest cudaGetDriverEntryPointByVersion (symbol: ptr, funcPtr: ptr, cudaVersion: u32, flags: u64, driverStatus: ptr)
+guest cudaGetExportTable (ppExportTable: ptr, pExportTableId: ptr)
+guest cudaGetErrorName (error: i32) -> text
+guest cudaGetErrorString (error: i32) -> text
+guest cudaGetFuncBySymbol (functionPtr: ptr, symbolPtr: ptr)
+guest cudaGetSymbolAddress (devPtr: ptr, symbol: ptr)
+guest cudaGetSymbolSize (size: ptr, symbol: ptr)
+guest cudaGetLastError ()
+guest cudaPeekAtLastError ()
+guest cudaGraphCreate (pGraph: ptr, flags: u32)
+guest cudaGraphAddEmptyNode (pGraphNode: ptr, graph: u64, pDependencies: ptr, numDependencies: usize)
+guest cudaGraphDebugDotPrint (graph: u64, path: ptr, flags: u32)
+guest cudaGraphDestroy (graph: u64)
+guest cudaGraphExecDestroy (graphExec: u64)
+guest cudaGraphGetNodes (graph: u64, nodes: ptr, numNodes: ptr)
+guest cudaGraphInstantiate (pGraphExec: ptr, graph: u64, flags: u64)
+guest cudaGraphInstantiateWithFlags (pGraphExec: ptr, graph: u64, flags: u64)
+guest cudaGraphLaunch (graphExec: u64, stream: u64)
+guest cudaGraphNodeGetDependencies (node: u64, pDependencies: ptr, pNumDependencies: ptr)
+guest cudaGraphNodeGetType (node: u64, pType: ptr)
+guest cudaIpcCloseMemHandle (devPtr: u64)
+guest cudaIpcGetEventHandle (handle: ptr, event: u64)
+guest cudaIpcGetMemHandle (handle: ptr, devPtr: u64)
+guest cudaIpcOpenEventHandle (event: ptr, handle: CUipcEventHandle)
+guest cudaIpcOpenMemHandle (devPtr: ptr, handle: CUipcMemHandle, flags: u32)
+guest cudaLaunchHostFunc (stream: u64, fn_: ptr, userData: ptr)
+guest cudaMemGetInfo (free: ptr, total: ptr)
+guest cudaMemPoolCreate (memPool: ptr, poolProps: ptr)
+guest cudaMemPoolDestroy (memPool: u64)
+guest cudaMemPoolGetAttribute (memPool: u64, attr: u32, value: ptr)
+guest cudaMemPoolSetAttribute (memPool: u64, attr: u32, value: ptr)
+guest cudaMemPoolSetAccess (memPool: u64, descList: ptr, count: usize)
+guest cudaMemPoolTrimTo (memPool: u64, minBytesToKeep: usize)
+guest cudaMemcpy (dst: u64, src: u64, count: usize, kind: u32)
+guest cudaMemcpyAsync (dst: u64, src: u64, count: usize, kind: u32, stream: u64)
+guest cudaMemcpy2D (dst: u64, dpitch: usize, src: u64, spitch: usize, width: usize, height: usize, kind: u32)
+guest cudaMemcpy2DAsync (dst: u64, dpitch: usize, src: u64, spitch: usize, width: usize, height: usize, kind: u32, stream: u64)
+guest cudaMemcpyPeer (dst: u64, dstDevice: i32, src: u64, srcDevice: i32, count: usize)
+guest cudaMemcpyPeerAsync (dst: u64, dstDevice: i32, src: u64, srcDevice: i32, count: usize, stream: u64)
+guest cudaMemset (devPtr: u64, value: i32, count: usize)
+guest cudaMemsetAsync (devPtr: u64, value: i32, count: usize, stream: u64)
+guest cudaPointerGetAttributes (attributes: ptr, ptr: u64)
+guest cudaProfilerStart ()
+guest cudaProfilerStop ()
+guest cudaStreamAddCallback (stream: u64, callback: ptr, userData: ptr, flags: u32)
+guest cudaStreamBeginCapture (stream: u64, mode: u32)
+guest cudaStreamCreate (pStream: ptr)
+guest cudaStreamCreateWithFlags (pStream: ptr, flags: u32)
+guest cudaStreamCreateWithPriority (pStream: ptr, flags: u32, priority: i32)
+guest cudaStreamDestroy (stream: u64)
+guest cudaStreamEndCapture (stream: u64, pGraph: ptr)
+guest cudaStreamGetCaptureInfo_v2 (stream: u64, captureStatus_out: ptr, id_out: ptr, graph_out: ptr, dependencies_out: ptr, numDependencies_out: ptr)
+guest cudaStreamGetFlags (hStream: u64, flags: ptr)
+guest cudaStreamGetPriority (hStream: u64, priority: ptr)
+guest cudaStreamIsCapturing (stream: u64, pCaptureStatus: ptr)
+guest cudaStreamQuery (stream: u64)
+guest cudaStreamSynchronize (stream: u64)
+guest cudaStreamUpdateCaptureDependencies (stream: u64, dependencies: ptr, numDependencies: usize, flags: u32)
+guest cudaStreamWaitEvent (stream: u64, event: u64, flags: u32)
+guest cudaThreadExchangeStreamCaptureMode (mode: ptr)
+guest cudaGetKernel (kernelPtr: ptr, entryFuncAddr: ptr)
+guest cudaKernelSetAttributeForDevice (kernel: u64, attr: u32, value: i32, device: i32)
+guest cudaLibraryLoadData (library: ptr, code: ptr, jitOptions: ptr, jitOptionsValues: ptr, numJitOptions: u32, libraryOptions: ptr, libraryOptionValues: ptr, numLibraryOptions: u32)
+guest cudaLibraryLoadFromFile (library: ptr, fileName: ptr, jitOptions: ptr, jitOptionsValues: ptr, numJitOptions: u32, libraryOptions: ptr, libraryOptionValues: ptr, numLibraryOptions: u32)
+guest cudaLibraryUnload (library: u64)
+guest cudaLibraryGetKernel (pKernel: ptr, library: u64, name: ptr)
+guest cudaLibraryGetKernelCount (count: ptr, library: u64)
+guest cudaLibraryEnumerateKernels (kernels: ptr, numKernels: u32, library: u64)
+guest cudaLibraryGetGlobal (dptr: ptr, bytes: ptr, library: u64, name: ptr)
+guest cudaLibraryGetManaged (dptr: ptr, bytes: ptr, library: u64, name: ptr)
+guest cudaLibraryGetUnifiedFunction (fptr: ptr, library: u64, symbol: ptr)
+guest cudaDeviceGetGraphMemAttribute (device: i32, attr: u32, value: ptr)
+guest cudaDeviceSetGraphMemAttribute (device: i32, attr: u32, value: ptr)
+guest cudaDeviceSetSharedMemConfig (config: u32)
+guest cudaGraphAddNode_v2 (pGraphNode: ptr, graph: u64, pDependencies: ptr, dependencyData: ptr, numDependencies: usize, nodeParams: ptr)
+guest cudaGraphConditionalHandleCreate (pHandle: ptr, graph: u64, defaultLaunchValue: u32, flags: u32)
+guest cudaGraphNodeGetDependencies_v2 (node: u64, pDependencies: ptr, edgeData: ptr, pNumDependencies: ptr)
+guest cudaGraphRetainUserObject (graph: u64, object: u64, count: u32, flags: u32)
+guest cudaGraphReleaseUserObject (graph: u64, object: u64, count: u32)
+guest cudaUserObjectCreate (object_out: ptr, ptr: ptr, destroy: ptr, initialRefcount: u32, flags: u32)
+guest cudaUserObjectRetain (object: u64, count: u32)
+guest cudaUserObjectRelease (object: u64, count: u32)
+guest cudaMemAdvise_v2 (devPtr: u64, count: usize, advice: u32, location: u64)
+guest cudaMemPrefetchAsync_v2 (devPtr: u64, count: usize, location: u64, flags: u32, stream: u64)
+guest cudaMemcpyToSymbol (symbol: ptr, src: u64, count: usize, offset: usize, kind: u32)
+guest cudaMemcpyFromSymbol (dst: u64, symbol: ptr, count: usize, offset: usize, kind: u32)
+guest cudaMemset2D (devPtr: u64, pitch: usize, value: i32, width: usize, height: usize)
+guest cudaMemset2DAsync (devPtr: u64, pitch: usize, value: i32, width: usize, height: usize, stream: u64)
+guest cudaStreamBeginCaptureToGraph (stream: u64, graph: u64, dependencies: ptr, dependencyData: ptr, numDependencies: usize, mode: u32)
+guest cudaStreamGetCaptureInfo_v3 (stream: u64, captureStatus_out: ptr, id_out: ptr, graph_out: ptr, dependencies_out: ptr, edgeData_out: ptr, numDependencies_out: ptr)
+guest cudaStreamUpdateCaptureDependencies_v2 (stream: u64, dependencies: ptr, dependencyData: ptr, numDependencies: usize, flags: u32)
+
+# CUDA 13 has the newest of each under the plain name.
+in13 cudaGetDeviceProperties=cudaGetDeviceProperties_in13 cudaGraphAddNode=cudaGraphAddNode_v2
+in13 cudaGraphNodeGetDependencies=cudaGraphNodeGetDependencies_v2 cudaMemAdvise=cudaMemAdvise_v2
+in13 cudaMemPrefetchAsync=cudaMemPrefetchAsync_v2 cudaStreamGetCaptureInfo=cudaStreamGetCaptureInfo_v3
+in13 cudaStreamUpdateCaptureDependencies=cudaStreamUpdateCaptureDependencies_v2
+
+# These take what C passes in another way, and are in src/parts.rs and src/launch.rs:
+# cudaLaunchKernel cudaLaunchKernelExC __cudaInitModule __cudaPopCallConfiguration
+# __cudaPushCallConfiguration __cudaRegisterFatBinary __cudaRegisterFatBinaryEnd
+# __cudaRegisterFunction __cudaRegisterVar __cudaUnregisterFatBinary
+
+# Not there yet. A program that calls one is told so by name.
+absent __cudaLaunchKernel_ptsz __cudaRegisterHostVar
+absent __cudaRegisterManagedVar __cudaRegisterUnifiedTable cudaArrayGetInfo
+absent cudaArrayGetMemoryRequirements cudaArrayGetPlane cudaArrayGetSparseProperties
+absent cudaChooseDevice cudaCreateChannelDesc cudaCreateSurfaceObject cudaCreateTextureObject
+absent cudaCtxResetPersistingL2Cache cudaDestroyExternalMemory cudaDestroyExternalSemaphore
+absent cudaDestroySurfaceObject cudaDestroyTextureObject cudaDeviceDisablePeerAccess
+absent cudaDeviceFlushGPUDirectRDMAWrites cudaDeviceGetCacheConfig
+absent cudaDeviceGetLimit cudaDeviceGetNvSciSyncAttributes cudaDeviceGetP2PAttribute
+absent cudaDeviceGetSharedMemConfig cudaDeviceGetTexture1DLinearMaxWidth cudaDeviceGraphMemTrim
+absent cudaDeviceRegisterAsyncNotification cudaDeviceSetCacheConfig
+absent cudaDeviceSetLimit cudaDeviceUnregisterAsyncNotification
+absent cudaEGLStreamConsumerAcquireFrame cudaEGLStreamConsumerConnect
+absent cudaEGLStreamConsumerConnectWithFlags cudaEGLStreamConsumerDisconnect
+absent cudaEGLStreamConsumerReleaseFrame cudaEGLStreamProducerConnect
+absent cudaEGLStreamProducerDisconnect cudaEGLStreamProducerPresentFrame
+absent cudaEGLStreamProducerReturnFrame cudaEventCreateFromEGLSync cudaEventRecordWithFlags_ptsz
+absent cudaEventRecord_ptsz cudaExternalMemoryGetMappedBuffer
+absent cudaExternalMemoryGetMappedMipmappedArray cudaFreeArray cudaFreeAsync_ptsz
+absent cudaFreeMipmappedArray cudaFuncGetName cudaFuncGetParamInfo cudaFuncSetCacheConfig
+absent cudaFuncSetSharedMemConfig cudaGLGetDevices cudaGLMapBufferObject
+absent cudaGLMapBufferObjectAsync cudaGLRegisterBufferObject cudaGLSetBufferObjectMapFlags
+absent cudaGLSetGLDevice cudaGLUnmapBufferObject cudaGLUnmapBufferObjectAsync
+absent cudaGLUnregisterBufferObject cudaGetChannelDesc cudaGetDeviceFlags cudaGetDeviceProperties
+absent cudaGetDriverEntryPointByVersion_ptsz cudaGetDriverEntryPoint_ptsz
+absent cudaGetMipmappedArrayLevel cudaGetSurfaceObjectResourceDesc
+absent cudaGetTextureObjectResourceDesc
+absent cudaGetTextureObjectResourceViewDesc cudaGetTextureObjectTextureDesc
+absent cudaGraphAddChildGraphNode cudaGraphAddDependencies cudaGraphAddDependencies_v2
+absent cudaGraphAddEventRecordNode cudaGraphAddEventWaitNode
+absent cudaGraphAddExternalSemaphoresSignalNode cudaGraphAddExternalSemaphoresWaitNode
+absent cudaGraphAddHostNode cudaGraphAddKernelNode cudaGraphAddMemAllocNode
+absent cudaGraphAddMemFreeNode cudaGraphAddMemcpyNode cudaGraphAddMemcpyNode1D
+absent cudaGraphAddMemcpyNodeFromSymbol cudaGraphAddMemcpyNodeToSymbol cudaGraphAddMemsetNode
+absent cudaGraphAddNode cudaGraphChildGraphNodeGetGraph cudaGraphClone
+absent cudaGraphDestroyNode cudaGraphEventRecordNodeGetEvent
+absent cudaGraphEventRecordNodeSetEvent cudaGraphEventWaitNodeGetEvent
+absent cudaGraphEventWaitNodeSetEvent cudaGraphExecChildGraphNodeSetParams
+absent cudaGraphExecEventRecordNodeSetEvent cudaGraphExecEventWaitNodeSetEvent
+absent cudaGraphExecExternalSemaphoresSignalNodeSetParams
+absent cudaGraphExecExternalSemaphoresWaitNodeSetParams cudaGraphExecGetFlags
+absent cudaGraphExecHostNodeSetParams cudaGraphExecKernelNodeSetParams
+absent cudaGraphExecMemcpyNodeSetParams cudaGraphExecMemcpyNodeSetParams1D
+absent cudaGraphExecMemcpyNodeSetParamsFromSymbol cudaGraphExecMemcpyNodeSetParamsToSymbol
+absent cudaGraphExecMemsetNodeSetParams cudaGraphExecNodeSetParams cudaGraphExecUpdate
+absent cudaGraphExternalSemaphoresSignalNodeGetParams
+absent cudaGraphExternalSemaphoresSignalNodeSetParams cudaGraphExternalSemaphoresWaitNodeGetParams
+absent cudaGraphExternalSemaphoresWaitNodeSetParams cudaGraphGetEdges cudaGraphGetEdges_v2
+absent cudaGraphGetRootNodes cudaGraphHostNodeGetParams cudaGraphHostNodeSetParams
+absent cudaGraphInstantiateWithParams cudaGraphInstantiateWithParams_ptsz
+absent cudaGraphKernelNodeCopyAttributes cudaGraphKernelNodeGetAttribute
+absent cudaGraphKernelNodeGetParams cudaGraphKernelNodeSetAttribute cudaGraphKernelNodeSetParams
+absent cudaGraphLaunch_ptsz cudaGraphMemAllocNodeGetParams cudaGraphMemFreeNodeGetParams
+absent cudaGraphMemcpyNodeGetParams cudaGraphMemcpyNodeSetParams cudaGraphMemcpyNodeSetParams1D
+absent cudaGraphMemcpyNodeSetParamsFromSymbol cudaGraphMemcpyNodeSetParamsToSymbol
+absent cudaGraphMemsetNodeGetParams cudaGraphMemsetNodeSetParams cudaGraphNodeFindInClone
+absent cudaGraphNodeGetDependentNodes
+absent cudaGraphNodeGetDependentNodes_v2 cudaGraphNodeGetEnabled cudaGraphNodeSetEnabled
+absent cudaGraphNodeSetParams cudaGraphRemoveDependencies
+absent cudaGraphRemoveDependencies_v2 cudaGraphUpload
+absent cudaGraphUpload_ptsz cudaGraphicsEGLRegisterImage cudaGraphicsGLRegisterBuffer
+absent cudaGraphicsGLRegisterImage cudaGraphicsMapResources cudaGraphicsResourceGetMappedEglFrame
+absent cudaGraphicsResourceGetMappedMipmappedArray cudaGraphicsResourceGetMappedPointer
+absent cudaGraphicsResourceSetMapFlags cudaGraphicsSubResourceGetMappedArray
+absent cudaGraphicsUnmapResources cudaGraphicsUnregisterResource
+absent cudaGraphicsVDPAURegisterOutputSurface cudaGraphicsVDPAURegisterVideoSurface
+absent cudaImportExternalMemory cudaImportExternalSemaphore cudaInitDevice
+absent cudaLaunchCooperativeKernelMultiDevice
+absent cudaLaunchCooperativeKernel_ptsz cudaLaunchHostFunc_ptsz cudaLaunchKernelExC_ptsz
+absent cudaLaunchKernel_ptsz cudaMalloc3D cudaMalloc3DArray cudaMallocArray cudaMallocAsync_ptsz
+absent cudaMallocFromPoolAsync cudaMallocFromPoolAsync_ptsz cudaMallocMipmappedArray
+absent cudaMallocPitch cudaMemAdvise cudaMemPoolExportPointer
+absent cudaMemPoolExportToShareableHandle cudaMemPoolGetAccess
+absent cudaMemPoolImportFromShareableHandle cudaMemPoolImportPointer cudaMemPrefetchAsync
+absent cudaMemPrefetchAsync_ptsz cudaMemPrefetchAsync_v2_ptsz
+absent cudaMemRangeGetAttribute cudaMemRangeGetAttributes cudaMemcpy2DArrayToArray
+absent cudaMemcpy2DArrayToArray_ptds cudaMemcpy2DAsync_ptsz cudaMemcpy2DFromArray
+absent cudaMemcpy2DFromArrayAsync cudaMemcpy2DFromArrayAsync_ptsz cudaMemcpy2DFromArray_ptds
+absent cudaMemcpy2DToArray cudaMemcpy2DToArrayAsync cudaMemcpy2DToArrayAsync_ptsz
+absent cudaMemcpy2DToArray_ptds cudaMemcpy2D_ptds cudaMemcpy3D cudaMemcpy3DAsync
+absent cudaMemcpy3DAsync_ptsz cudaMemcpy3DPeer cudaMemcpy3DPeerAsync cudaMemcpy3DPeerAsync_ptsz
+absent cudaMemcpy3DPeer_ptds cudaMemcpy3D_ptds cudaMemcpyArrayToArray cudaMemcpyArrayToArray_ptds
+absent cudaMemcpyAsync_ptsz cudaMemcpyFromArray cudaMemcpyFromArrayAsync
+absent cudaMemcpyFromArrayAsync_ptsz cudaMemcpyFromArray_ptds
+absent cudaMemcpyFromSymbolAsync cudaMemcpyFromSymbolAsync_ptsz cudaMemcpyFromSymbol_ptds
+absent cudaMemcpyToArray cudaMemcpyToArrayAsync cudaMemcpyToArrayAsync_ptsz cudaMemcpyToArray_ptds
+absent cudaMemcpyToSymbolAsync cudaMemcpyToSymbolAsync_ptsz
+absent cudaMemcpyToSymbol_ptds cudaMemcpy_ptds
+absent cudaMemset2DAsync_ptsz cudaMemset2D_ptds cudaMemset3D cudaMemset3DAsync
+absent cudaMemset3DAsync_ptsz cudaMemset3D_ptds cudaMemsetAsync_ptsz cudaMemset_ptds
+absent cudaMipmappedArrayGetMemoryRequirements cudaMipmappedArrayGetSparseProperties
+absent cudaOccupancyAvailableDynamicSMemPerBlock cudaOccupancyMaxActiveClusters
+absent cudaOccupancyMaxPotentialClusterSize cudaSetDeviceFlags cudaSetDoubleForDevice
+absent cudaSetDoubleForHost cudaSetValidDevices cudaSignalExternalSemaphoresAsync
+absent cudaSignalExternalSemaphoresAsync_ptsz cudaSignalExternalSemaphoresAsync_v2
+absent cudaSignalExternalSemaphoresAsync_v2_ptsz cudaStreamAddCallback_ptsz
+absent cudaStreamAttachMemAsync cudaStreamAttachMemAsync_ptsz
+absent cudaStreamBeginCaptureToGraph_ptsz cudaStreamBeginCapture_ptsz cudaStreamCopyAttributes
+absent cudaStreamCopyAttributes_ptsz cudaStreamEndCapture_ptsz cudaStreamGetAttribute
+absent cudaStreamGetAttribute_ptsz cudaStreamGetCaptureInfo cudaStreamGetCaptureInfo_ptsz
+absent cudaStreamGetCaptureInfo_v2_ptsz
+absent cudaStreamGetCaptureInfo_v3_ptsz cudaStreamGetFlags_ptsz cudaStreamGetId
+absent cudaStreamGetId_ptsz cudaStreamGetPriority_ptsz cudaStreamIsCapturing_ptsz
+absent cudaStreamQuery_ptsz cudaStreamSetAttribute cudaStreamSetAttribute_ptsz
+absent cudaStreamSynchronize_ptsz cudaStreamUpdateCaptureDependencies_ptsz
+absent cudaStreamUpdateCaptureDependencies_v2_ptsz
+absent cudaStreamWaitEvent_ptsz cudaThreadExit cudaThreadGetCacheConfig cudaThreadGetLimit
+absent cudaThreadSetCacheConfig cudaThreadSetLimit cudaThreadSynchronize
+absent cudaVDPAUGetDevice cudaVDPAUSetVDPAUDevice
+absent cudaWaitExternalSemaphoresAsync cudaWaitExternalSemaphoresAsync_ptsz
+absent cudaWaitExternalSemaphoresAsync_v2 cudaWaitExternalSemaphoresAsync_v2_ptsz

@@ -1,0 +1,26 @@
+[package]
+name = "dsl-guest-cuda-blas"
+version = "0.1.0"
+description = "DSL's libcublas.so.12 and libcublasLt.so.12: NVIDIA's cuBLAS of the guest, done by the host's"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[lib]
+name = "cublas"
+path = "src/lib.rs"
+# As with the runtime: libraries.sh makes the two libraries of it.
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+dsl-cuda-calls = { path = "../calls" }
+dsl-cuda-joined = { path = "../joined" }
+
+[dev-dependencies]
+# The library this one stands on, as a program has it: a test is linked with it.
+dsl-guest-cuda = { path = ".." }
+
+[build-dependencies]
+dsl-cuda-calls = { path = "../calls" }

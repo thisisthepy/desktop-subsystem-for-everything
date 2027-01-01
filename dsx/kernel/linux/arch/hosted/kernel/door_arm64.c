@@ -44,6 +44,11 @@ unsigned int hosted_door_access(unsigned long code)
 	return code & ESR_WNR ? HOSTED_ACCESS_WRITE : HOSTED_ACCESS_READ;
 }
 
+bool hosted_door_went(unsigned long ip)
+{
+	return ip - (unsigned long)hosted_go_outside < 64;
+}
+
 unsigned long hosted_door_caller(const unsigned long *words)
 {
 	return words[30];

@@ -47,9 +47,11 @@ void hosted_copy_user_page(void *to, const void *from);
 typedef struct { unsigned long pte; } pte_t;
 typedef struct { unsigned long pmd; } pmd_t;
 typedef struct { unsigned long pud; } pud_t;
+typedef struct { unsigned long p4d; } p4d_t;
 typedef struct { unsigned long pgd; } pgd_t;
 typedef struct { unsigned long pgprot; } pgprot_t;
-typedef struct page *pgtable_t;
+/* A table of pages is a part of a page (mm/tables.c), so it goes by where it is and not by its page. */
+typedef pte_t *pgtable_t;
 
 #define HAVE_ARCH_FREE_PAGE
 void arch_free_page(struct page *page, int order);
@@ -64,12 +66,14 @@ struct folio *vma_alloc_zeroed_movable_folio(struct vm_area_struct *vma, unsigne
 #define pte_val(x)	((x).pte)
 #define pmd_val(x)	((x).pmd)
 #define pud_val(x)	((x).pud)
+#define p4d_val(x)	((x).p4d)
 #define pgd_val(x)	((x).pgd)
 #define pgprot_val(x)	((x).pgprot)
 
 #define __pte(x)	((pte_t) { (x) })
 #define __pmd(x)	((pmd_t) { (x) })
 #define __pud(x)	((pud_t) { (x) })
+#define __p4d(x)	((p4d_t) { (x) })
 #define __pgd(x)	((pgd_t) { (x) })
 #define __pgprot(x)	((pgprot_t) { (x) })
 

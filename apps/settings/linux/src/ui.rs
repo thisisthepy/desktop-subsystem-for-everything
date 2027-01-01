@@ -1,16 +1,24 @@
-//! The window: a list of the installed systems, and a page for each. libadwaita gives it the
-//! system's light or dark style and its accent colour.
+//! The window: a list of the installed systems and of what can be installed, and for each system its
+//! settings, with their pages in a sidebar as GNOME Settings has them. libadwaita gives it the system's light
+//! or dark style and its accent colour.
+
+mod guide;
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 
 use adw::prelude::*;
 use gtk::{gio, glib};
 
-use crate::report::{Feature, Features, Instance, Port, Report, Setting};
-use crate::subsystem::{Following, Program, KINDS};
+use crate::guide::Guide;
+use crate::install::Installation;
+use crate::report::{
+    kernel_of, AttachedDisk, Desktop, Feature, Features, Instance, Memory, Offered, Page, Port,
+    Report, Setting, Usage,
+};
+use crate::subsystem::{Following, KernelKind, Program, KERNELS, KINDS, RELEASES};
 use crate::texts::{markup, resolve, Texts};
 use crate::update::Update;
 
@@ -64,12 +72,25 @@ struct App {
     toasts: adw::ToastOverlay,
     navigation: adw::NavigationView,
     banner: adw::Banner,
-    empty: adw::PreferencesGroup,
+    empty: adw::ActionRow,
     list: adw::PreferencesGroup,
     entries: RefCell<Vec<(Key, Entry)>>,
-    open: RefCell<Option<Page>>,
+    open: RefCell<Option<System>>,
     sources: RefCell<Vec<Source>>,
     updates: Vec<UpdateRow>,
+    /// Installs another system of DSL.
+    install: gtk::Button,
+    kernels: Vec<KernelRow>,
+    /// The systems that are being installed, or were not, and the row of each.
+    coming: RefCell<Vec<(usize, Installation, Rc<ComingRow>)>>,
+    /// The systems for which something is done meanwhile that nothing else can be asked: they are started or
+    /// shut down, removed, moved, or written to a file.
+    busy: RefCell<BTreeSet<Key>>,
+    removed: RefCell<BTreeSet<Key>>,
+    /// The first settings that are open.
+    guide: RefCell<Option<Rc<guide::GuideWindow>>>,
+    /// DSX's own were open since the app started.
+    guided: Cell<bool>,
 }
 
 /// The version of a subsystem, and the button that updates it.
@@ -82,6 +103,14 @@ struct UpdateRow {
 struct Entry {
     row: adw::ActionRow,
     state: gtk::Label,
+    remove: gtk::Button,
+}
+
+/// A kind that is no more than its kernel yet.
+struct KernelRow {
+    kind: &'static KernelKind,
+    row: adw::ActionRow,
+    button: gtk::Button,
 }
 
 fn build(app: &adw::Application, state: Option<String>) {
@@ -92,8 +121,8 @@ fn build(app: &adw::Application, state: Option<String>) {
         .application(app)
         .title(&title)
         .icon_name(crate::APP_ID)
-        .default_width(760)
-        .default_height(720)
+        .default_width(1040)
+        .default_height(760)
         .width_request(360)
         .height_request(360)
         .build();
@@ -113,19 +142,38 @@ fn build(app: &adw::Application, state: Option<String>) {
         })
         .collect();
 
-    let empty = adw::PreferencesGroup::new();
-    let install = adw::ActionRow::builder()
-        .title(markup(&texts.get("List_Empty")))
-        .subtitle("dsl install")
-        .subtitle_selectable(true)
-        .build();
-    empty.add(&install);
-    empty.set_visible(false);
     let list = adw::PreferencesGroup::new();
+    let empty = adw::ActionRow::builder()
+        .title(markup(&texts.get("List_Empty")))
+        .visible(false)
+        .build();
+    list.add(&empty);
     let page = adw::PreferencesPage::new();
-    page.add(&empty);
     page.add(&list);
-    let versions = adw::PreferencesGroup::new();
+    let new = adw::PreferencesGroup::builder()
+        .title(markup(&texts.get("List_Install")))
+        .build();
+    let label = texts.get("Install");
+    let install = text_button(&label);
+    name(&install, &texts.fill("Item_Name", &[&label, "DSL"]));
+    install.connect_clicked(|_| with(|own| own.show_guide(own.new_system(None))));
+    let dsl = adw::ActionRow::builder()
+        .title("DSL")
+        .subtitle(markup(&texts.get("About_dsl")))
+        .build();
+    dsl.add_suffix(&install);
+    new.add(&dsl);
+    let kernels: Vec<_> = KERNELS.iter().map(kernel_row).collect();
+    for kernel in &kernels {
+        new.add(&kernel.row);
+    }
+    let again = link_row(&texts, "Guide_Again", "Guide_AgainDsx");
+    again.connect_activated(|_| with(|own| own.show_guide(Some(own.guide_again()))));
+    new.add(&again);
+    page.add(&new);
+    let versions = adw::PreferencesGroup::builder()
+        .title(markup(&texts.get("Page_Updates")))
+        .build();
     let updates: Vec<_> = (0..KINDS.len()).map(update_row).collect();
     for update in &updates {
         versions.add(&update.row);
@@ -154,6 +202,13 @@ fn build(app: &adw::Application, state: Option<String>) {
         open: RefCell::default(),
         sources: RefCell::new(sources),
         updates,
+        install,
+        kernels,
+        coming: RefCell::default(),
+        busy: RefCell::default(),
+        removed: RefCell::default(),
+        guide: RefCell::default(),
+        guided: Cell::new(false),
     });
     APP.set(Some(own.clone()));
     let weak = Rc::downgrade(&own);
@@ -192,6 +247,87 @@ fn update_row(kind: usize) -> UpdateRow {
     UpdateRow { row, button }
 }
 
+fn kernel_row(kind: &'static KernelKind) -> KernelRow {
+    let button = gtk::Button::builder().valign(gtk::Align::Center).build();
+    button.connect_clicked(move |_| with(|own| own.press_kernel(kind)));
+    let row = adw::ActionRow::builder().title(kind.name).build();
+    row.add_suffix(&button);
+    KernelRow { kind, row, button }
+}
+
+fn text_button(label: &str) -> gtk::Button {
+    gtk::Button::builder()
+        .label(label)
+        .valign(gtk::Align::Center)
+        .build()
+}
+
+fn dim_label() -> gtk::Label {
+    let label = gtk::Label::new(None);
+    label.add_css_class("dim-label");
+    label
+}
+
+/// A row that opens something.
+fn link_row(texts: &Texts, title: &str, subtitle: &str) -> adw::ActionRow {
+    let row = adw::ActionRow::builder()
+        .title(markup(&texts.get(title)))
+        .subtitle(markup(&texts.get(subtitle)))
+        .activatable(true)
+        .build();
+    row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+    row
+}
+
+/// Asks before something that cannot be taken back, and does `then` when the user agrees.
+fn confirm(own: &App, title: &str, text: &str, action: &str, then: impl Fn() + 'static) {
+    let dialog = adw::MessageDialog::new(Some(&own.window), Some(title), Some(text));
+    dialog.add_response("cancel", &own.texts.get("Cancel"));
+    dialog.add_response("ok", action);
+    dialog.set_response_appearance("ok", adw::ResponseAppearance::Destructive);
+    dialog.set_default_response(Some("cancel"));
+    dialog.set_close_response("cancel");
+    dialog.connect_response(None, move |_, response| {
+        if response == "ok" {
+            then();
+        }
+    });
+    dialog.present();
+}
+
+fn show_update(texts: &Texts, kind: usize, source: &Source, shown: &UpdateRow) {
+    let title = source.update.title(KINDS[kind].tag);
+    shown.row.set_visible(source.report.is_some());
+    shown.row.set_title(&markup(&title));
+    let text = source.update.text(texts);
+    let marked = markup(&text);
+    if shown.row.subtitle().unwrap_or_default() != marked {
+        shown.row.set_subtitle(&marked);
+        // The focus stays on the button, so a screen reader is told.
+        if shown.row.is_mapped() {
+            announce(&shown.row, &text);
+        }
+    }
+    let button = source.update.button(texts);
+    shown.button.set_label(&button);
+    name(&shown.button, &texts.fill("Item_Name", &[&button, &title]));
+    shown.button.set_sensitive(!source.update.is_busy());
+}
+
+/// Opens the page that has the installers of the kinds that are their kernels alone.
+fn open_releases() -> Result<(), String> {
+    gio::AppInfo::launch_default_for_uri(RELEASES, None::<&gio::AppLaunchContext>)
+        .map_err(|why| why.message().to_owned())
+}
+
+/// Starts a program in a window of the desktop's terminal program.
+fn start_in_terminal(program: &str) -> Result<(), String> {
+    let flags = gio::AppInfoCreateFlags::NEEDS_TERMINAL;
+    gio::AppInfo::create_from_commandline(program, None, flags)
+        .and_then(|app| app.launch(&[], None::<&gio::AppLaunchContext>))
+        .map_err(|why| why.message().to_owned())
+}
+
 /// Does `what` with the window, if it is still there.
 fn with(what: impl FnOnce(&Rc<App>)) {
     let own = APP.with_borrow(Clone::clone);
@@ -227,6 +363,7 @@ fn name(widget: &impl IsA<gtk::Accessible>, label: &str) {
 impl App {
     /// Follows each subsystem whose program does not run.
     fn follow(self: &Rc<Self>) {
+        self.show_kernels();
         let mut failed = false;
         for (kind, source) in self.sources.borrow_mut().iter_mut().enumerate() {
             if source.following.is_some() {
@@ -298,6 +435,7 @@ impl App {
 
     fn show(self: &Rc<Self>) {
         let instances = self.instances();
+        self.show_coming(&instances);
         self.show_list(&instances);
         self.show_banner(instances.is_empty());
         self.show_updates();
@@ -317,6 +455,289 @@ impl App {
         if gone {
             self.navigation.pop();
         }
+        // Whoever has no system yet is shown what there is, once.
+        if let Some(guide) = self.first_guide() {
+            self.show_guide(Some(guide));
+        }
+    }
+
+    /// Whether it is known that nothing is installed.
+    fn is_empty(&self) -> bool {
+        let sources = self.sources.borrow();
+        self.coming.borrow().is_empty()
+            && sources
+                .iter()
+                .all(|one| (one.report.as_ref()).is_some_and(|report| report.instances.is_empty()))
+    }
+
+    /// The first kind of which a system can be installed, and what it says.
+    fn offering(&self) -> Option<(usize, Report)> {
+        let sources = self.sources.borrow();
+        let reports = sources.iter().map(|one| one.report.as_ref()).enumerate();
+        let mut offering = reports.filter_map(|(kind, report)| Some((kind, report?)));
+        offering
+            .find(|(_, report)| !report.offered.is_empty())
+            .map(|(kind, report)| (kind, report.clone()))
+    }
+
+    /// Another system can be installed, one at a time.
+    fn can_install(&self) -> bool {
+        let coming = self.coming.borrow();
+        self.offering().is_some() && !coming.iter().any(|(_, one, _)| one.is_installing())
+    }
+
+    /// The guide that opens by itself now: DSX's for who has no system, and never twice.
+    fn first_guide(&self) -> Option<Guide> {
+        let wants = !self.guided.get()
+            && self.is_empty()
+            && (self.offering()).is_some_and(|(_, report)| !report.guided);
+        wants.then(|| self.guide_again())
+    }
+
+    /// DSX's guide, as often as the user asks for it.
+    fn guide_again(&self) -> Guide {
+        self.guided.set(true);
+        let offered =
+            |one: &&KernelKind| one.is_offered(std::env::consts::ARCH) && !one.is_installed();
+        Guide::of_dsx(&self.texts, KERNELS.iter().filter(offered).collect())
+    }
+
+    /// The guide that installs another system, or none when there is none to install.
+    fn new_system(&self, folder: Option<String>) -> Option<Guide> {
+        let (_, report) = self.offering().filter(|_| self.can_install())?;
+        Guide::of_new(
+            &self.texts,
+            &report.offered,
+            &report.offered_user,
+            folder,
+            size_text,
+        )
+    }
+
+    fn guide_of(&self, key: &Key) -> Option<Guide> {
+        let instance = now(self, key)?;
+        let sources = self.sources.borrow();
+        let report = sources[key.0].report.as_ref()?;
+        Some(Guide::of_instance(
+            &self.texts,
+            &instance,
+            &report.offered_user,
+        ))
+    }
+
+    fn show_guide(self: &Rc<Self>, guide: Option<Guide>) {
+        if let Some(open) = self.guide.borrow().as_ref() {
+            open.present();
+            return;
+        }
+        if let Some(guide) = guide {
+            let window = guide::GuideWindow::new(self, guide);
+            self.guide.replace(Some(window.clone()));
+            window.present();
+        }
+    }
+
+    /// Keeps that the first settings of DSX, or of a system, need not open by themselves again.
+    fn keep_guided(self: &Rc<Self>, instance: Option<&str>) {
+        let kind = self.offering().map_or(0, |(kind, _)| kind);
+        let words = ["guided".to_owned()].into_iter();
+        let words = words.chain(instance.map(str::to_owned)).collect();
+        self.change(kind, words);
+    }
+
+    fn show_kernels(&self) {
+        let texts = &self.texts;
+        for one in &self.kernels {
+            let installed = one.kind.is_installed();
+            let offered = one.kind.is_offered(std::env::consts::ARCH);
+            let (state, label) = match (installed, offered) {
+                (true, _) => ("Kernel_Installed", "Kernel_Start"),
+                (false, true) => ("Kernel_Offered", "Install"),
+                (false, false) => ("Kernel_None", "Install"),
+            };
+            let about = texts.get(&format!("About_{}", one.kind.tag));
+            let text = format!("{about}\n{}", texts.get(state));
+            one.row.set_subtitle(&markup(&text));
+            // Without an installer there is nothing to press.
+            one.button.set_visible(installed || offered);
+            let label = texts.get(label);
+            one.button.set_label(&label);
+            name(
+                &one.button,
+                &texts.fill("Item_Name", &[&label, one.kind.name]),
+            );
+        }
+    }
+
+    fn press_kernel(self: &Rc<Self>, kind: &'static KernelKind) {
+        let done = match kind.is_installed() {
+            true => start_in_terminal(kind.program),
+            false => open_releases(),
+        };
+        if let Err(why) = done {
+            self.refuse(&why);
+        }
+    }
+
+    /// Shows the systems that are being installed. One that is there already is let go of, whether or not its
+    /// program ended yet.
+    fn show_coming(&self, instances: &[(Key, Instance)]) {
+        self.coming.borrow_mut().retain(|(kind, one, row)| {
+            let key = (*kind, one.offered.id.clone());
+            let there = instances.iter().any(|(own, _)| *own == key);
+            if there {
+                self.list.remove(&row.row);
+            }
+            !there
+        });
+        for (_, one, row) in self.coming.borrow().iter() {
+            row.show(&self.texts, one);
+        }
+        self.install.set_sensitive(self.can_install());
+    }
+
+    /// Takes one that is not being installed any more out of the list.
+    fn forget(&self, id: &str) {
+        self.coming.borrow_mut().retain(|(_, one, row)| {
+            let stays = one.offered.id != id;
+            if !stays {
+                self.list.remove(&row.row);
+            }
+            stays
+        });
+    }
+
+    /// How far the install of a system is, in words.
+    fn install_text(&self, id: &str) -> Option<String> {
+        let coming = self.coming.borrow();
+        let one = coming.iter().find(|(_, one, _)| one.offered.id == id);
+        one.map(|(_, one, _)| one.text(&self.texts))
+    }
+
+    /// Installs a system, and gives why it was not. One that failed stays in the list with its reason, until
+    /// the user tries again or closes it.
+    async fn install(
+        self: &Rc<Self>,
+        kind: usize,
+        offered: Offered,
+        folder: Option<String>,
+    ) -> Result<(), String> {
+        let busy = (self.coming.borrow().iter()).any(|(_, one, _)| one.is_installing());
+        if busy {
+            return Err(self.texts.get("Install_Busy"));
+        }
+        let id = offered.id.clone();
+        self.forget(&id);
+        let one = Installation::new(offered, folder);
+        let (words, stop) = (one.words(), one.stop.clone());
+        let row = ComingRow::new(&self.texts, &one);
+        self.list.add(&row.row);
+        self.coming.borrow_mut().push((kind, one, row));
+        self.show();
+        let program = self.sources.borrow()[kind].program.clone();
+        let told = {
+            let id = id.clone();
+            move |line: String| {
+                let id = id.clone();
+                glib::MainContext::default()
+                    .invoke(move || with(|own| own.install_told(&id, &line)));
+            }
+        };
+        let ended = gio::spawn_blocking(move || program.work(&words, &stop, told)).await;
+        let ended = ended.unwrap_or_else(|_| Err(self.texts.get("Install_Stopped")));
+        // It is there no more when its system is in the list already.
+        let mut stays = false;
+        let mut why = ended.clone();
+        for (_, one, _) in self.coming.borrow_mut().iter_mut() {
+            if one.offered.id == id {
+                (stays, why) = one.ended(ended.clone(), &self.texts);
+            }
+        }
+        if !stays {
+            self.forget(&id);
+        }
+        self.show();
+        why
+    }
+
+    fn install_told(self: &Rc<Self>, id: &str, line: &str) {
+        for (_, one, row) in self.coming.borrow_mut().iter_mut() {
+            if one.offered.id == id {
+                one.told(line);
+                row.show(&self.texts, one);
+            }
+        }
+        if let Some(guide) = self.guide.borrow().as_ref() {
+            guide.told(self);
+        }
+    }
+
+    fn cancel_install(&self, id: &str) {
+        for (_, one, row) in self.coming.borrow_mut().iter_mut() {
+            if one.offered.id == id {
+                one.cancel();
+                row.show(&self.texts, one);
+            }
+        }
+    }
+
+    /// Tries again, where it was to be.
+    fn install_again(self: &Rc<Self>, id: &str) {
+        let failed = {
+            let coming = self.coming.borrow();
+            let one = coming.iter().find(|(_, one, _)| one.offered.id == id);
+            one.map(|(kind, one, _)| (*kind, one.offered.clone(), one.folder.clone()))
+        };
+        let own = self.clone();
+        if let Some((kind, offered, folder)) = failed {
+            glib::spawn_future_local(async move {
+                // Its row says how it went.
+                let _ = own.install(kind, offered, folder).await;
+            });
+        }
+    }
+
+    /// Has a system's program do these one after the other until one is refused, with everything else of the
+    /// system waiting.
+    fn while_busy(self: &Rc<Self>, key: &Key, all: Vec<Vec<String>>) {
+        if !self.busy.borrow_mut().insert(key.clone()) {
+            return;
+        }
+        self.show();
+        let program = self.sources.borrow()[key.0].program.clone();
+        let (own, key) = (self.clone(), key.clone());
+        glib::spawn_future_local(async move {
+            let done = gio::spawn_blocking(move || {
+                all.iter()
+                    .try_for_each(|words| program.run(words).map(drop))
+            })
+            .await;
+            own.busy.borrow_mut().remove(&key);
+            own.removed.borrow_mut().remove(&key);
+            own.show();
+            if let Ok(Err(why)) = done {
+                own.refuse(&why);
+            }
+        });
+    }
+
+    fn remove(self: &Rc<Self>, key: &Key) {
+        let Some(instance) = now(self, key) else {
+            return;
+        };
+        let (own, key) = (Rc::downgrade(self), key.clone());
+        confirm(
+            self,
+            &self.texts.fill("Remove_Title", &[&instance.name]),
+            &self.texts.get("Remove_Text"),
+            &self.texts.get("Remove_Do"),
+            move || {
+                if let Some(own) = own.upgrade() {
+                    own.removed.borrow_mut().insert(key.clone());
+                    own.while_busy(&key, vec![instance.simply("remove")]);
+                }
+            },
+        );
     }
 
     fn show_banner(&self, none: bool) {
@@ -325,7 +746,7 @@ impl App {
         let unreachable =
             (sources.iter()).any(|one| one.report.as_ref().is_some_and(|one| one.unreachable));
         let known = sources.iter().all(|source| source.report.is_some());
-        self.empty.set_visible(none && known);
+        (self.empty).set_visible(none && known && self.coming.borrow().is_empty());
         let text = match missing {
             Some(why) => Some(
                 self.texts
@@ -348,23 +769,7 @@ impl App {
     fn show_updates(&self) {
         let sources = self.sources.borrow();
         for (kind, (row, source)) in self.updates.iter().zip(sources.iter()).enumerate() {
-            let title = source.update.title(KINDS[kind].tag);
-            row.row.set_visible(source.report.is_some());
-            row.row.set_title(&markup(&title));
-            let text = source.update.text(&self.texts);
-            let shown = markup(&text);
-            if row.row.subtitle().unwrap_or_default() != shown {
-                row.row.set_subtitle(&shown);
-                // The focus stays on the button, so a screen reader is told.
-                announce(&row.row, &text);
-            }
-            let button = source.update.button(&self.texts);
-            row.button.set_label(&button);
-            name(
-                &row.button,
-                &self.texts.fill("Item_Name", &[&button, &title]),
-            );
-            row.button.set_sensitive(!source.update.is_busy());
+            show_update(&self.texts, kind, source, row);
         }
     }
 
@@ -377,13 +782,13 @@ impl App {
             };
             (sources[kind].program.clone(), words)
         };
-        self.show_updates();
+        self.show();
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let done = gio::spawn_blocking(move || program.run(&words)).await;
             if let (Some(own), Ok(ended)) = (weak.upgrade(), done) {
                 own.sources.borrow_mut()[kind].update.done(ended);
-                own.show_updates();
+                own.show();
             }
         });
     }
@@ -412,7 +817,18 @@ impl App {
                 about = format!("{about}\n{}", instance.problem);
             }
             entry.row.set_subtitle(&markup(&about));
-            entry.state.set_label(&instance.state_text(&self.texts));
+            let key = (*kind, instance.id.clone());
+            let state = match self.removed.borrow().contains(&key) {
+                true => self.texts.get("Removing"),
+                false => instance.state_text(&self.texts),
+            };
+            entry.state.set_label(&state);
+            (entry.remove).set_sensitive(!self.busy.borrow().contains(&key));
+            let remove = self.texts.get("Remove");
+            name(
+                &entry.remove,
+                &self.texts.fill("Item_Name", &[&remove, &instance.name]),
+            );
         }
     }
 
@@ -421,14 +837,27 @@ impl App {
         state.add_css_class("dim-label");
         let row = adw::ActionRow::builder().activatable(true).build();
         row.add_suffix(&state);
+        let remove = gtk::Button::from_icon_name("user-trash-symbolic");
+        remove.add_css_class("flat");
+        remove.set_valign(gtk::Align::Center);
+        remove.set_tooltip_text(Some(&self.texts.get("Remove")));
+        row.add_suffix(&remove);
         row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+        {
+            let (weak, key) = (Rc::downgrade(self), key.clone());
+            remove.connect_clicked(move |_| {
+                if let Some(own) = weak.upgrade() {
+                    own.remove(&key);
+                }
+            });
+        }
         let (weak, key) = (Rc::downgrade(self), key.clone());
         row.connect_activated(move |_| {
             if let Some(own) = weak.upgrade() {
                 own.open(&key);
             }
         });
-        Entry { row, state }
+        Entry { row, state, remove }
     }
 
     fn open(self: &Rc<Self>, key: &Key) {
@@ -436,10 +865,14 @@ impl App {
         let Some((key, instance)) = all.into_iter().find(|(own, _)| own == key) else {
             return;
         };
-        let page = Page::new(self, key, &instance);
+        let page = System::new(self, key.clone(), &instance);
         page.show(self, &instance);
         self.navigation.push(&page.page);
         self.open.replace(Some(page));
+        // Its first settings open with it the first time.
+        if !instance.guided {
+            self.show_guide(self.guide_of(&key));
+        }
     }
 
     /// Has a system's program make a change. It is told as any other change is; one that was
@@ -479,48 +912,136 @@ impl App {
     }
 }
 
-/// The page of one system.
-struct Page {
+/// Some of a system's settings, as a page shows them.
+struct Options {
+    group: adw::PreferencesGroup,
+    rows: RefCell<BTreeMap<String, OptionRow>>,
+}
+
+impl Options {
+    fn new(texts: &Texts, title: &str, text: &str) -> Options {
+        Options {
+            group: group(texts, title, text),
+            rows: RefCell::default(),
+        }
+    }
+
+    fn show(&self, app: &Rc<App>, key: &Key, settings: &[Setting]) {
+        self.group.set_visible(!settings.is_empty());
+        show_options(app, key, &self.group, &mut self.rows.borrow_mut(), settings);
+    }
+}
+
+/// A group with a title, unless it is empty, and what it is about.
+fn group(texts: &Texts, title: &str, text: &str) -> adw::PreferencesGroup {
+    let group = adw::PreferencesGroup::new();
+    if !title.is_empty() {
+        group.set_title(&markup(&texts.get(title)));
+    }
+    if !text.is_empty() {
+        group.set_description(Some(&markup(&texts.get(text))));
+    }
+    group
+}
+
+/// The settings of one system: its pages, and the sidebar that opens them.
+struct System {
     key: Key,
     page: adw::NavigationPage,
-    state: adw::PreferencesGroup,
+    /// The pages by their place in the sidebar.
+    rows: Vec<(Page, gtk::ListBoxRow)>,
+    shown: Rc<Cell<Page>>,
+    problem: adw::PreferencesGroup,
+    state: gtk::Label,
+    working: gtk::Spinner,
+    start: gtk::Button,
+    stop: gtk::Button,
     default: Rc<SwitchRow>,
-    options: adw::PreferencesGroup,
-    option_rows: RefCell<BTreeMap<String, OptionRow>>,
+    general: Options,
+    user: Options,
+    network: Options,
+    gpu: Options,
     ports: adw::PreferencesGroup,
     no_ports: adw::ActionRow,
     port_rows: RefCell<BTreeMap<(u16, bool), Rc<PortRow>>>,
     folders: adw::PreferencesGroup,
     share_rows: RefCell<BTreeMap<String, Rc<SwitchRow>>>,
     folder_rows: RefCell<BTreeMap<String, adw::ActionRow>>,
+    desktops: adw::PreferencesGroup,
+    desktop_rows: RefCell<BTreeMap<String, Rc<DesktopRow>>>,
     features: FeatureList,
+    storage: Storage,
+    memory: MemoryGroups,
+    update: UpdateRow,
+    /// The state it was in when it was asked last what it takes.
+    asked_in: RefCell<String>,
 }
 
-impl Page {
-    fn new(app: &Rc<App>, key: Key, instance: &Instance) -> Page {
+impl System {
+    fn new(app: &Rc<App>, key: Key, instance: &Instance) -> System {
         let texts = &app.texts;
-        let state = adw::PreferencesGroup::new();
+        let problem = adw::PreferencesGroup::new();
+        let about_state = adw::PreferencesGroup::new();
+        let row = adw::ActionRow::builder()
+            .title(markup(&texts.get("State_Title")))
+            .subtitle(markup(&texts.get("State_Text")))
+            .build();
+        let working = gtk::Spinner::new();
+        name(&working, &texts.get("State_Title"));
+        let state = dim_label();
+        let (start, stop) = (
+            text_button(&texts.get("Start")),
+            text_button(&texts.get("Stop")),
+        );
+        row.add_suffix(&working);
+        row.add_suffix(&state);
+        row.add_suffix(&start);
+        row.add_suffix(&stop);
+        about_state.add(&row);
+        {
+            let stops = key.clone();
+            let (weak, key) = (Rc::downgrade(app), key.clone());
+            start.connect_clicked(move |_| {
+                if let Some(app) = weak.upgrade() {
+                    start_system(&app, &key);
+                }
+            });
+            let (weak, key) = (Rc::downgrade(app), stops);
+            stop.connect_clicked(move |_| {
+                let Some(app) = weak.upgrade() else { return };
+                if let Some(instance) = now(&app, &key) {
+                    app.while_busy(&key, vec![instance.simply("stop")]);
+                }
+            });
+        }
         let default = SwitchRow::new(app, &key, &texts.get("Default_Title"), |instance, _| {
             instance.make_default()
         });
         (default.row).set_subtitle(&markup(&texts.get("Default_Text")));
-        state.add(&default.row);
-        let options = adw::PreferencesGroup::builder()
-            .title(markup(&texts.get("Options_Title")))
-            .description(markup(&texts.get("Options_Text")))
-            .build();
-        let ports = adw::PreferencesGroup::builder()
-            .title(markup(&texts.get("Ports_Title")))
-            .description(markup(&texts.get("Ports_Text")))
-            .build();
+        about_state.add(&default.row);
+        let general = Options::new(texts, "Options_Title", "Options_Text");
+        let again = group(texts, "Guide_Section", "");
+        let again_row = link_row(texts, "Guide_Again", "Guide_AgainText");
+        {
+            let (weak, key) = (Rc::downgrade(app), key.clone());
+            again_row.connect_activated(move |_| {
+                if let Some(app) = weak.upgrade() {
+                    app.show_guide(app.guide_of(&key));
+                }
+            });
+        }
+        again.add(&again_row);
+
+        let desktops = group(texts, "", "Desktops_Text");
+        let user = Options::new(texts, "", "User_Text");
+        let ports = group(texts, "Ports_Title", "Ports_Text");
         let no_ports = adw::ActionRow::builder()
             .title(markup(&texts.get("Ports_Empty")))
             .build();
         ports.add(&no_ports);
-        let folders = adw::PreferencesGroup::builder()
-            .title(markup(&texts.get("Folders_Title")))
-            .description(markup(&texts.get("Folders_Text")))
-            .build();
+        let network = Options::new(texts, "Network_Title", "Options_Text");
+        let gpu = Options::new(texts, "Gpu_Title", "Gpu_Text");
+        let folders = group(texts, "", "Folders_Text");
         let add = gtk::Button::from_icon_name("list-add-symbolic");
         add.add_css_class("flat");
         add.set_valign(gtk::Align::Center);
@@ -535,47 +1056,244 @@ impl Page {
                 }
             });
         }
-        let content = adw::PreferencesPage::new();
-        content.add(&state);
-        content.add(&options);
-        content.add(&ports);
-        content.add(&folders);
         let features = FeatureList::new(app, &key);
-        for group in [&features.about, &features.search, &features.list] {
-            content.add(group);
+        let storage = Storage::new(app, &key);
+        let memory = MemoryGroups::new(app);
+        let updates = group(texts, "", "Updates_Text");
+        let update = update_row(key.0);
+        updates.add(&update.row);
+        let about = about_group(app, &key, instance);
+
+        let contents: Vec<(Page, Vec<&adw::PreferencesGroup>)> = vec![
+            (
+                Page::General,
+                vec![&problem, &about_state, &general.group, &again],
+            ),
+            (Page::Desktops, vec![&desktops]),
+            (Page::User, vec![&user.group]),
+            (Page::Folders, vec![&folders]),
+            (Page::Network, vec![&ports, &network.group]),
+            (
+                Page::Features,
+                vec![
+                    &gpu.group,
+                    &features.about,
+                    &features.search,
+                    &features.list,
+                ],
+            ),
+            (
+                Page::Storage,
+                vec![&storage.used, &storage.files, &storage.attached],
+            ),
+            (
+                Page::Memory,
+                vec![
+                    &memory.all,
+                    &memory.by_owner,
+                    &memory.by_content,
+                    &memory.desktops,
+                ],
+            ),
+            (Page::Updates, vec![&updates]),
+            (Page::About, vec![&about]),
+        ];
+        let split = adw::NavigationSplitView::new();
+        split.set_min_sidebar_width(244.0);
+        split.set_max_sidebar_width(244.0);
+        let list = gtk::ListBox::new();
+        list.add_css_class("navigation-sidebar");
+        let mut rows = Vec::new();
+        let mut pages = Vec::new();
+        for (page, groups) in contents {
+            let title = texts.get(page.title());
+            let line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+            line.set_margin_top(6);
+            line.set_margin_bottom(6);
+            line.append(&gtk::Image::from_icon_name(page.icon()));
+            let label = gtk::Label::builder()
+                .label(&title)
+                .xalign(0.0)
+                .ellipsize(gtk::pango::EllipsizeMode::End)
+                .build();
+            line.append(&label);
+            let row = gtk::ListBoxRow::builder().child(&line).build();
+            list.append(&row);
+            rows.push((page, row));
+            let content = adw::PreferencesPage::new();
+            for group in groups {
+                content.add(group);
+            }
+            let view = adw::ToolbarView::new();
+            view.add_top_bar(&adw::HeaderBar::new());
+            view.set_content(Some(&content));
+            pages.push(adw::NavigationPage::new(&view, &title));
         }
-        let view = adw::ToolbarView::new();
-        view.add_top_bar(&adw::HeaderBar::new());
-        view.set_content(Some(&content));
-        Page {
+        let shown = Rc::new(Cell::new(Page::General));
+        split.set_content(pages.first());
+        {
+            let (weak, split, shown) = (Rc::downgrade(app), split.clone(), shown.clone());
+            list.connect_row_selected(move |_, row| {
+                let Some(at) = row.and_then(|row| usize::try_from(row.index()).ok()) else {
+                    return;
+                };
+                if let (Some(page), Some(own)) = (Page::ALL.get(at), pages.get(at)) {
+                    shown.set(*page);
+                    split.set_content(Some(own));
+                    split.set_show_content(true);
+                }
+                if let Some(app) = weak.upgrade() {
+                    if let Some(open) = app.open.borrow().as_ref() {
+                        open.ask_usage(&app);
+                    }
+                }
+            });
+        }
+        if let Some((_, first)) = rows.first() {
+            list.select_row(Some(first));
+        }
+        split.set_show_content(false);
+        // The button that goes back to the list is the sidebar's: this page is on the window's own stack.
+        let sidebar = adw::ToolbarView::new();
+        sidebar.add_top_bar(&adw::HeaderBar::new());
+        let scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .child(&list)
+            .build();
+        sidebar.set_content(Some(&scroll));
+        split.set_sidebar(Some(&adw::NavigationPage::new(&sidebar, &instance.name)));
+        // It folds into one column on a narrow window.
+        let folds = adw::BreakpointBin::builder()
+            .width_request(300)
+            .height_request(300)
+            .child(&split)
+            .build();
+        let narrow = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
+            adw::BreakpointConditionLengthType::MaxWidth,
+            640.0,
+            adw::LengthUnit::Sp,
+        ));
+        narrow.add_setter(&split, "collapsed", Some(&true.to_value()));
+        folds.add_breakpoint(narrow);
+        System {
             key,
-            page: adw::NavigationPage::new(&view, &instance.name),
+            page: adw::NavigationPage::new(&folds, &instance.name),
+            rows,
+            shown,
+            problem,
             state,
+            working,
+            start,
+            stop,
             default,
-            options,
-            option_rows: RefCell::default(),
+            general,
+            user,
+            network,
+            gpu,
             ports,
             no_ports,
             port_rows: RefCell::default(),
             folders,
             share_rows: RefCell::default(),
             folder_rows: RefCell::default(),
+            desktops,
+            desktop_rows: RefCell::default(),
             features,
+            storage,
+            memory,
+            update,
+            asked_in: RefCell::default(),
         }
     }
 
+    /// Asks what the system takes while a page shows it: as the page opens, as the system starts or stops, and
+    /// when the user asks. Nothing tells how much a running program takes at each change.
+    fn ask_usage(&self, app: &Rc<App>) {
+        if !matches!(self.shown.get(), Page::Storage | Page::Memory) {
+            return;
+        }
+        let Some(instance) = now(app, &self.key) else {
+            return;
+        };
+        self.asked_in.replace(instance.state.clone());
+        let program = app.sources.borrow()[self.key.0].program.clone();
+        let (weak, key) = (Rc::downgrade(app), self.key.clone());
+        glib::spawn_future_local(async move {
+            let printed = gio::spawn_blocking(move || program.run(&instance.usage())).await;
+            let Some(app) = weak.upgrade() else { return };
+            let Ok(printed) = printed else { return };
+            match printed.and_then(|printed| Usage::parse(&printed)) {
+                Ok(usage) => {
+                    let open = app.open.borrow();
+                    if let Some(open) = open.as_ref().filter(|open| open.key == key) {
+                        open.storage.show_usage(&usage);
+                        open.memory.show(&app.texts, &usage);
+                    }
+                }
+                Err(why) => app.refuse(&why),
+            }
+        });
+    }
+
     fn show(&self, app: &Rc<App>, instance: &Instance) {
-        self.state
-            .set_title(&markup(&instance.state_text(&app.texts)));
-        self.state.set_description(Some(&markup(&instance.problem)));
+        let texts = &app.texts;
+        self.problem.set_visible(!instance.problem.is_empty());
+        self.problem.set_title(&markup(&texts.get("Problem_Title")));
+        (self.problem).set_description(Some(&markup(&instance.problem)));
+        self.state.set_label(&instance.state_text(texts));
+        let busy = app.busy.borrow().contains(&self.key);
+        let moves = busy || matches!(instance.state.as_str(), "starting" | "stopping");
+        self.working.set_visible(moves);
+        self.working.set_spinning(moves);
+        let stopped = instance.state == "stopped";
+        (self.start).set_label(&texts.get(if stopped { "Start" } else { "Restart" }));
+        self.start.set_sensitive(!moves);
+        self.stop.set_sensitive(!moves && !stopped);
         self.default.show(instance.default);
         // Another one is made the default there, so this one is never turned off.
         self.default.switch.set_sensitive(!instance.default);
-        let mut rows = self.option_rows.borrow_mut();
-        show_options(app, &self.key, &self.options, &mut rows, &instance.options);
+        for (page, row) in &self.rows {
+            row.set_visible(page.is_shown(instance));
+        }
+        for (options, page) in [
+            (&self.general, Page::General),
+            (&self.user, Page::User),
+            (&self.network, Page::Network),
+            (&self.gpu, Page::Features),
+        ] {
+            options.show(app, &self.key, &instance.options_of(page));
+        }
+        self.storage.show(instance, busy);
+        self.storage.show_attached(app, self.key.0, instance);
+        if let Some(source) = app.sources.borrow().get(self.key.0) {
+            show_update(texts, self.key.0, source, &self.update);
+        }
+        if *self.asked_in.borrow() != instance.state {
+            self.ask_usage(app);
+        }
+        self.show_desktops(app, instance);
         self.show_ports(app, instance);
         self.show_folders(app, instance);
         (self.features).show(app, &self.key, instance.features.as_ref());
+    }
+
+    fn show_desktops(&self, app: &Rc<App>, instance: &Instance) {
+        let mut rows = self.desktop_rows.borrow_mut();
+        rows.retain(|id, row| {
+            let stays = instance.desktops.iter().any(|one| one.id == *id);
+            if !stays {
+                self.desktops.remove(&row.row);
+            }
+            stays
+        });
+        for desktop in &instance.desktops {
+            let row = rows.entry(desktop.id.clone()).or_insert_with(|| {
+                let row = DesktopRow::new(app, &self.key, desktop);
+                self.desktops.add(&row.row);
+                row
+            });
+            row.show(app, desktop);
+        }
     }
 
     fn show_ports(&self, app: &Rc<App>, instance: &Instance) {
@@ -635,9 +1353,11 @@ impl Page {
         let offline = &self.features.offline;
         offline.show(offline.on.get());
         let features = self.features.options.borrow();
-        for row in self.option_rows.borrow().values().chain(features.values()) {
-            row.reset();
+        for options in [&self.general, &self.user, &self.network, &self.gpu] {
+            options.rows.borrow().values().for_each(OptionRow::reset);
         }
+        features.values().for_each(OptionRow::reset);
+        self.storage.reset();
         for row in self.port_rows.borrow().values() {
             row.reset();
         }
@@ -661,6 +1381,548 @@ fn show_options(
             rows.insert(setting.name.clone(), row);
         }
         rows[&setting.name].show(setting);
+    }
+}
+
+/// Starts a system that is off, or one that runs again once the user agrees that its apps close.
+fn start_system(app: &Rc<App>, key: &Key) {
+    let Some(instance) = now(app, key) else {
+        return;
+    };
+    if instance.state == "stopped" {
+        app.while_busy(key, vec![instance.simply("start")]);
+        return;
+    }
+    let (weak, key) = (Rc::downgrade(app), key.clone());
+    confirm(
+        app,
+        &app.texts.fill("Restart_Title", &[&instance.name]),
+        &app.texts.get("Restart_Text"),
+        &app.texts.get("Restart"),
+        move || {
+            if let Some(app) = weak.upgrade() {
+                let words = vec![instance.simply("stop"), instance.simply("start")];
+                app.while_busy(&key, words);
+            }
+        },
+    );
+}
+
+/// What the system is, and the versions of what runs it.
+fn about_group(app: &Rc<App>, key: &Key, instance: &Instance) -> adw::PreferencesGroup {
+    let group = adw::PreferencesGroup::new();
+    let row = |title: &str, value: &str| {
+        let label = dim_label();
+        label.set_label(value);
+        label.set_selectable(true);
+        let row = adw::ActionRow::builder().title(markup(title)).build();
+        row.add_suffix(&label);
+        group.add(&row);
+        label
+    };
+    let texts = &app.texts;
+    row(
+        "Desktop Subsystem for Everything",
+        env!("CARGO_PKG_VERSION"),
+    );
+    row(&texts.get("About_System"), &instance.name);
+    let version = (app.sources.borrow()[key.0].report.as_ref())
+        .map(|report| report.version.clone())
+        .unwrap_or_default();
+    row(&texts.get("About_Version"), &version);
+    let kernel = row(&texts.get("About_Kernel"), "");
+    let program = app.sources.borrow()[key.0].program.clone();
+    glib::spawn_future_local(async move {
+        let words = ["--version".to_owned()];
+        if let Ok(Ok(printed)) = gio::spawn_blocking(move || program.run(&words)).await {
+            kernel.set_label(kernel_of(&printed));
+        }
+    });
+    group
+}
+
+/// A system that is being installed, or was not.
+struct ComingRow {
+    row: adw::ActionRow,
+    bar: gtk::ProgressBar,
+    cancel: gtk::Button,
+    again: gtk::Button,
+    close: gtk::Button,
+}
+
+impl ComingRow {
+    fn new(texts: &Texts, one: &Installation) -> Rc<ComingRow> {
+        let title = &one.offered.name;
+        let row = adw::ActionRow::builder().title(markup(title)).build();
+        let bar = gtk::ProgressBar::builder()
+            .valign(gtk::Align::Center)
+            .width_request(120)
+            .build();
+        name(&bar, title);
+        row.add_suffix(&bar);
+        let button = |label: &str, press: fn(&Rc<App>, &str)| {
+            let label = texts.get(label);
+            let button = text_button(&label);
+            name(&button, &texts.fill("Item_Name", &[&label, title]));
+            let id = one.offered.id.clone();
+            button.connect_clicked(move |_| with(|own| press(own, &id)));
+            row.add_suffix(&button);
+            button
+        };
+        let cancel = button("Cancel", |own, id| own.cancel_install(id));
+        let again = button("Guide_Retry", |own, id| own.install_again(id));
+        let close = button("Close", |own, id| {
+            own.forget(id);
+            own.show();
+        });
+        Rc::new(ComingRow {
+            row,
+            bar,
+            cancel,
+            again,
+            close,
+        })
+    }
+
+    fn show(&self, texts: &Texts, one: &Installation) {
+        let installing = one.is_installing();
+        let text = match installing {
+            true => format!("{}\n{}", one.text(texts), texts.get("Install_Closing")),
+            false => one.text(texts),
+        };
+        self.row.set_subtitle(&markup(&text));
+        self.bar.set_visible(one.fraction().is_some());
+        self.bar.set_fraction(one.fraction().unwrap_or_default());
+        self.cancel.set_visible(installing);
+        self.cancel.set_sensitive(one.can_cancel());
+        self.again.set_visible(!installing);
+        self.close.set_visible(!installing);
+    }
+}
+
+/// Where the files of a system are, how much they take, and the most they may.
+struct Storage {
+    used: adw::PreferencesGroup,
+    disk: gtk::Label,
+    /// The desktops that have files of their own.
+    parts: RefCell<Vec<adw::ActionRow>>,
+    files: adw::PreferencesGroup,
+    location: adw::ActionRow,
+    moves: gtk::Button,
+    limit: gtk::Entry,
+    shown_limit: RefCell<String>,
+    back_up: gtk::Button,
+    attached: adw::PreferencesGroup,
+    /// Its rows, and what they show.
+    attached_rows: RefCell<(Vec<AttachedDisk>, Vec<adw::ActionRow>)>,
+}
+
+fn refresh_button(app: &Rc<App>) -> gtk::Button {
+    let button = text_button(&app.texts.get("Usage_Refresh"));
+    let weak = Rc::downgrade(app);
+    button.connect_clicked(move |_| {
+        let Some(app) = weak.upgrade() else { return };
+        if let Some(open) = app.open.borrow().as_ref() {
+            open.ask_usage(&app);
+        };
+    });
+    button
+}
+
+impl Storage {
+    fn new(app: &Rc<App>, key: &Key) -> Storage {
+        let texts = &app.texts;
+        let used = adw::PreferencesGroup::new();
+        let disk = dim_label();
+        let row = adw::ActionRow::builder()
+            .title(markup(&texts.get("Storage_Disk")))
+            .subtitle(markup(&texts.get("Storage_DiskText")))
+            .build();
+        row.add_suffix(&disk);
+        row.add_suffix(&refresh_button(app));
+        used.add(&row);
+        let files = group(texts, "Storage_Files", "");
+        let location = adw::ActionRow::builder()
+            .title(markup(&texts.get("Storage_Location")))
+            .subtitle_selectable(true)
+            .build();
+        let moves = text_button(&texts.get("Storage_Move"));
+        location.add_suffix(&moves);
+        files.add(&location);
+        let limit = gtk::Entry::builder()
+            .valign(gtk::Align::Center)
+            .width_chars(8)
+            .max_width_chars(8)
+            .build();
+        name(&limit, &texts.get("Storage_Limit"));
+        let limits = adw::ActionRow::builder()
+            .title(markup(&texts.get("Storage_Limit")))
+            .subtitle(markup(&texts.get("Storage_LimitText")))
+            .build();
+        limits.add_suffix(&limit);
+        files.add(&limits);
+        let back_up = text_button(&texts.get("Backup_Do"));
+        let backups = adw::ActionRow::builder()
+            .title(markup(&texts.get("Backup_Title")))
+            .subtitle(markup(&texts.get("Backup_Text")))
+            .build();
+        backups.add_suffix(&back_up);
+        files.add(&backups);
+        {
+            let (weak, key) = (Rc::downgrade(app), key.clone());
+            moves.connect_clicked(move |_| {
+                if let Some(app) = weak.upgrade() {
+                    move_system(&app, &key);
+                }
+            });
+        }
+        {
+            let (weak, key) = (Rc::downgrade(app), key.clone());
+            back_up.connect_clicked(move |_| {
+                if let Some(app) = weak.upgrade() {
+                    back_up_system(&app, &key);
+                }
+            });
+        }
+        {
+            let (weak, key, entry) = (Rc::downgrade(app), key.clone(), limit.clone());
+            when_typed(&limit, move || {
+                let Some(app) = weak.upgrade() else { return };
+                let Some(instance) = now(&app, &key) else {
+                    return;
+                };
+                if let Some(words) = instance.limit_to(&entry.text()) {
+                    app.change(key.0, words);
+                }
+            });
+        }
+        Storage {
+            used,
+            disk,
+            parts: RefCell::default(),
+            files,
+            location,
+            moves,
+            limit,
+            shown_limit: RefCell::default(),
+            back_up,
+            attached: group(texts, "Storage_Attached", ""),
+            attached_rows: RefCell::default(),
+        }
+    }
+
+    fn show(&self, instance: &Instance, busy: bool) {
+        self.location.set_subtitle(&markup(&instance.location));
+        self.moves.set_sensitive(!busy);
+        self.back_up.set_sensitive(!busy);
+        let limit = instance.limit_text();
+        // What is being typed stays while something else changes.
+        if *self.shown_limit.borrow() != limit {
+            self.limit.set_text(&limit);
+            self.shown_limit.replace(limit);
+        }
+    }
+
+    fn reset(&self) {
+        let limit = self.shown_limit.borrow().clone();
+        self.limit.set_text(&limit);
+    }
+
+    /// The disks that it was given, with a button on each that takes it away.
+    fn show_attached(&self, app: &Rc<App>, kind: usize, instance: &Instance) {
+        self.attached.set_visible(!instance.disks.is_empty());
+        let mut now = self.attached_rows.borrow_mut();
+        if now.0 == instance.disks {
+            return;
+        }
+        for row in now.1.drain(..) {
+            self.attached.remove(&row);
+        }
+        let label = app.texts.get("Storage_Detach");
+        for disk in &instance.disks {
+            let row = adw::ActionRow::builder()
+                .title(markup(&disk.disk))
+                .subtitle(markup(&disk.place()))
+                .build();
+            let detach = text_button(&label);
+            name(&detach, &app.texts.fill("Item_Name", &[&label, &disk.disk]));
+            row.add_suffix(&detach);
+            let (weak, words) = (Rc::downgrade(app), disk.detach());
+            detach.connect_clicked(move |_| {
+                if let Some(app) = weak.upgrade() {
+                    app.change(kind, words.clone());
+                }
+            });
+            self.attached.add(&row);
+            now.1.push(row);
+        }
+        now.0.clone_from(&instance.disks);
+    }
+
+    fn show_usage(&self, usage: &Usage) {
+        self.disk.set_label(&size_text(usage.disk));
+        let parts = usage.desktops.iter();
+        let parts = parts.map(|part| (part.name.clone(), size_text(part.disk)));
+        show_values(&self.used, &self.parts, parts);
+    }
+}
+
+/// Has `rows` of a group be these titles with their values.
+fn show_values(
+    group: &adw::PreferencesGroup,
+    rows: &RefCell<Vec<adw::ActionRow>>,
+    values: impl Iterator<Item = (String, String)>,
+) {
+    let mut rows = rows.borrow_mut();
+    for row in rows.drain(..) {
+        group.remove(&row);
+    }
+    for (title, value) in values {
+        let label = dim_label();
+        label.set_label(&value);
+        let row = adw::ActionRow::builder().title(markup(&title)).build();
+        row.add_suffix(&label);
+        group.add(&row);
+        rows.push(row);
+    }
+}
+
+/// How much of this computer's memory a system uses.
+struct MemoryGroups {
+    all: adw::PreferencesGroup,
+    total: gtk::Label,
+    row: adw::ActionRow,
+    by_owner: adw::PreferencesGroup,
+    own: gtk::Label,
+    shared: gtk::Label,
+    by_content: adw::PreferencesGroup,
+    anonymous: gtk::Label,
+    file: gtk::Label,
+    desktops: adw::PreferencesGroup,
+    parts: RefCell<Vec<adw::ActionRow>>,
+}
+
+impl MemoryGroups {
+    fn new(app: &Rc<App>) -> MemoryGroups {
+        let texts = &app.texts;
+        let value = |group: &adw::PreferencesGroup, title: &str, text: &str| {
+            let label = dim_label();
+            let row = adw::ActionRow::builder()
+                .title(markup(&texts.get(title)))
+                .build();
+            if !text.is_empty() {
+                row.set_subtitle(&markup(&texts.get(text)));
+            }
+            row.add_suffix(&label);
+            group.add(&row);
+            (row, label)
+        };
+        let all = group(texts, "", "Memory_Text");
+        let (row, total) = value(&all, "Memory_Total", "");
+        row.add_suffix(&refresh_button(app));
+        let by_owner = group(texts, "Memory_ByOwner", "");
+        let (_, own) = value(&by_owner, "Memory_Private", "Memory_PrivateText");
+        let (_, shared) = value(&by_owner, "Memory_Shared", "Memory_SharedText");
+        let by_content = group(texts, "Memory_ByContent", "");
+        let (_, anonymous) = value(&by_content, "Memory_Anonymous", "");
+        let (_, file) = value(&by_content, "Memory_File", "Memory_FileText");
+        let desktops = group(texts, "Usage_Desktops", "");
+        for hidden in [&by_owner, &by_content, &desktops] {
+            hidden.set_visible(false);
+        }
+        MemoryGroups {
+            all,
+            total,
+            row,
+            by_owner,
+            own,
+            shared,
+            by_content,
+            anonymous,
+            file,
+            desktops,
+            parts: RefCell::default(),
+        }
+    }
+
+    fn show(&self, texts: &Texts, usage: &Usage) {
+        let runs = usage.memory.is_some();
+        self.by_owner.set_visible(runs);
+        self.by_content.set_visible(runs);
+        let text = |kb: u64| size_text(kb << 10);
+        match &usage.memory {
+            Some(memory) => {
+                self.row.set_subtitle("");
+                self.total.set_label(&text(memory.all_kb()));
+                self.own.set_label(&text(memory.private_kb));
+                self.shared.set_label(&text(memory.shared_kb));
+                self.anonymous.set_label(&text(memory.anonymous_kb));
+                self.file.set_label(&text(memory.file_kb));
+            }
+            None => {
+                self.row.set_subtitle(&markup(&texts.get("Memory_Off")));
+                self.total.set_label("");
+            }
+        }
+        self.desktops.set_visible(!usage.desktops.is_empty());
+        let used = |memory: &Option<Memory>| match memory {
+            Some(memory) => text(memory.all_kb()),
+            None => texts.get("State_stopped"),
+        };
+        let parts = usage.desktops.iter();
+        let parts = parts.map(|part| (part.name.clone(), used(&part.memory)));
+        show_values(&self.desktops, &self.parts, parts);
+    }
+}
+
+/// Takes the files of a system to the folder that the user picks, once they agree that it is shut down.
+fn move_system(app: &Rc<App>, key: &Key) {
+    let (weak, key) = (Rc::downgrade(app), key.clone());
+    pick_folder(&app.window, &app.texts.get("Storage_Move"), move |folder| {
+        let Some(app) = weak.upgrade() else { return };
+        let Some(instance) = now(&app, &key) else {
+            return;
+        };
+        let texts = &app.texts;
+        let text = texts.fill("Move_Text", &[&instance.place_in(&folder)]);
+        let words = instance.move_to(&folder);
+        let (weak, key) = (Rc::downgrade(&app), key.clone());
+        confirm(
+            &app,
+            &texts.get("Move_Title"),
+            &text,
+            &texts.get("Storage_Move"),
+            move || {
+                if let Some(app) = weak.upgrade() {
+                    app.while_busy(&key, vec![words.clone()]);
+                }
+            },
+        );
+    });
+}
+
+/// Writes all files of a system to the file that the user names, once they agree that one that runs is shut
+/// down.
+fn back_up_system(app: &Rc<App>, key: &Key) {
+    let Some(instance) = now(app, key) else {
+        return;
+    };
+    let dialog = gtk::FileDialog::builder()
+        .title(app.texts.get("Backup_Title"))
+        .initial_name(format!("{}.tar.gz", instance.id))
+        .build();
+    let (weak, key) = (Rc::downgrade(app), key.clone());
+    dialog.save(Some(&app.window), gio::Cancellable::NONE, move |chosen| {
+        let path = chosen.ok().and_then(|file| file.path());
+        let (Some(app), Some(path)) = (weak.upgrade(), path) else {
+            return;
+        };
+        let words = instance.back_up(&path.display().to_string());
+        if now(&app, &key).is_some_and(|now| now.state == "stopped") {
+            app.while_busy(&key, vec![words]);
+            return;
+        }
+        let texts = &app.texts;
+        let (weak, key) = (Rc::downgrade(&app), key.clone());
+        confirm(
+            &app,
+            &texts.get("Backup_Title"),
+            &texts.get("Backup_Stops"),
+            &texts.get("Backup_Do"),
+            move || {
+                if let Some(app) = weak.upgrade() {
+                    app.while_busy(&key, vec![words.clone()]);
+                }
+            },
+        );
+    });
+}
+
+/// Asks for a folder, over `window`.
+fn pick_folder(window: &impl IsA<gtk::Window>, title: &str, picked: impl FnOnce(String) + 'static) {
+    let dialog = gtk::FileDialog::builder().title(title).build();
+    dialog.select_folder(Some(window), gio::Cancellable::NONE, move |chosen| {
+        let path = chosen.ok().and_then(|folder| folder.path());
+        if let Some(path) = path {
+            picked(path.display().to_string());
+        }
+    });
+}
+
+/// A desktop that a system has or can have.
+struct DesktopRow {
+    row: adw::ActionRow,
+    add: gtk::Button,
+    remove: gtk::Button,
+    /// The user pressed the button once, and was told that its files are deleted.
+    asks: Cell<bool>,
+}
+
+impl DesktopRow {
+    fn new(app: &Rc<App>, key: &Key, desktop: &Desktop) -> Rc<DesktopRow> {
+        let row = adw::ActionRow::builder()
+            .title(markup(&desktop.name))
+            .build();
+        let button = |label: &str| {
+            let label = app.texts.get(label);
+            let button = gtk::Button::builder()
+                .label(&label)
+                .valign(gtk::Align::Center)
+                .build();
+            name(
+                &button,
+                &app.texts.fill("Item_Name", &[&label, &desktop.name]),
+            );
+            row.add_suffix(&button);
+            button
+        };
+        let (add, remove) = (button("Feature_Add"), button("Feature_Remove"));
+        let own = Rc::new(DesktopRow {
+            row,
+            add,
+            remove,
+            asks: Cell::new(false),
+        });
+        for (button, adds) in [(&own.add, true), (&own.remove, false)] {
+            let (weak, key, id) = (Rc::downgrade(app), key.clone(), desktop.id.clone());
+            let row = Rc::downgrade(&own);
+            button.connect_clicked(move |button| {
+                let (Some(app), Some(row)) = (weak.upgrade(), row.upgrade()) else {
+                    return;
+                };
+                let Some(instance) = now(&app, &key) else {
+                    return;
+                };
+                let desktop = instance.desktops.iter().find(|one| one.id == id);
+                let Some(desktop) = desktop else { return };
+                let asks = !adds && desktop.deletes_files() && !row.asks.get();
+                row.asks.set(asks);
+                if !asks {
+                    change_by(&app, &key, button, instance.desktop(&id, adds));
+                }
+                row.show(&app, desktop);
+            });
+        }
+        own
+    }
+
+    fn show(&self, app: &App, desktop: &Desktop) {
+        let texts = &app.texts;
+        let asks = self.asks.get() && desktop.deletes_files();
+        self.asks.set(asks);
+        let (text, label) = match asks {
+            true => (texts.get("Desktop_Deletes"), "Desktop_Delete"),
+            false => (desktop.text(texts), "Feature_Remove"),
+        };
+        self.row.set_subtitle(&markup(&text));
+        let label = texts.get(label);
+        self.remove.set_label(&label);
+        name(
+            &self.remove,
+            &texts.fill("Item_Name", &[&label, &desktop.name]),
+        );
+        self.add.set_visible(!desktop.added);
+        self.remove.set_visible(desktop.added);
     }
 }
 
@@ -1218,16 +2480,11 @@ fn folder_row(app: &Rc<App>, key: &Key, path: &str) -> adw::ActionRow {
 }
 
 fn add_folder(app: &Rc<App>, key: &Key) {
-    let dialog = gtk::FileDialog::builder()
-        .title(app.texts.get("Folder_Add"))
-        .build();
     let (weak, key) = (Rc::downgrade(app), key.clone());
-    dialog.select_folder(Some(&app.window), gio::Cancellable::NONE, move |chosen| {
-        let path = chosen.ok().and_then(|folder| folder.path());
-        if let (Some(app), Some(path)) = (weak.upgrade(), path) {
-            if let Some(instance) = now(&app, &key) {
-                app.change(key.0, instance.share(&path.display().to_string(), true));
-            }
+    pick_folder(&app.window, &app.texts.get("Folder_Add"), move |folder| {
+        let Some(app) = weak.upgrade() else { return };
+        if let Some(instance) = now(&app, &key) {
+            app.change(key.0, instance.share(&folder, true));
         }
     });
 }

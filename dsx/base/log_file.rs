@@ -361,9 +361,14 @@ mod tests {
         drop(hangs);
         thread.finish(&mut pipe);
         let kept = String::from_utf8(std::mem::take(&mut *kept.lock().unwrap())).unwrap();
-        // What the file had begun with, what waited for it, and how much did not.
+        // What the file had begun with, what waited for it, and how much did not. All was written once the last of
+        // it was in the pipe, so as the disk goes on there may still be a full pipe and what was just read of it,
+        // which find room again.
+        const PIPE: usize = 64 * 1024;
+        const READ: usize = 64 * 1024;
         let said = kept.bytes().filter(|&byte| byte == b'k').count();
-        assert!((64 * 1024..=2 * WAITING_BYTES).contains(&said), "{said}");
+        let most = 2 * WAITING_BYTES + PIPE + READ;
+        assert!((64 * 1024..=most).contains(&said), "{said}");
         assert!(kept.contains("bytes are left out here"));
     }
 

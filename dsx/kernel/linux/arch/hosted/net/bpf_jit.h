@@ -41,6 +41,9 @@ struct bpf_jit_kept {
  */
 bool hosted_jit_program(struct jit *jit);
 
+/* What the code begins at a multiple of. There are 128 bytes to spare for it. */
+#define HOSTED_JIT_ALIGN	64
+
 /* What fills the pages around the code: an instruction that stops whoever runs it. */
 #ifdef CONFIG_HOSTED_ARM64
 #define HOSTED_JIT_FILL		0x00

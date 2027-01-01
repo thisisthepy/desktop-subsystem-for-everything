@@ -25,7 +25,7 @@ mod machine;
     target_arch = "x86_64",
     any(windows, all(target_os = "linux", feature = "compartment-on-linux"))
 ))]
-pub use machine::{ticks, Bare, Stopper};
+pub use machine::{ticks, Bare, Raiser, Registers, Stopper};
 
 /// Where a table of the processor's is, and its last byte.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -227,10 +227,11 @@ fn fail(what: &str) -> ! {
 /// the start line in the socket that is its input, or running, as its placed copy. Or that of the process
 /// beside it that asks the host for it ([`crate::answers`]).
 pub fn main(_input: impl BufRead) -> i32 {
+    leaves_no_core();
     let mut arguments = std::env::args_os().skip(1);
     let first = arguments.next();
     if first.as_deref() == Some(OsStr::new(crate::answers::ANSWERS)) {
-        return crate::answers::run();
+        return crate::answers::run(std::io::empty());
     }
     if first.as_deref() != Some(OsStr::new(PLACED)) {
         // One that is started by hand has no such socket, and hears so of a line that says nothing.
@@ -250,6 +251,22 @@ pub fn main(_input: impl BufRead) -> i32 {
         Ok(never) => match never {},
         Err(error) => fail(&error.to_string()),
     }
+}
+
+/// Has the host write no core file of this process, nor of the program it goes on as and what it forks.
+///
+/// The host tells nobody that a process ended before its core is written, and the guest's memory is in it: the
+/// kernel's process waited some twenty seconds for the answer of one that was gone. What is to be known of a
+/// crash the kernel's process writes itself ([`crate::crash`]). With a limit of 1 the host neither writes a file
+/// nor starts the program that takes its cores; with 0 it would start that one all the same.
+fn leaves_no_core() {
+    let one = libc::rlimit {
+        rlim_cur: 1,
+        rlim_max: 1,
+    };
+    // SAFETY: a whole limit. Where the administrator set the most to 0 the host refuses this: it writes no file then,
+    // but still starts a program that takes its cores, if it has one.
+    unsafe { libc::setrlimit(libc::RLIMIT_CORE, &one) };
 }
 
 /// What the kernel's process left for this one in the socket it has as its input: its start line, and its

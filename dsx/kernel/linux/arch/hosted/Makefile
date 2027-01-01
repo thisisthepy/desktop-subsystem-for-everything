@@ -63,6 +63,11 @@ KBUILD_LDFLAGS += -m aarch64elf
 else
 UTS_MACHINE := x86_64
 KBUILD_CFLAGS += -m64 -mno-red-zone
+# Every indirect branch and every return is a jump to a function that the host picks for its processor,
+# in lib/branches_x86_64.S. What runs in a program is built without them (vdso/Makefile).
+HOSTED_BRANCHES_CFLAGS := -mretpoline-external-thunk -mfunction-return=thunk-extern
+export HOSTED_BRANCHES_CFLAGS
+KBUILD_CFLAGS += $(HOSTED_BRANCHES_CFLAGS)
 KBUILD_AFLAGS += -m64
 KBUILD_LDFLAGS += -m elf_x86_64
 endif
@@ -85,6 +90,12 @@ LDFLAGS_vmlinux += -z max-page-size=0x10000
 # in any other, an address in read-only data is still a fault that stops the link.
 ifdef CONFIG_KALLSYMS
 LDFLAGS_vmlinux += -z notext
+endif
+
+# File systems that begin as the first disk with one is mounted (fs/later.c). Those have no trace events.
+ifdef CONFIG_HOSTED_LATER
+LDFLAGS_vmlinux += --wrap=get_fs_type --wrap=proc_create_single_data
+KBUILD_CFLAGS += -include $(srctree)/arch/hosted/include/asm/untraced.h
 endif
 
 # Show every symbol that is missing, not the first twenty: one run then names all of them.
@@ -190,6 +201,11 @@ endif
 # kernel keeps of it goes, in mm/space.c.
 LDFLAGS_vmlinux += --wrap=exit_mmap
 
+ifdef CONFIG_HOSTED_DOOR
+# A program ends in the kernel's process and not in its own compartment, in kernel/door.c.
+LDFLAGS_vmlinux += --wrap=do_group_exit
+endif
+
 ifndef CONFIG_HOSTED_WASM
 # What a process brought of shared memory and nobody used goes as the process lets go of it, in mm/walks.c.
 LDFLAGS_vmlinux += --wrap=unmap_vmas --wrap=zap_page_range_single_batched
@@ -212,6 +228,16 @@ endif
 # The trace of the graphics devices is made when its parameter is set, in kernel/drm_trace.c.
 ifeq ($(CONFIG_DRM)$(CONFIG_TRACING),yy)
 LDFLAGS_vmlinux += --wrap=drm_trace_init --wrap=param_ops_ulong
+endif
+
+# A rule of the audit and the name of a label are each one security module's, where two that have labels
+# are at work, in security/labels.c.
+ifdef CONFIG_HOSTED_SELINUX_AND_APPARMOR
+LDFLAGS_vmlinux += --wrap=security_secctx_to_secid
+ifdef CONFIG_AUDIT
+LDFLAGS_vmlinux += --wrap=security_audit_rule_init --wrap=security_audit_rule_match \
+		   --wrap=security_audit_rule_free
+endif
 endif
 
 # The memory programs are told of is the host's, which counts the memory of every guest process:
@@ -260,6 +286,9 @@ endif
 
 # The tables whose size follows the memory are sized for what the kernel uses, in mm/init.c.
 LDFLAGS_vmlinux += --wrap=alloc_large_system_hash
+
+# An object is not made much larger to begin with a cache line of the processor, in mm/lines.c.
+LDFLAGS_vmlinux += --wrap=__kmem_cache_create_args
 
 # The records of the kernel's pages are there only for pages in use, in mm/records.c: it hears of
 # the memory the start hands to the allocator, of the blocks the allocator splits, and of who walks

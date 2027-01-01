@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-2.0-only OR Apache-2.0
+#
+# The AppArmor profile of labels.c: a program that has it may do all but open one file.
+profile own flags=(attach_disconnected) {
+  file,
+  capability,
+  signal,
+  ptrace,
+  mount,
+  umount,
+  pivot_root,
+  deny /distribution/refused rw,
+}

@@ -183,8 +183,8 @@ pub enum Work {
     PieceAttached,
     PieceAttaching,
     /// The ways out of the middle of the kernel's code, for the kernel's process to go on: at a fault,
-    /// which is how that code leaves by itself and calls the host, when the host stopped it, and where
-    /// it was not to have a piece. Then those of them that were in no call: a touch or an interrupt.
+    /// which is how that code calls the host, when the host stopped it, and where
+    /// it was not to have a piece. Those by the function that is there for it are the last count. Then those of them that were in no call: a touch or an interrupt.
     LeftAtFault,
     LeftStopped,
     LeftWithoutPiece,
@@ -233,8 +233,10 @@ pub enum Work {
     /// The answers to it that came while another thread of the guest's had the other half of its core, as far
     /// as where each of them asked last says it.
     BesideAnother,
+    /// The ways out of the kernel's code that it took by itself, by the function that is there for that.
+    LeftByItself,
 }
-const WORKS: usize = 109;
+const WORKS: usize = 110;
 
 /// What had a thread apply the kernel's changes to the address space.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -407,6 +409,26 @@ impl Kept {
         self.asked_last_on
             .store(processor as u32, Ordering::Relaxed);
         self.asked_at.store(now, Ordering::Relaxed);
+    }
+
+    /// The thread is another one of the guest's from here on: nothing of the one before it is counted, and
+    /// not how long the host's thread waited in between.
+    pub(super) fn begins_anew(&self) {
+        // SAFETY: all fields are atomics, any bytes are values of theirs, and the structure is as long as a
+        // number of the longer ones and aligned as those are.
+        let words = unsafe {
+            let first = std::ptr::from_ref(self).cast::<AtomicU64>();
+            std::slice::from_raw_parts(first, size_of::<Self>() / size_of::<AtomicU64>())
+        };
+        let taken_at = self.taken_at.load(Ordering::Relaxed);
+        let host_thread = self.host_thread.load(Ordering::Relaxed);
+        for word in words {
+            word.store(0, Ordering::Relaxed);
+        }
+        for moment in [&self.asked_at, &self.taken_at, &self.began] {
+            moment.store(taken_at, Ordering::Relaxed);
+        }
+        self.host_thread.store(host_thread, Ordering::Relaxed);
     }
 
     /// The kernel's side has the request, for which it `slept` or not.

@@ -4,7 +4,8 @@
 //! - `endings` (Windows): what is started before a program of a guest's is ended.
 //! - [`firewall`]: who may connect to the servers of a guest, decided at the installation.
 //! - `installer` (Windows): the installation that calls an action of the subsystem's package.
-//! - `running` (Windows): the programs that run from the folder that is replaced.
+//! - `running` (Windows, Linux, macOS): whether a program runs, whoever started it, and on Windows the
+//!   programs that run from the folder that is replaced.
 //! - [`virtualization`]: what keeps the computer's hypervisor off.
 //! - [`virtualization_fix`]: turning it on, once the user approved what changes.
 //!
@@ -19,8 +20,10 @@ pub mod firewall;
 #[cfg(windows)]
 #[path = "installer.mingw.rs"]
 pub mod installer;
-#[cfg(windows)]
-#[path = "running.mingw.rs"]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[cfg_attr(windows, path = "running.mingw.rs")]
+#[cfg_attr(target_os = "linux", path = "running.linux.rs")]
+#[cfg_attr(target_os = "macos", path = "running.macos.rs")]
 pub mod running;
 pub mod virtualization;
 pub mod virtualization_fix;

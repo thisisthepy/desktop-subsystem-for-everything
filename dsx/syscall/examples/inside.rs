@@ -7,6 +7,10 @@
 //! What answers inside is one store of a result, not the guest's kernel: the difference is the way
 //! there and back alone. A call that leaves comes back at once here. In a guest process it still has
 //! to reach the kernel's process, which this does not count (the example `cost` measures it).
+//!
+//! Then the answer does one thing of the way in and out a few times more, and what each costs is said by
+//! itself: a change of page tables that keeps what was looked up and one that does not, clearing the
+//! processor's buffers, changing GS there and back, and a copy of a call's registers.
 
 #[cfg(not(all(windows, target_arch = "x86_64")))]
 fn main() {
@@ -45,6 +49,42 @@ mod windows {
         0x48, 0xC7, 0x47, 0x50, 0x34, 0x12, 0, 0, 0x48, 0xC7, 0x47, 0x58, 7, 0, 0, 0, 0xC3,
     ];
 
+    /// push 0; verw [rsp]; pop rax
+    const CLEARS: &[u8] = &[0x6A, 0, 0x0F, 0, 0x2C, 0x24, 0x58];
+    /// mov rax, cr3; mov rcx, cr4; bt ecx, 17; jnc +5; bts rax, 63; mov cr3, rax. The bit that keeps is one
+    /// the processor takes only where the tables have numbers.
+    const KEEPS: &[u8] = &[
+        0x0F, 0x20, 0xD8, 0x0F, 0x20, 0xE1, 0x0F, 0xBA, 0xE1, 17, 0x73, 5, 0x48, 0x0F, 0xBA, 0xE8,
+        63, 0x0F, 0x22, 0xD8,
+    ];
+    /// mov rax, cr3; mov cr3, rax
+    const FORGETS: &[u8] = &[0x0F, 0x20, 0xD8, 0x0F, 0x22, 0xD8];
+    /// swapgs; swapgs
+    const TURNS: &[u8] = &[0x0F, 0x01, 0xF8, 0x0F, 0x01, 0xF8];
+    /// mov r8, rdi; sub rsp, 256; mov rsi, r8; mov rdi, rsp; mov ecx, 21; rep movsq; add rsp, 256;
+    /// mov rdi, r8
+    const COPIES: &[u8] = &[
+        0x49, 0x89, 0xF8, 0x48, 0x81, 0xEC, 0, 1, 0, 0, 0x4C, 0x89, 0xC6, 0x48, 0x89, 0xE7, 0xB9,
+        21, 0, 0, 0, 0xF3, 0x48, 0xA5, 0x48, 0x81, 0xC4, 0, 1, 0, 0, 0x4C, 0x89, 0xC7,
+    ];
+    const TIMES: u8 = 10;
+
+    /// The answer after `step` was done [`TIMES`] times.
+    /// mov r9d, TIMES; again: step; dec r9d; jnz again
+    fn after(step: &[u8]) -> Vec<u8> {
+        let mut code = vec![0x41, 0xB9, TIMES, 0, 0, 0];
+        code.extend(step);
+        code.extend([
+            0x41,
+            0xFF,
+            0xC9,
+            0x75,
+            (step.len() as u8 + 5).wrapping_neg(),
+        ]);
+        code.extend(ANSWERS);
+        code
+    }
+
     pub fn main() {
         if !Compartment::available() {
             eprintln!("this computer's hypervisor is off");
@@ -64,6 +104,23 @@ mod windows {
                 took[ROUNDS / 2],
                 took[ROUNDS - 1]
             );
+        }
+        println!("ns for one of each, from {TIMES} more in the answer:");
+        let median = |code: &[u8]| {
+            let mut took = rounds(Some(code));
+            took.sort_by(f64::total_cmp);
+            took[ROUNDS / 2]
+        };
+        let nothing = median(&after(&[]));
+        for (what, step) in [
+            ("page tables changed, all kept", KEEPS),
+            ("page tables changed, all forgotten", FORGETS),
+            ("the processor's buffers cleared", CLEARS),
+            ("GS changed there and back", TURNS),
+            ("the registers of a call copied", COPIES),
+        ] {
+            let one = (median(&after(step)) - nothing) / f64::from(TIMES);
+            println!("{what:<43} {one:>7.1}");
         }
     }
 

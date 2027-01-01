@@ -25,14 +25,14 @@ use crate::kernel::{receive, send_all, BELL, CONTROL_PLACE, FILES_SOCKET, HAND_S
 use crate::registers;
 use crate::socket::HostSocket;
 use crate::Start;
-use crate::{names, proxy};
 use dsx_kernel::spaces::WORD_LOAD;
 use dsx_memory::{AddressSpace, Changes, OwnPages, Pool};
-use dsx_syscall::channel::Socket;
+use dsx_syscall::channel::{no_way, Socket};
 use dsx_syscall::door::Door;
 use dsx_syscall::{Channel, Compartment, Exit, Reply, Request, Stops, SyscallTrap};
 use inside::{Inside, Next};
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::io::BufRead;
 use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd};
 use std::sync::atomic::{fence, AtomicU32, Ordering};
@@ -55,8 +55,12 @@ const HOST_STACK: usize = 256 << 10;
 const LONG: Duration = Duration::from_secs(30);
 
 /// The whole life of a guest process's host process, from the line the kernel's process
-/// started it with to the status it ends with.
+/// started it with to the status it ends with. Or that of who answers names for one
+/// ([`crate::answers`]), which has nothing of what follows here.
 pub fn main(input: impl BufRead) -> i32 {
+    if std::env::args_os().nth(1).as_deref() == Some(OsStr::new(crate::answers::ANSWERS)) {
+        return crate::answers::run(input);
+    }
     crate::crash::follow_kernel();
     crate::crash::end_with_panics();
     live(input, run)
@@ -187,6 +191,11 @@ impl Process {
     /// As [`Process::apply`], for the thread of `channel` between two runs of its code.
     fn applies(&self, _channel: &Channel) -> Result<(), Failure> {
         self.apply()
+    }
+
+    /// Whether pages of the process's own that the program has no more are yet to go back to the host.
+    fn owes_pages(&self) -> bool {
+        !self.held().1.drops_applied()
     }
 
     /// Whether something that the kernel queued is to be applied by this thread, or it can go on without.
@@ -355,10 +364,6 @@ fn run(start: Start) -> Result<i32, Failure> {
                 Some(Reply::Apply) => starts.apply().map(|()| {
                     control.request(Request::Applied);
                 }),
-                Some(Reply::Names(asked)) => names::handed()
-                    .map(|pipe| names::answer(pipe, asked.datagrams))
-                    .map_err(Into::into),
-                Some(Reply::Proxy(number)) => proxy::answer_handed(number).map_err(Into::into),
                 Some(Reply::Socket(kind)) => {
                     // It is closed before the control does what it is asked next.
                     let made = send_socket(kind, CONTROL_PLACE);
@@ -471,6 +476,31 @@ fn thread(process: &Process, channel: Channel) -> Result<Option<i32>, Failure> {
                 continue;
             }
             Reply::SetFrame(frame) => registers::set_frame(&mut thread, &frame)?,
+            Reply::Begin {
+                stack,
+                door,
+                enter,
+                state,
+                frame,
+            } => {
+                let door = Door {
+                    stack,
+                    state: door,
+                    enter,
+                };
+                let entered = inside.enter(&mut thread, &process.kernel, door, compartment)?;
+                if let Some(why) = no_way::says(entered) {
+                    return Err(format!("a thread has no way into the kernel: {why}").into());
+                }
+                if state != 0 {
+                    let _awake = compartment.awake()?;
+                    let area = channel.state_left(state).ok_or("its state was not left")?;
+                    if !thread.set_extended(&area)? {
+                        return Err("a thread did not take its maker's extended state".into());
+                    }
+                }
+                registers::set_frame(&mut thread, &frame)?;
+            }
             Reply::WantState => {
                 let area = thread.extended()?;
                 // One longer than the channel has room for is not told: the kernel hears 0.
@@ -566,10 +596,9 @@ fn thread(process: &Process, channel: Channel) -> Result<Option<i32>, Failure> {
             Reply::Empty => return Err("the kernel asked for an empty process".into()),
             // Threads start through the control channel, never through a thread's own.
             Reply::Spawn(_) => return Err("the kernel asked a thread to start another".into()),
-            Reply::Names(_) => return Err("the kernel asked a thread for names".into()),
-            Reply::Proxy(_) => return Err("the kernel asked a thread for a way".into()),
             Reply::Files(_) => return Err("the kernel asked a thread what it holds".into()),
             Reply::LetGo(_) => return Err("the kernel asked a thread to let go of files".into()),
+            Reply::Again => return Err("the kernel asked a thread to be the next one".into()),
             // The state goes through the channel: the process may not have that part of the pool.
             Reply::WantExtended { .. } | Reply::SetExtended { .. } => {
                 return Err("the kernel asked for the thread's state in the pool".into())
@@ -601,6 +630,8 @@ fn thread(process: &Process, channel: Channel) -> Result<Option<i32>, Failure> {
                 Next::Left(exit) => break registers::request(&thread, exit)?,
                 Next::Piece(from) => break Request::Piece { from },
                 Next::Outside => break Request::Outside,
+                // No thread waits in its processor's place here, and the kernel's process has it as any other.
+                Next::Waits(_) => break Request::Outside,
             };
         };
         if !matches!(asked, Request::Piece { .. }) {

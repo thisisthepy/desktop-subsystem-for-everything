@@ -14,12 +14,14 @@ use dsx_process::link_listener::connect;
 use dsx_protocol::window_host::types::Attach;
 use dsx_transport::{Connection, Connector, TransportError};
 use dsx_window::accessibility::Role;
+use dsx_window::app_window::drag_source::{desktop_starter, DragStarter};
+use dsx_window::app_window::drop_target::hear_drags;
 use dsx_window::app_window::host::{run_host, HostRun, UiLinks};
 use dsx_window::app_window::splash::ProgramIcons;
 use dsx_window::app_window::window::UiSetup;
 use dsx_window::app_window::AppWindowLooks;
 use dsx_window::compositor::fluent::read_theme;
-use dsx_window::compositor::log::{use_log_names, CompositorLogger};
+use dsx_window::compositor::log::{note, use_log_names, CompositorLogger};
 use dsx_window::compositor::present::WindowLooks;
 use dsx_window::compositor::window_tasks::WindowTasks;
 use dsx_window::input::InputEvent;
@@ -27,6 +29,7 @@ use dsx_window::scheduling;
 use dsx_window::ui_automation::TreeLooks;
 use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 
+use super::drags::{self, Over};
 use super::input_link;
 use super::names::{self, APP_WINDOW_LOG, WINDOW_NAMES};
 use super::tasks::{GUEST, KEY_MAPS};
@@ -100,6 +103,23 @@ fn use_app_id(app: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Has the window manager at `place` hear of the drags over the windows, and gives what asks it for
+/// those out of them.
+fn drags_of(
+    place: &str,
+    tasks: &WindowTasks,
+    logger: Option<Arc<CompositorLogger>>,
+) -> DragStarter {
+    hear_drags(Arc::new(Over::new(place.to_owned(), tasks.clone())));
+    let place = place.to_owned();
+    desktop_starter(
+        Arc::new(move |out| drags::find(&place, out)),
+        tasks.clone(),
+        Arc::new(move |line| note(logger.as_deref(), line)),
+        &WINDOW_NAMES,
+    )
+}
+
 /// Has the windows of the app `app` until its last one closes. The user's state is in `state`.
 pub fn run(state: &Path, app: String) -> Result<(), String> {
     use_log_names(&APP_WINDOW_LOG);
@@ -114,6 +134,7 @@ pub fn run(state: &Path, app: String) -> Result<(), String> {
         .ok()
         .map(Arc::new);
     let input = names::input(state);
+    let drags = names::drags(state);
     let places = PlacesIn {
         dir: layout::app_windows(state),
         apps: &GUEST.apps,
@@ -133,6 +154,7 @@ pub fn run(state: &Path, app: String) -> Result<(), String> {
         logger: logger.clone(),
         serve_input: Box::new(move |events, tasks| send_input(&input, events, &tasks)),
         ui: Box::new(move |links: UiLinks| UiSetup {
+            drags: Some(drags_of(&drags, &links.tasks, logger.clone())),
             report: links.report,
             input: links.input,
             surfaces: links.surfaces,
@@ -147,8 +169,8 @@ pub fn run(state: &Path, app: String) -> Result<(), String> {
             looks: &LOOKS,
             give_back_minimized: dsx_base::heap::give_back,
             tasks: links.tasks,
+            // What is dropped is heard of as every drag is.
             drops: None,
-            drags: None,
             package,
             places: Some(Arc::new(places)),
         }),

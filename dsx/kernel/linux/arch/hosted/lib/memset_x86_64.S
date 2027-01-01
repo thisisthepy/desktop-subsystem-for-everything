@@ -32,40 +32,40 @@ SYM_FUNC_START(memset)
 	cmpq	$16, %rdx
 	ja	.Lloop
 	movq	%r9, %rax
-	ret
+	RET
 .Lmany:
 	movq	%rdx, %rcx
 	shrq	$3, %rcx
 	rep stosq
 	movq	%r9, %rax
-	ret
+	RET
 .Lunder_16:
 	cmpq	$8, %rdx
 	jb	.Lunder_8
 	movq	%rax, (%rdi)
 	movq	%rax, -8(%rdi,%rdx)
 	movq	%r9, %rax
-	ret
+	RET
 .Lunder_8:
 	cmpq	$4, %rdx
 	jb	.Lunder_4
 	movl	%eax, (%rdi)
 	movl	%eax, -4(%rdi,%rdx)
 	movq	%r9, %rax
-	ret
+	RET
 .Lunder_4:
 	cmpq	$2, %rdx
 	jb	.Lunder_2
 	movw	%ax, (%rdi)
 	movw	%ax, -2(%rdi,%rdx)
 	movq	%r9, %rax
-	ret
+	RET
 .Lunder_2:
 	testq	%rdx, %rdx
 	jz	.Lnone
 	movb	%al, (%rdi)
 .Lnone:
 	movq	%r9, %rax
-	ret
+	RET
 SYM_FUNC_END(memset)
 EXPORT_SYMBOL(memset)

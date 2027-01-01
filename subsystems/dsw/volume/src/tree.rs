@@ -23,7 +23,8 @@ pub struct Node {
     pub rights: u32,
     /// Which one of [`Tree::extended`] it has, for a file with any.
     pub extended: Option<u32>,
-    /// What tells it from every other file as long as it exists, whatever its names are. 0 where nothing does.
+    /// What tells it from every other file as long as it exists, whatever its names are. 0 where nothing does. Files that
+    /// begin with the bytes of another have the number of that one, and come after it.
     pub id: u64,
 }
 

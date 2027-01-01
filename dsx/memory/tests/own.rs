@@ -299,6 +299,46 @@ fn fr48_a_page_is_there_again_only_once_no_thread_knows_the_one_before() {
     assert_eq!(code.2.get() - before, 1);
 }
 
+/// A call that takes much away says so a part at a time: these pages are nowhere, and their memory goes back.
+/// The threads that run are told once before the memory of all of them goes, and not for each part.
+#[test]
+fn x_fr33_the_parts_a_call_takes_away_are_told_to_the_threads_together() {
+    let (_pool, mut space, code) = space();
+    space
+        .apply(&code, [own(AT, 8, 4, Access::READ_WRITE)])
+        .unwrap();
+    for page in 0..8 {
+        code.write(AT + page * PAGE, 7);
+    }
+    let parts = (0..4).flat_map(|part| {
+        [
+            Change::Unmap {
+                guest: AT + 2 * part * PAGE,
+                pages: 2,
+            },
+            Change::Drop {
+                pages: 2,
+                at: (4 + 2 * part) * PAGE,
+                own: (4 + 2 * part) * PAGE,
+            },
+        ]
+    });
+    let told = code.2.get();
+    space.apply(&code, parts).unwrap();
+    assert_eq!(
+        code.2.get() - told,
+        2,
+        "before the memory goes, and at the end"
+    );
+    assert_eq!(code.3.get(), 1, "they lie side by side");
+    space
+        .apply(&code, [own(AT, 8, 4, Access::READ_WRITE)])
+        .unwrap();
+    for page in 0..8 {
+        assert_eq!(code.read(AT + page * PAGE), 0);
+    }
+}
+
 /// Those that begin to run are told as soon as everything is in place, and not before: also what is
 /// attached last, and never when a page was left out.
 #[test]
@@ -413,6 +453,7 @@ fn nfr4_a_page_that_the_kernels_code_attached_is_the_processs_as_any_other() {
         guest,
         at: at * PAGE,
         own: at * PAGE,
+        filled: false,
     };
     space
         .apply(&code, [own(AT, 1, 1, Access::READ_WRITE), whole(AT, 1)])
@@ -441,6 +482,73 @@ fn nfr4_a_page_that_the_kernels_code_attached_is_the_processs_as_any_other() {
     assert_eq!(code.0.borrow()[&there], (place, Access::READ));
     assert_eq!((code.read(AT), code.read(there)), (7, 9));
 
+    // It has the program write there again by itself. The process hears of that later too, so the next fork
+    // finds a page that is written.
+    for _ in 0..2 {
+        code.0
+            .borrow_mut()
+            .insert(there, (place, Access::READ_WRITE));
+        space.apply(&code, [noted, forked]).unwrap();
+        assert_eq!(code.0.borrow()[&there], (place, Access::READ));
+    }
+
+    // It has the program write there no more by itself, and then again. Nobody waits for either, and nothing is
+    // attached for the first.
+    let settled = code.2.get();
+    code.0
+        .borrow_mut()
+        .insert(there, (place, Access::READ_WRITE));
+    let unwritten = Change::Unwritten {
+        guest: there,
+        pages: 1,
+    };
+    space.apply(&code, [noted, unwritten]).unwrap();
+    assert_eq!(code.0.borrow()[&there], (place, Access::READ_WRITE));
+    space.apply(&code, [forked]).unwrap();
+    assert_eq!(
+        code.0.borrow()[&there],
+        (place, Access::READ_WRITE),
+        "the process knew of it"
+    );
+    assert_eq!(code.2.get(), settled + 2, "once for each time");
+
+    // It takes the page away by itself, and gives another of the piece at the same address. The first goes back
+    // to the host, and the second stays.
+    code.0.borrow_mut().remove(&there);
+    let taken = Change::Taken {
+        guest: there,
+        pages: 1,
+    };
+    let dropped = Change::Drop {
+        pages: 1,
+        at: 3 * PAGE,
+        own: 3 * PAGE,
+    };
+    let next = place + PAGE as usize;
+    code.0
+        .borrow_mut()
+        .insert(there, (next, Access::READ_WRITE));
+    let other = Change::Noted {
+        guest: there,
+        pages: 1,
+        at: 4 * PAGE,
+        own: 4 * PAGE,
+        access: Access::READ_WRITE,
+    };
+    space.apply(&code, [taken, dropped, other]).unwrap();
+    assert_eq!(code.0.borrow()[&there], (next, Access::READ_WRITE));
+    code.write(there, 9);
+    // As it was before, for what follows.
+    let back = [
+        Change::Unmap {
+            guest: there,
+            pages: 1,
+        },
+        own(there, 1, 3, Access::READ),
+    ];
+    space.apply(&code, back).unwrap();
+    assert_eq!(code.read(there), 0, "the page went back to the host");
+
     // It goes, and the page comes anew.
     let gone = [
         Change::Unmap {
@@ -458,6 +566,62 @@ fn nfr4_a_page_that_the_kernels_code_attached_is_the_processs_as_any_other() {
     assert_eq!(code.read(there), 0);
     // There is no room to speak of where the page is not.
     space.apply(&code, [whole(AT + 4 * PAGE, 1)]).unwrap();
+}
+
+/// The kernel's code takes a page away and gives it back in one go. No thread knows the way to it any more by the
+/// time its memory goes.
+#[test]
+fn x_fr33_a_page_that_goes_at_once_keeps_its_memory_until_it_is_forgotten() {
+    /// Whether something was taken away since the threads forgot last.
+    struct Known<'a>(&'a Pages, Cell<bool>, Cell<u32>);
+    impl Attach for Known<'_> {
+        type Error = Error;
+        unsafe fn attach(&self, to: u64, of: Memory, at: u64, len: u64, how: Access) -> Result<()> {
+            // SAFETY: the caller's contract.
+            unsafe { self.0.attach(to, of, at, len, how) }
+        }
+        fn detach(&self, guest: u64, len: u64) -> Result<()> {
+            self.1.set(true);
+            self.0.detach(guest, len)
+        }
+        fn settle(&self) -> Result<()> {
+            self.1.set(false);
+            self.0.settle()
+        }
+        fn release(&self, memory: Memory) -> Result<()> {
+            self.0.release(memory)
+        }
+        fn host<T>(&self, step: Step, work: impl FnOnce() -> T) -> T {
+            if matches!(step, Step::Drop) {
+                assert!(!self.1.get(), "a thread may still know the way");
+                self.2.set(self.2.get() + 1);
+            }
+            work()
+        }
+    }
+    let (_pool, mut space, code) = space();
+    let code = Known(&code, Cell::default(), Cell::default());
+    space
+        .apply(&code, [own(AT, 2, 1, Access::READ_WRITE)])
+        .unwrap();
+    code.0.write(AT, 7);
+    let gone = [
+        Change::Unmap {
+            guest: AT,
+            pages: 2,
+        },
+        Change::Drop {
+            pages: 2,
+            at: PAGE,
+            own: PAGE,
+        },
+    ];
+    space.apply(&code, gone).unwrap();
+    assert_eq!(code.2.get(), 1, "both pages go together");
+    space
+        .apply(&code, [own(AT, 1, 1, Access::READ_WRITE)])
+        .unwrap();
+    assert_eq!(code.0.read(AT), 0, "the page comes back as zeros");
 }
 
 /// A compartment that counts how often the host is asked to have pages of the process's own be there.
@@ -517,7 +681,7 @@ fn nfr4_a_copy_is_not_asked_for_again_as_it_is_mapped() {
     assert_eq!(code.read(AT + 8 * PAGE + 3), 7);
     // Another page is mapped first, and the copy after that.
     space
-        .apply(&asks, [copy(21), maps(9, 22), maps(10, 21)])
+        .apply(&asks, [copy(21), maps(9, 24), maps(10, 21)])
         .unwrap();
     assert_eq!(asks.1.take(), 4);
     assert_eq!(code.read(AT + 10 * PAGE + 3), 7);
@@ -530,6 +694,54 @@ fn nfr4_a_copy_is_not_asked_for_again_as_it_is_mapped() {
     space.apply(&asks, [copy(23), gone, maps(11, 23)]).unwrap();
     assert_eq!(asks.1.take(), 3);
     assert_eq!(code.read(AT + 11 * PAGE + 3), 0);
+}
+
+/// The host is asked once for pages that come one behind the other and lie side by side in its memory, wherever
+/// the program has them, and once for a page and the rest of its piece. Pages that go wait for the end, but for
+/// one whose place is used again.
+#[test]
+fn nfr4_the_host_is_asked_once_for_all_the_pages_that_come_together() {
+    let (_pool, mut space, code) = space();
+    let asks = Asks(&code, Cell::new(0));
+    let maps = |page: u64, at: u64| own(AT + page * PAGE, 1, at, Access::READ_WRITE);
+    space
+        .apply(&asks, [maps(9, 6), maps(3, 4), maps(20, 5), maps(1, 7)])
+        .unwrap();
+    assert_eq!(asks.1.take(), 1, "they lie side by side");
+    for (value, page) in (1..).zip([9, 3, 20, 1]) {
+        assert_eq!(code.read(AT + page * PAGE), 0);
+        code.write(AT + page * PAGE, value);
+    }
+    let whole = Change::Whole {
+        guest: AT + 30 * PAGE,
+        at: 16 * PAGE,
+        own: 16 * PAGE,
+        filled: false,
+    };
+    space.apply(&asks, [maps(30, 16), whole]).unwrap();
+    assert_eq!(asks.1.take(), 1, "the page and the rest of its piece");
+
+    let unmap = |page: u64| Change::Unmap {
+        guest: AT + page * PAGE,
+        pages: 1,
+    };
+    let drop = |at: u64| Change::Drop {
+        pages: 1,
+        at: at * PAGE,
+        own: at * PAGE,
+    };
+    let (told, gone) = (code.2.get(), code.3.get());
+    // The page at 9 and the one at 20 go, others come meanwhile, and then one where the last was.
+    let changes = [unmap(9), drop(6), maps(40, 40), unmap(20), drop(5)];
+    space.apply(&asks, changes).unwrap();
+    assert_eq!(code.3.get() - gone, 1, "they lie side by side");
+    assert_eq!(code.2.get() - told, 2);
+    space
+        .apply(&asks, [unmap(3), drop(4), maps(41, 41), maps(42, 4)])
+        .unwrap();
+    assert_eq!(code.3.get() - gone, 2);
+    assert_eq!(code.read(AT + 42 * PAGE), 0, "a new page");
+    assert_eq!(code.read(AT + PAGE), 4, "it stayed");
 }
 
 /// Another program comes before the process heard of what the kernel's code attached last: that goes with

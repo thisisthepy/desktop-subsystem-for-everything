@@ -385,16 +385,25 @@ void hosted_limits_end(void)
 		hosted_host->guest_alarm(current->thread.guest, task_tgid_nr(current), 0);
 }
 
-/* The record goes with the task, and a new task has none of its maker's, nor of its time. */
+/* What a task has beside its own record goes with it, and a new one has none of its maker's, nor of its time. */
 void arch_release_task_struct(struct task_struct *task)
 {
 	kfree(task->thread.limits);
+	hosted_debug_release(&task->thread);
 }
 
 int arch_dup_task_struct(struct task_struct *to, struct task_struct *from)
 {
+	/*
+	 * A guest at rest has some 800 threads. A record that is longer than a page takes two, so what few threads
+	 * need is not in it. Kernels that are made to be tested or measured keep more there.
+	 */
+	BUILD_BUG_ON(IS_ENABLED(CONFIG_ANDROID_BINDER_IPC) && !IS_ENABLED(CONFIG_LOCKDEP) &&
+		     !IS_ENABLED(CONFIG_HOSTED_TEST_SPENT) && !IS_ENABLED(CONFIG_HOSTED_TOUCHED) &&
+		     !IS_ENABLED(CONFIG_MEM_ALLOC_PROFILING) && sizeof(struct task_struct) > PAGE_SIZE);
 	*to = *from;
 	to->thread.limits = NULL;
+	hosted_debug_dup(&to->thread);
 	to->thread.away = HOSTED_HERE;
 	to->thread.absence = 0;
 	to->thread.counted[0] = 0;

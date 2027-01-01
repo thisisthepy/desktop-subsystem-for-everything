@@ -23,6 +23,7 @@
 //! - [`firmware`]: the services of the firmware that the kernel finds, and its map of memory.
 //! - [`drivers`]: which drivers are there before the kernel can read a disk.
 //! - [`disk`]: the disk that the guest starts from, and our driver of it.
+//! - [`screen`]: what the guest shows, and our driver of it.
 //! - [`handed`]: what the loader hands the kernel.
 //! - [`start`]: all of it, and running the kernel.
 
@@ -36,18 +37,23 @@ pub mod drivers;
 pub mod firmware;
 pub mod handed;
 pub mod hive;
+pub mod input;
+pub mod link;
 pub mod linked;
 pub mod logged;
 pub mod made;
 pub mod pe;
 pub mod processor;
 pub mod release;
+pub mod screen;
 pub mod settings;
 pub mod space;
 pub mod start;
 pub mod symbols;
 #[cfg(test)]
 mod testing;
+pub mod traced;
+pub mod unit;
 pub mod whole;
 pub mod zone;
 

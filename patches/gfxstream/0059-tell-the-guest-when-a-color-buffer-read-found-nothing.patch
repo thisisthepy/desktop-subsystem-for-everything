@@ -1,0 +1,130 @@
+Subject: Tell the guest when a ColorBuffer read found nothing to read
+
+A DMA read of a ColorBuffer answered 0 whatever the read did. FrameBuffer::readColorBuffer
+returned without a word when no ColorBuffer had the handle, and ColorBuffer::readToBytes threw
+away whether the Vulkan copy succeeded. The guest then took its staging memory, which nothing
+had written, for the drawing and copied it into the buffer a CPU reads: a screencap of zeros.
+
+readColorBuffer and readToBytes now say whether they read, readColorBuffer logs a handle it does
+not know, and rcReadColorBufferDMA answers -2 when nothing was read, so the guest can keep the
+buffer as it was and say so.
+
+Applies after 0058, on gfxstream d047a57228332d995d36600792fa9ccc26cf8ae6.
+---
+diff --git a/host/ColorBuffer.cpp b/host/ColorBuffer.cpp
+index 0ec2e5c..7c32907 100644
+--- a/host/ColorBuffer.cpp
++++ b/host/ColorBuffer.cpp
+@@ -166,23 +166,23 @@ void ColorBuffer::restore() {
+ #endif
+ }
+ 
+-void ColorBuffer::readToBytes(int x, int y, int width, int height, GLenum pixelsFormat,
++bool ColorBuffer::readToBytes(int x, int y, int width, int height, GLenum pixelsFormat,
+                               GLenum pixelsType, void* outPixels, uint64_t outPixelsSize) {
+     touch();
+ 
+ #if GFXSTREAM_ENABLE_HOST_GLES
+     if (mColorBufferGl) {
+         mColorBufferGl->readPixels(x, y, width, height, pixelsFormat, pixelsType, outPixels);
+-        return;
++        return true;
+     }
+ #endif
+ 
+     if (mColorBufferVk) {
+-        mColorBufferVk->readToBytes(x, y, width, height, outPixels, outPixelsSize);
+-        return;
++        return mColorBufferVk->readToBytes(x, y, width, height, outPixels, outPixelsSize);
+     }
+ 
+     GFXSTREAM_ABORT(FatalError(ABORT_REASON_OTHER)) << "No ColorBuffer impl?";
++    return false;
+ }
+ 
+ void ColorBuffer::readToBytesScaled(int pixelsWidth, int pixelsHeight, GLenum pixelsFormat,
+diff --git a/host/ColorBuffer.h b/host/ColorBuffer.h
+index 51edfe4..df46ca9 100644
+--- a/host/ColorBuffer.h
++++ b/host/ColorBuffer.h
+@@ -66,7 +66,8 @@ class ColorBuffer : public android::snapshot::LazySnapshotObj<ColorBuffer> {
+     GLenum getFormat() const { return mFormat; }
+     FrameworkFormat getFrameworkFormat() const { return mFrameworkFormat; }
+ 
+-    void readToBytes(int x, int y, int width, int height, GLenum pixelsFormat, GLenum pixelsType,
++    // False when nothing was read: |outPixels| then holds what it held before.
++    bool readToBytes(int x, int y, int width, int height, GLenum pixelsFormat, GLenum pixelsType,
+                      void* outPixels, uint64_t outPixelsSize);
+     void readToBytesScaled(int pixelsWidth, int pixelsHeight, GLenum pixelsFormat,
+                            GLenum pixelsType, int pixelsRotation, Rect rect, void* outPixels);
+diff --git a/host/FrameBuffer.cpp b/host/FrameBuffer.cpp
+index ef6d9b5..4d55496 100644
+--- a/host/FrameBuffer.cpp
++++ b/host/FrameBuffer.cpp
+@@ -1766,7 +1766,7 @@ void FrameBuffer::readBuffer(HandleType handle, uint64_t offset, uint64_t size,
+     buffer->readToBytes(offset, size, bytes);
+ }
+ 
+-void FrameBuffer::readColorBuffer(HandleType p_colorbuffer, int x, int y, int width, int height,
++bool FrameBuffer::readColorBuffer(HandleType p_colorbuffer, int x, int y, int width, int height,
+                                   GLenum format, GLenum type, void* outPixels, uint64_t outPixelsSize) {
+     GFXSTREAM_TRACE_EVENT(GFXSTREAM_TRACE_DEFAULT_CATEGORY, "FrameBuffer::readColorBuffer()",
+                           "ColorBuffer", p_colorbuffer);
+@@ -1775,11 +1775,15 @@ void FrameBuffer::readColorBuffer(HandleType p_colorbuffer, int x, int y, int wi
+ 
+     ColorBufferPtr colorBuffer = findColorBuffer(p_colorbuffer);
+     if (!colorBuffer) {
+-        // bad colorbuffer handle
+-        return;
++        // A guest that reads a ColorBuffer no process has open any more would otherwise take
++        // its own untouched memory for the drawing.
++        ERR("ColorBuffer:%d is not known to the renderer (no guest process has it open); "
++            "nothing is read back",
++            p_colorbuffer);
++        return false;
+     }
+ 
+-    colorBuffer->readToBytes(x, y, width, height, format, type, outPixels, outPixelsSize);
++    return colorBuffer->readToBytes(x, y, width, height, format, type, outPixels, outPixelsSize);
+ }
+ 
+ void FrameBuffer::readColorBufferYUV(HandleType p_colorbuffer, int x, int y, int width, int height,
+diff --git a/host/FrameBuffer.h b/host/FrameBuffer.h
+index 7760b2c..efa0765 100644
+--- a/host/FrameBuffer.h
++++ b/host/FrameBuffer.h
+@@ -309,11 +309,13 @@ class FrameBuffer : public android::base::EventNotificationSupport<FrameBufferCh
+     // |pixels| is the address of a caller-provided buffer that will be filled
+     // with the pixel data.
+     // |outPixelsSize| is the size of buffer
+-    void readColorBuffer(HandleType p_colorbuffer, int x, int y, int width, int height,
++    // False when nothing was read (no such ColorBuffer, or its read failed): |pixels| then
++    // holds what it held before.
++    bool readColorBuffer(HandleType p_colorbuffer, int x, int y, int width, int height,
+                          GLenum format, GLenum type, void* pixels, uint64_t outPixelsSize);
+ 
+     // Old, unsafe version for backwards compatibility
+-    void readColorBuffer(HandleType p_colorbuffer, int x, int y, int width, int height,
++    bool readColorBuffer(HandleType p_colorbuffer, int x, int y, int width, int height,
+                          GLenum format, GLenum type, void* pixels) {
+         return readColorBuffer(p_colorbuffer, x, y, width, height, format, type, pixels,
+                                std::numeric_limits<uint64_t>::max());
+diff --git a/host/RenderControl.cpp b/host/RenderControl.cpp
+index 997af91..3294d9c 100644
+--- a/host/RenderControl.cpp
++++ b/host/RenderControl.cpp
+@@ -1650,8 +1650,12 @@ static int rcReadColorBufferDMA(uint32_t colorBuffer,
+         return -1;
+     }
+ 
+-    fb->readColorBuffer(colorBuffer, x, y, width, height, format, type, pixels, pixels_size);
+-    return 0;
++    // Not 0 when nothing was read: the pixels then hold whatever the guest's staging memory
++    // held, and a guest that took them for the drawing would show an empty picture.
++    return fb->readColorBuffer(colorBuffer, x, y, width, height, format, type, pixels,
++                               pixels_size)
++               ? 0
++               : -2;
+ }
+ 
+ static int rcGetFBDisplayConfigsCount() {

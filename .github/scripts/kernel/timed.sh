@@ -8,6 +8,9 @@
 # among the arguments, and what the host's network has: whose each port is, also those of the
 # addresses in the file PEER_ADDRESS names, and how many packets said that nobody was there.
 #
+# With STANDS_STILL, the name of a file, that is done as soon as the command makes this file, which says that it
+# waits for a kernel that stands still. With DUMPS, a folder, the memory of the kernel's process is kept there too.
+#
 # Then for each thread of the host's processes: its registers, the memory the code it runs is in
 # (its "AllocationBase" is where the kernel starts, if it is the kernel's code), its calls as far as
 # Windows knows them, and what is on its stack, where the kernel's own calls are.
@@ -30,6 +33,10 @@ for ((i = 0; i < seconds * 5; i++)); do
     wait "$child"
     exit $?
   fi
+  if [ -n "${STANDS_STILL:-}" ] && [ -f "$STANDS_STILL" ]; then
+    seconds="$((i / 5)) seconds, and it says that the kernel stands still"
+    break
+  fi
   sleep 0.2
 done
 
@@ -41,7 +48,8 @@ numbers() {
   done | tr -d '"\r' | cut -d, -f2 | grep -x '[0-9]*' || true
 }
 others=$(numbers dsx-process-kernel.exe dsl-kernel.exe)
-echo "still running after $seconds seconds"
+case $seconds in *still) ;; *) seconds="$seconds seconds" ;; esac
+echo "still running after $seconds"
 here=$(cd "$(dirname "$0")" && pwd)
 # Where the programs are, their symbols are too.
 symbols="srv*"
@@ -78,7 +86,18 @@ for process in $(printf '%s\n' "$of" "$others" | sort -u); do
   printf '%s\nq\n' "~*e .echo == thread; r; !vprot @$pc; k 20; dps @$sp L100; .echo" \
     | MSYS_NO_PATHCONV=1 timeout 120 "$debugger" -y "$symbols" -pv -p "$process" 2>&1 || true
 done
+if [ -n "${DUMPS:-}" ]; then
+  mkdir -p "$DUMPS"
+  for process in $others; do
+    printf '%s\nq\n' ".dump /ma /o $(cygpath -w "$DUMPS")\\kernel-$process.dmp" \
+      | MSYS_NO_PATHCONV=1 timeout 300 "$debugger" -pv -p "$process" > /dev/null 2>&1 || true
+  done
+  ls -l "$DUMPS"
+fi
+# There may be a hundred of them.
+looks_until=$((SECONDS + 300))
 for process in $(numbers dsx-process-host.exe dsl-process.exe); do
+  [ "$SECONDS" -lt "$looks_until" ] || { echo "== the others are left out"; break; }
   echo "== the calls of the threads of the guest's process $process"
   printf '%s\nq\n' '~*k 20' \
     | MSYS_NO_PATHCONV=1 timeout 60 "$debugger" -y "$symbols" -pv -p "$process" 2>&1 | head -n 1000 || true

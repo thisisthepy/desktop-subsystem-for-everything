@@ -22,6 +22,7 @@ use dsx_transport::host_link;
 use crate::apps::{data_folders, entries, program, MAX_ENTRY};
 use crate::exec::{commands, Target};
 use crate::root::Root;
+use crate::session::prepare::prepare;
 use crate::tree::Tree;
 use crate::units::PROGRAM;
 use crate::user::{self, User};
@@ -44,6 +45,15 @@ pub fn main() -> Result<(), String> {
         Some(Body::OpenApp(asked)) => {
             let request = asked.request;
             let error = open(&asked).err().unwrap_or_default();
+            let opened = encode(Body::Opened(Opened { request, error }));
+            (connection.send(&opened, None)).map_err(|error| error.to_string())
+        }
+        Some(Body::UseDefaultUser(asked)) => {
+            let request = asked.request;
+            let users = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+            let user = user::or_root(&users, &asked.user);
+            let error = prepare(&user, true).err();
+            let error = error.map(|why| why.to_string()).unwrap_or_default();
             let opened = encode(Body::Opened(Opened { request, error }));
             (connection.send(&opened, None)).map_err(|error| error.to_string())
         }
@@ -81,6 +91,10 @@ fn open(asked: &OpenApp) -> Result<(), String> {
         commands(&text, &path, &asked.action, &targets, &language)?
     };
     let folder = value(&text, "Path").filter(|path| Path::new(path).is_dir());
+    if let Err(why) = prepare(&user, true) {
+        // The app may have no windows, or need none.
+        eprintln!("dsl-integration: {} has no displays: {why}", user.name);
+    }
     for mut line in lines {
         line[0] = program(&tree, &line[0]).ok_or_else(|| format!("{} is not there", line[0]))?;
         if value(&text, "Terminal").is_some_and(|value| value == "true") {

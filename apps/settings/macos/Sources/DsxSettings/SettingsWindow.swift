@@ -2,45 +2,30 @@ import AppKit
 import DsxSettingsCore
 import SwiftUI
 
-/// The installed systems beside the page of the chosen one.
+/// The installed systems, and the settings of the one that is open.
 struct SettingsWindow: View {
     @EnvironmentObject private var model: SettingsModel
-    @State private var chosen: Item.ID?
+    @State private var opened: Item.ID?
+    @State private var guide: SetupGuide?
 
-    private var shown: Item? { model.item(chosen) ?? model.items.first }
+    private var shown: Item? { model.item(opened) }
 
     var body: some View {
-        NavigationSplitView {
-            List(selection: Binding(get: { shown?.id }, set: { chosen = $0 })) {
-                Section(model.texts["List_Title"]) {
-                    ForEach(model.items) { item in
-                        ItemRow(item: item).tag(item.id)
-                    }
-                }
-            }
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                VStack(alignment: .leading, spacing: 12) {
-                    ForEach(model.updates, id: \.kind) { UpdateRow(update: $0) }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(12)
-            }
-            .navigationSplitViewColumnWidth(min: 200, ideal: 240)
-        } detail: {
-            VStack(spacing: 0) {
-                if let notice = model.notice { Banner(text: notice) }
-                if let refused = model.refused { Banner(text: refused) }
-                if let item = shown {
-                    InstancePage(item: item).id(item.id)
-                } else {
-                    Form {
-                        if model.known { NoSystem() }
-                    }
-                    .formStyle(.grouped)
-                }
+        VStack(spacing: 0) {
+            if let notice = model.notice { Banner(text: notice) }
+            if let refused = model.refused { Banner(text: refused) }
+            if let item = shown {
+                InstanceWindow(item: item, back: { opened = nil }, show: { guide = $0 })
+                    // Nothing of the one before stays.
+                    .id(item.id)
+            } else {
+                SystemsPage(open: open, show: { guide = $0 })
             }
         }
+        .sheet(item: $guide) { GuideSheet(guide: $0) }
         .onAppear { model.follow() }
+        // Whoever has no system yet is shown what there is, once. The first settings of DSX open here.
+        .onChange(of: model.isEmpty) { if $0, guide == nil { guide = model.firstGuide() } }
         // Nothing is followed for a window in the Dock. A program that ended, as an update ends
         // it, is started again when the user comes back to the app.
         .onReceive(told(NSWindow.didMiniaturizeNotification)) { _ in model.rest() }
@@ -50,29 +35,134 @@ struct SettingsWindow: View {
         }
     }
 
+    /// Opens the settings of a system, and its first settings with them the first time.
+    private func open(_ item: Item) {
+        opened = item.id
+        guide = model.firstGuide(of: item)
+    }
+
     private func told(_ name: Notification.Name) -> NotificationCenter.Publisher {
         NotificationCenter.default.publisher(for: name)
+    }
+}
+
+/// Every installed system, each with how it is, and below them what can be installed.
+private struct SystemsPage: View {
+    @EnvironmentObject private var model: SettingsModel
+    let open: (Item) -> Void
+    let show: (SetupGuide?) -> Void
+
+    var body: some View {
+        let texts = model.texts
+        Form {
+            Section(texts["List_Title"]) {
+                if model.isEmpty { Words(texts["List_Empty"]).foregroundStyle(.secondary) }
+                ForEach(model.items) { ItemRow(item: $0, open: open) }
+                ForEach(model.coming) { ComingRow(installation: $0) }
+            }
+            Section(texts["List_Install"]) {
+                HStack {
+                    RowLabel(title: "DSL", detail: texts["About_dsl"])
+                    Spacer()
+                    Button(texts["Install"]) { show(model.newSystem()) }
+                        .disabled(!model.canInstall)
+                        .accessibilityLabel(texts.fill("Item_Name", texts["Install"], "DSL"))
+                }
+                // There is an installer of neither for macOS, so there is nothing to press.
+                ForEach(KernelKind.all, id: \.tag) { kind in
+                    RowLabel(title: kind.name, detail: texts["About_\(kind.tag)"] + "\n" + texts["Kernel_None"])
+                }
+                LinkRow(title: texts["Guide_Again"], detail: texts["Guide_AgainDsx"]) { show(model.guideAgain()) }
+            }
+            Section(texts["Page_Updates"]) {
+                ForEach(model.updates, id: \.kind) { UpdateRow(update: $0) }
+            }
+        }
+        .formStyle(.grouped)
+        .navigationTitle(texts["App_Title"])
     }
 }
 
 private struct ItemRow: View {
     @EnvironmentObject private var model: SettingsModel
     let item: Item
+    let open: (Item) -> Void
+    @State private var asks = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(item.instance.name)
-            Text(item.instance.stateText(model.texts))
-                .font(.callout)
-                .foregroundStyle(.secondary)
+        let texts = model.texts
+        let instance = item.instance
+        let kind = texts["Kind_\(item.kind.tag)"]
+        let state = model.removed.contains(item.id) ? texts["Removing"] : instance.stateText(texts)
+        HStack {
+            Button {
+                open(item)
+            } label: {
+                HStack {
+                    RowLabel(title: instance.name, detail: instance.problem.isEmpty ? kind : kind + "\n" + instance.problem)
+                    Spacer()
+                    Text(state).foregroundStyle(.secondary)
+                    Image(systemName: "chevron.right").foregroundStyle(.tertiary).accessibilityHidden(true)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(texts.fill("Item_Name", instance.name, state))
+            .accessibilityHint(kind)
+            Button {
+                asks = true
+            } label: {
+                Image(systemName: "trash")
+            }
+            .buttonStyle(.borderless)
+            .disabled(model.busy.contains(item.id))
+            .help(texts["Remove"])
+            .accessibilityLabel(texts.fill("Item_Name", texts["Remove"], instance.name))
         }
-        .padding(.vertical, 2)
-        .accessibilityElement(children: .combine)
+        .alert(texts.fill("Remove_Title", instance.name), isPresented: $asks) {
+            Button(texts["Remove_Do"], role: .destructive) { Task { await model.remove(item) } }
+            Button(texts["Cancel"], role: .cancel) {}
+        } message: {
+            Text(texts["Remove_Text"])
+        }
+    }
+}
+
+/// A system that is being installed, or was not.
+private struct ComingRow: View {
+    @EnvironmentObject private var model: SettingsModel
+    @ObservedObject var installation: Installation
+
+    var body: some View {
+        let texts = model.texts
+        let name = installation.offered.name
+        HStack {
+            VStack(alignment: .leading, spacing: 4) {
+                RowLabel(title: name, detail: installation.text)
+                if installation.isInstalling {
+                    ProgressView(value: installation.progress)
+                        .progressViewStyle(.linear)
+                        .accessibilityLabel(name)
+                    Words(texts["Install_Closing"]).font(.callout).foregroundStyle(.secondary)
+                }
+            }
+            Spacer()
+            if installation.isInstalling {
+                Button(texts["Cancel"]) { installation.cancel() }
+                    .disabled(!installation.canCancel)
+                    .accessibilityLabel(texts.fill("Item_Name", texts["Cancel"], name))
+            } else if installation.hasFailed {
+                Button(texts["Guide_Retry"]) { Task { await model.installAgain(installation) } }
+                    .accessibilityLabel(texts.fill("Item_Name", texts["Guide_Retry"], name))
+                Button(texts["Close"]) { model.forget(installation) }
+                    .accessibilityLabel(texts.fill("Item_Name", texts["Close"], name))
+            }
+        }
     }
 }
 
 /// A subsystem's version, and the button that updates it.
-private struct UpdateRow: View {
+struct UpdateRow: View {
     @EnvironmentObject private var model: SettingsModel
     let update: Update
 
@@ -80,9 +170,9 @@ private struct UpdateRow: View {
         let texts = model.texts
         let text = update.text(texts)
         let button = update.button(texts)
-        VStack(alignment: .leading, spacing: 4) {
-            Text(verbatim: update.title)
-            if !text.isEmpty { Words(text).font(.callout).foregroundStyle(.secondary) }
+        HStack {
+            RowLabel(title: update.title, detail: text)
+            Spacer()
             Button(button) { Task { await model.update(update.kind) } }
                 .disabled(update.isBusy)
                 .accessibilityLabel(texts.fill("Item_Name", button, update.title))
@@ -92,14 +182,37 @@ private struct UpdateRow: View {
     }
 }
 
-private struct NoSystem: View {
-    @EnvironmentObject private var model: SettingsModel
+/// A row's title with the line that explains it below, as System Settings shows them.
+struct RowLabel: View {
+    let title: String
+    var detail = ""
 
     var body: some View {
-        Section {
-            Words(model.texts["List_Empty"])
-            Text(verbatim: "dsl install").font(.body.monospaced()).textSelection(.enabled)
+        VStack(alignment: .leading, spacing: 2) {
+            Text(verbatim: title)
+            if !detail.isEmpty { Words(detail).font(.callout).foregroundStyle(.secondary) }
         }
+    }
+}
+
+/// A row that opens something. VoiceOver reads it as a button with its title, and the line below as its hint.
+struct LinkRow: View {
+    let title: String
+    var detail = ""
+    let run: () -> Void
+
+    var body: some View {
+        Button(action: run) {
+            HStack {
+                RowLabel(title: title, detail: detail)
+                Spacer()
+                Image(systemName: "chevron.right").foregroundStyle(.tertiary).accessibilityHidden(true)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityHint(detail)
     }
 }
 
@@ -117,7 +230,7 @@ struct Words: View {
 }
 
 /// Something that went wrong. It takes no focus, so VoiceOver is told of it.
-private struct Banner: View {
+struct Banner: View {
     let text: String
 
     var body: some View {
@@ -137,7 +250,7 @@ private struct Banner: View {
 
 /// Has VoiceOver say something that took no focus.
 @MainActor
-private func say(_ words: String) {
+func say(_ words: String) {
     let element: NSResponder = NSApp.mainWindow ?? NSApp
     NSAccessibility.post(
         element: element, notification: .announcementRequested,

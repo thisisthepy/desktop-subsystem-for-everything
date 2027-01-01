@@ -804,7 +804,7 @@ fn run(mut setup: UiSetup, commands: Receiver<ToHost>, ready: Sender<Result<isiz
         let takes_drops = UI.with(|ui| {
             ui.borrow()
                 .as_ref()
-                .is_some_and(|ui| ui.setup.drops.is_some())
+                .is_some_and(|ui| ui.setup.drops.is_some() || drop_target::are_drags_heard())
         });
         if takes_drops {
             if let Err(why) = drop_target::prepare_thread() {
@@ -3954,6 +3954,8 @@ impl Ui {
             if let Err(why) = drop_target::register(hwnd as isize, task_id, Arc::clone(handler)) {
                 self.log(&why);
             }
+        } else if let Err(why) = drop_target::register_heard(hwnd as isize, task_id) {
+            self.log(&why);
         }
         // The window goes onto the monitor the window manager sized it for, before it takes
         // its size there and before anything is shown.

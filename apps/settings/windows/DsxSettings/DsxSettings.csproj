@@ -29,7 +29,7 @@
     <!-- Every library is merged into the executable, so no binding redirect has anything to
          redirect. -->
     <AutoGenerateBindingRedirects>false</AutoGenerateBindingRedirects>
-    <ILRepackTargetsFile>$(MSBuildThisFileDirectory)..\MergeIntoExe.targets</ILRepackTargetsFile>
+    <ILRepackTargetsFile>$(MSBuildThisFileDirectory)..\..\..\..\dsx\settings\window.mingw\MergeIntoExe.targets</ILRepackTargetsFile>
   </PropertyGroup>
 
   <ItemGroup>
@@ -38,9 +38,12 @@
 
   <ItemGroup>
     <!-- WPF UI, built from its pinned source with the one change that lets it work merged. -->
-    <ProjectReference Include="..\WpfUi\Wpf.Ui.csproj" />
+    <ProjectReference Include="..\..\..\..\dsx\settings\window.mingw\WpfUi\Wpf.Ui.csproj" />
     <ProjectReference Include="..\DsxSettings.Core\DsxSettings.Core.csproj" />
   </ItemGroup>
+
+  <!-- The window, its look and its controls, which the settings apps of every subsystem share. -->
+  <Import Project="..\..\..\..\dsx\settings\window.mingw\Window.props" />
 
   <ItemGroup>
     <Resource Include="Assets\logo.png" />

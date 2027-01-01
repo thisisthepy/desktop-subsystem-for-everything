@@ -353,6 +353,12 @@ unsafe fn caption_font(dc: HDC, dpi: u32) -> HFONT {
     std::ptr::null_mut()
 }
 
+/// The processor draws the name. For any other kind of target Direct2D makes a Direct3D device, each
+/// time the name or its room changes: the GPU's driver is loaded in every app window's program then, and
+/// stays there.
+const TITLE_DRAWN_BY: windows::Win32::Graphics::Direct2D::D2D1_RENDER_TARGET_TYPE =
+    windows::Win32::Graphics::Direct2D::D2D1_RENDER_TARGET_TYPE_SOFTWARE;
+
 /// Draws `text` white on transparent into the bitmap selected into `dc` (`size` pixels),
 /// in the first of [`TITLE_FACES`] installed, `px` pixels to the em, vertically centred and
 /// cut with an ellipsis: DirectWrite lays it out and Direct2D draws it with grayscale
@@ -373,8 +379,8 @@ unsafe fn smooth_title(dc: HDC, text: &[u16], size: (u32, u32), px: u32) -> bool
     use windows::Win32::Graphics::Direct2D::{
         D2D1CreateFactory, ID2D1Factory, D2D1_DRAW_TEXT_OPTIONS_NONE,
         D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
-        D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
-        D2D1_RENDER_TARGET_USAGE_NONE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+        D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_USAGE_NONE,
+        D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
     };
     use windows::Win32::Graphics::DirectWrite::{
         DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, DWRITE_FACTORY_TYPE_SHARED,
@@ -429,7 +435,7 @@ unsafe fn smooth_title(dc: HDC, text: &[u16], size: (u32, u32), px: u32) -> bool
         let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
         // 96 DPI: one unit is one of the bitmap's pixels, which are already the monitor's.
         let properties = D2D1_RENDER_TARGET_PROPERTIES {
-            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            r#type: TITLE_DRAWN_BY,
             pixelFormat: D2D1_PIXEL_FORMAT {
                 format: DXGI_FORMAT_B8G8R8A8_UNORM,
                 alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
@@ -1919,6 +1925,14 @@ mod tests {
         assert_eq!(reported[1].app_drawn_height, reported[0].app_drawn_height);
         // SAFETY: as above.
         assert!(unsafe { caption.layout(none) }.icon_cell().is_none());
+    }
+
+    /// Whether the GPU's driver is in the process shows only on a computer with one, where
+    /// `examples/device_memory.rs` measures it, with how little the pictures differ.
+    #[test]
+    fn nfr1_the_apps_name_is_drawn_without_a_direct3d_device() {
+        use windows::Win32::Graphics::Direct2D::D2D1_RENDER_TARGET_TYPE_SOFTWARE;
+        assert_eq!(TITLE_DRAWN_BY, D2D1_RENDER_TARGET_TYPE_SOFTWARE);
     }
 
     #[test]

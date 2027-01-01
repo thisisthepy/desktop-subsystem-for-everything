@@ -5,19 +5,21 @@
 //! and their windows are told to the new one from the start. There is a link only while there are
 //! apps, so that the host runs nothing for the windows of a distribution that has none.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use dsl_windows_protocol::types::envelope::Body;
-use dsl_windows_protocol::{decode, guest_connect, local_hello, send_on, LINK};
+use dsl_base_protocol::{GRAPHICS_PROCESS_LINK, GRAPHICS_WINDOWS_LINK, WINDOWS_LINK};
+use dsx_guest_windows::types::envelope::Body;
+use dsx_guest_windows::{decode, guest_connect, local_hello, send_on};
 use dsx_transport::stream::{shut_down_both_ways, FramedConnection, StreamSocket};
 use dsx_transport::{Connection, FrameSender};
 use smithay::reexports::calloop::channel::Sender;
 
+use super::devices::held;
 use crate::gfx::Renderer;
 
 /// How the guest's kernel gives the socket of a program of the host: `_IO('H', 0xd0)` on its
@@ -34,10 +36,7 @@ const LAST_RETRY: Duration = Duration::from_secs(8);
 
 /// A connected socket of the host's program `name`.
 pub fn dial(name: &str) -> io::Result<OwnedFd> {
-    let device = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(format!("/dev/host-{name}"))?;
+    let device = held(name)?;
     loop {
         // SAFETY: the request takes no argument and returns a new descriptor or an error.
         let fd = unsafe { libc::ioctl(device.as_raw_fd(), CONNECT as _) };
@@ -196,6 +195,12 @@ impl Link {
         drop((self.0 .1).wait_timeout_while(wish, time, |wish| wish.wanted));
     }
 
+    /// Waits until no link is wanted.
+    fn wait_for_the_last_app(&self) {
+        let wish = self.wish();
+        drop((self.0 .1).wait_while(wish, |wish| wish.wanted));
+    }
+
     /// Has `socket` be the one that ends when no link is wanted. False when none is already.
     fn is_up(&self, socket: &Arc<UnixStream>) -> bool {
         let mut wish = self.wish();
@@ -241,19 +246,45 @@ impl Host {
     }
 }
 
-fn connect(link: &Link, distribution: &str) -> Result<(FramedConnection<Socket>, Host), String> {
-    let stream = UnixStream::from(dial(LINK).map_err(|e| e.to_string())?);
-    let socket = Arc::new(stream.try_clone().map_err(|e| e.to_string())?);
+/// Why there is no window manager.
+#[derive(Debug, PartialEq, Eq)]
+enum Unreached {
+    /// None listens, or none answers, which another try may change.
+    NotYet(String),
+    /// No try will change it.
+    Never(String),
+}
+
+impl From<io::Error> for Unreached {
+    fn from(why: io::Error) -> Unreached {
+        use io::ErrorKind::{ConnectionRefused, NotFound, PermissionDenied, Unsupported};
+        match why.kind() {
+            ConnectionRefused => {
+                Unreached::NotYet(format!("no window manager on the host yet: {why}"))
+            }
+            PermissionDenied => Unreached::Never(format!(
+                "this program may not reach the host's window manager: {why}"
+            )),
+            NotFound | Unsupported => Unreached::Never(format!("the host shows no windows: {why}")),
+            _ => Unreached::NotYet(format!("the host's window manager is not reached: {why}")),
+        }
+    }
+}
+
+fn connect(link: &Link, distribution: &str) -> Result<(FramedConnection<Socket>, Host), Unreached> {
+    let stream = UnixStream::from(dial(WINDOWS_LINK)?);
+    let socket = Arc::new(stream.try_clone()?);
+    let not_yet = |why: String| Unreached::NotYet(why);
     if !link.is_up(&socket) {
-        return Err("the last app is gone".to_owned());
+        return Err(not_yet("the last app is gone".to_owned()));
     }
     let mut connection = FramedConnection::new(Socket(stream));
     let build = concat!("dsl-compositor ", env!("CARGO_PKG_VERSION"));
     guest_connect(&mut connection, &local_hello(build, distribution), ANSWER)
-        .map_err(|e| e.to_string())?;
+        .map_err(|why| not_yet(format!("the host's window manager does not answer: {why}")))?;
     let sender = connection
         .try_clone_sender()
-        .ok_or("the window connection cannot be shared")?;
+        .ok_or_else(|| not_yet("the window connection cannot be shared".to_owned()))?;
     let sender = Arc::new(Mutex::new(sender));
     Ok((connection, Host { sender, socket }))
 }
@@ -275,12 +306,20 @@ pub fn start(distribution: String, events: Sender<LinkEvent>) -> io::Result<Link
                     Ok(connected) => connected,
                     Err(_) if !link.wish().wanted => continue,
                     Err(why) => {
+                        let (why, is_final) = match why {
+                            Unreached::NotYet(why) => (why, false),
+                            Unreached::Never(why) => (why, true),
+                        };
                         if why != said {
-                            eprintln!("dsl-compositor: no window manager on the host yet: {why}");
+                            eprintln!("dsl-compositor: {why}");
                             said = why;
                         }
                         if events.send(LinkEvent::Nobody).is_err() {
                             return;
+                        }
+                        if is_final {
+                            link.wait_for_the_last_app();
+                            continue;
                         }
                         link.pause(wait);
                         wait = (wait * 2).min(LAST_RETRY);
@@ -321,8 +360,8 @@ pub struct Graphics {
 
 impl Graphics {
     pub fn open() -> io::Result<Graphics> {
-        let mut process = File::from(dial("graphics-process")?);
-        let stream = File::from(dial("graphics")?);
+        let mut process = File::from(dial(GRAPHICS_PROCESS_LINK)?);
+        let stream = File::from(dial(GRAPHICS_WINDOWS_LINK)?);
         let renderer = Renderer::open(&mut process, stream)?;
         Ok(Graphics {
             renderer,
@@ -353,6 +392,27 @@ mod tests {
         assert_eq!(hosts.read(&mut [0]).unwrap(), 0);
         // Nobody waits out a retry for an app that is gone.
         link.pause(Duration::from_secs(3600));
+    }
+
+    #[test]
+    fn l_fr4_a_window_manager_that_is_refused_is_not_one_that_does_not_run_yet() {
+        let of = |kind: io::ErrorKind| Unreached::from(io::Error::from(kind));
+        let not_yet = of(io::ErrorKind::ConnectionRefused);
+        assert!(matches!(&not_yet, Unreached::NotYet(why) if why.contains("yet")));
+        let refused = of(io::ErrorKind::PermissionDenied);
+        assert!(matches!(&refused, Unreached::Never(why) if !why.contains("yet")));
+        assert!(matches!(of(io::ErrorKind::NotFound), Unreached::Never(_)));
+        assert!(matches!(of(io::ErrorKind::TimedOut), Unreached::NotYet(_)));
+    }
+
+    #[test]
+    fn l_fr4_who_is_refused_waits_for_the_last_app_and_not_for_another_try() {
+        let link = Link::default();
+        link.want(true);
+        let waits = link.clone();
+        let thread = std::thread::spawn(move || waits.wait_for_the_last_app());
+        link.want(false);
+        thread.join().unwrap();
     }
 
     #[test]

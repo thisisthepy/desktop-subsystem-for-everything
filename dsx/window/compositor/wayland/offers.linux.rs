@@ -11,8 +11,10 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
+
+use dsx_files::folder_stream::Unpacker;
 
 use wayland_client::protocol::{
     wl_data_device,
@@ -34,6 +36,7 @@ use super::data::{pipe, OfferTypes};
 use super::dropped_files::{paths, URI_LIST};
 use super::looks::Picture;
 use super::{desktop_names, drag_files, task_of, Event, State, Wake};
+pub use crate::drag::DropAction;
 use crate::program_names::names;
 use crate::window_words::PointerImage;
 
@@ -46,17 +49,6 @@ pub enum OfferKind {
     /// What the user selected last, which the middle button pastes.
     Primary,
     Drag,
-}
-
-/// What a drop does, or did.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum DropAction {
-    #[default]
-    None,
-    Copy,
-    Move,
-    /// The app asks its user.
-    Ask,
 }
 
 /// What a subsystem hears of the desktop's offers.
@@ -98,13 +90,23 @@ pub enum OfferPart {
 /// something else.
 pub type OfferReader = dyn Fn(OfferPart) -> Option<Box<dyn Read + Send>> + Send + Sync;
 
+/// A file an app of a guest offers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestFile {
+    pub name: String,
+    /// Where it is on the host, when it is one of the host's own. Any other is copied.
+    pub at: Option<PathBuf>,
+    /// It is a folder, whose content is read as a stream ([`dsx_files::folder_stream`]).
+    pub is_folder: bool,
+}
+
 /// What an app of a guest offers.
 pub struct GuestOffer {
     /// Its number, never that of another offer of this process.
     pub number: u32,
     pub formats: Vec<String>,
-    /// The names of the files, for an offer with a list of them.
-    pub files: Vec<String>,
+    /// The files, for an offer with a list of them.
+    pub files: Vec<GuestFile>,
     /// What shows beside the pointer while it is dragged.
     pub icon: Option<PointerImage>,
     pub read: Box<OfferReader>,
@@ -234,16 +236,29 @@ fn formats_of(offer: Option<&OfferTypes>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Copies the files a guest gives to the host. All of them, or none.
-fn bring(given: &Given) -> io::Result<Vec<PathBuf>> {
-    let root = drag_files::drags_root(desktop_names().namespace);
-    let folder = drag_files::drag_folder(&root, given.offer.number)?;
-    let copied = (given.offer.files.iter().enumerate())
-        .map(|(at, name)| {
-            let mut reader = (given.offer.read)(OfferPart::File(at as u32))
+/// Where the files a guest gives are on the host. One that is the host's own is where it is, and any
+/// other is copied to `root` first. All of them, or none.
+fn bring(offer: &GuestOffer, root: &Path) -> io::Result<Vec<PathBuf>> {
+    let own: Option<Vec<PathBuf>> = offer.files.iter().map(|file| file.at.clone()).collect();
+    if let Some(own) = own {
+        return Ok(own);
+    }
+    let folder = drag_files::drag_folder(root, offer.number)?;
+    let copied = (offer.files.iter().enumerate())
+        .map(|(at, file)| {
+            if let Some(own) = &file.at {
+                return Ok(own.clone());
+            }
+            let mut reader = (offer.read)(OfferPart::File(at as u32))
                 .ok_or_else(|| io::Error::other("it is not offered any more"))?;
-            let place = drag_files::unique_path(&folder, &drag_files::file_name(name));
-            io::copy(&mut reader, &mut File::create(&place)?)?;
+            let place = drag_files::unique_path(&folder, &drag_files::file_name(&file.name));
+            if file.is_folder {
+                let mut into = Unpacker::new(&place)?;
+                io::copy(&mut reader, &mut into)?;
+                into.finish()?;
+            } else {
+                io::copy(&mut reader, &mut File::create(&place)?)?;
+            }
             Ok(place)
         })
         .collect::<io::Result<Vec<PathBuf>>>();
@@ -267,7 +282,8 @@ impl Given {
         // A program asks more than once; the files are copied once.
         let mut copied = (self.files.lock()).unwrap_or_else(|broken| broken.into_inner());
         if copied.is_empty() || copied.iter().any(|file| !file.exists()) {
-            match bring(self) {
+            let root = drag_files::drags_root(desktop_names().namespace);
+            match bring(&self.offer, &root) {
                 Ok(files) => *copied = files,
                 Err(error) => {
                     names().log(&format!("an app's files do not come: {error}"));
@@ -831,7 +847,6 @@ mod tests {
     /// What a program reads that pastes `format` of an offer whose parts `read` gives.
     fn pasted(
         format: &str,
-        files: &[&str],
         read: impl Fn(OfferPart) -> Option<Box<dyn Read + Send>> + Send + Sync + 'static,
     ) -> String {
         let given = Given {
@@ -839,7 +854,7 @@ mod tests {
             offer: GuestOffer {
                 number: std::process::id(),
                 formats: vec![format.to_owned()],
-                files: files.iter().map(|name| name.to_string()).collect(),
+                files: Vec::new(),
                 icon: None,
                 read: Box::new(read),
             },
@@ -854,13 +869,56 @@ mod tests {
 
     #[test]
     fn lfr5_any_format_of_an_app_is_pasted_as_the_app_gives_it() {
-        let html = pasted("text/html", &[], |part| {
+        let html = pasted("text/html", |part| {
             assert_eq!(part, OfferPart::Format("text/html".to_owned()));
             Some(Box::new(&b"<b>bold</b>"[..]))
         });
         assert_eq!(html, "<b>bold</b>");
         // The app offers something else by now.
-        assert_eq!(pasted("text/html", &[], |_| None), "");
+        assert_eq!(pasted("text/html", |_| None), "");
+    }
+
+    #[test]
+    fn l_fr5_a_file_of_the_hosts_is_named_where_it_is_and_any_other_is_copied() {
+        let root = std::env::temp_dir().join(format!("dsx-bring-{}", std::process::id()));
+        let from = root.join("from");
+        std::fs::create_dir_all(from.join("inside")).unwrap();
+        std::fs::write(from.join("inside/note"), "note").unwrap();
+        let file = |name: &str, at: Option<&str>, is_folder| GuestFile {
+            name: name.to_owned(),
+            at: at.map(PathBuf::from),
+            is_folder,
+        };
+        let folder = from.clone();
+        let mut offer = GuestOffer {
+            number: 3,
+            formats: vec![URI_LIST.to_owned()],
+            files: vec![file("a.txt", Some("/media/usb/a.txt"), false)],
+            icon: None,
+            read: Box::new(move |part| match part {
+                OfferPart::File(1) => Some(Box::new(&b"own"[..])),
+                OfferPart::File(2) => Some(Box::new(
+                    dsx_files::folder_stream::Packer::new(&folder).unwrap(),
+                )),
+                other => panic!("{other:?} was read"),
+            }),
+        };
+        let copies = root.join("copies");
+        let there = PathBuf::from("/media/usb/a.txt");
+        assert_eq!(
+            bring(&offer, &copies).unwrap(),
+            std::slice::from_ref(&there)
+        );
+        assert!(!copies.exists(), "nothing is copied");
+        offer.files.push(file("b.txt", None, false));
+        offer.files.push(file("folder", None, true));
+        let brought = bring(&offer, &copies).unwrap();
+        assert_eq!(brought[0], there);
+        assert_eq!(std::fs::read(&brought[1]).unwrap(), b"own");
+        assert_eq!(brought[2].file_name().unwrap(), "folder");
+        let note = std::fs::read(brought[2].join("inside/note"));
+        assert_eq!(note.unwrap(), b"note");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

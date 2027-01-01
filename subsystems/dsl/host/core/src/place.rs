@@ -16,8 +16,8 @@ use dsx_files::file_write::{replace_on_disk, sync_folder};
 
 use crate::distros::Installed;
 use crate::install::Host;
-use crate::lock::Lock;
 use crate::{choosing, layout, moving, wsl};
+use dsx_files::lock::Lock;
 
 /// Where a distribution is, and the other folder that has some of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -381,6 +381,9 @@ mod tests {
             Ok(u64::MAX)
         }
         fn say(&mut self, _: &str) {}
+        fn progress(&self) -> crate::fetch::Progress {
+            unreachable!("nothing is downloaded")
+        }
     }
 
     #[test]

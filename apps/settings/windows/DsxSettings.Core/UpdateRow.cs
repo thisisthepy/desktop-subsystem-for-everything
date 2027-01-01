@@ -18,6 +18,8 @@ public sealed class UpdateRow : Shown
     private string _failure = "";
     // Distributions run, which an update shuts down.
     private bool _runs;
+    // The program said that an update shuts something down, which may be another user's.
+    private bool _stops;
 
     public UpdateRow(Kind kind, ISubsystem program, ITextSource text)
     {
@@ -29,6 +31,8 @@ public sealed class UpdateRow : Shown
     /// <summary>The version is known.</summary>
     public bool IsKnown => _version.Length > 0;
 
+    public string Version => _version;
+
     /// <summary>"DSL 0.1.0".</summary>
     public string Title => _kind.Tag.ToUpperInvariant() + " " + _version;
 
@@ -36,7 +40,7 @@ public sealed class UpdateRow : Shown
     {
         Step.Checking => _text.Get("Update_Checking"),
         Step.Newest => _text.Get("Update_None"),
-        Step.Newer when _runs => Newer + "\n" + _text.Get("Update_Stops"),
+        Step.Newer when ShutsDown => Newer + "\n" + _text.Get("Update_Stops"),
         Step.Newer => Newer,
         Step.Updating => _text.Get("Update_Doing"),
         Step.Failed => _failure,
@@ -47,11 +51,13 @@ public sealed class UpdateRow : Shown
 
     /// <summary>What the button does. It says so when it shuts distributions down.</summary>
     public string Button => _text.Get(_step is Step.Newer or Step.Updating
-        ? _runs ? "Update_StopDo" : "Update_Do"
+        ? ShutsDown ? "Update_StopDo" : "Update_Do"
         : "Update_Check");
 
     public string ButtonName => AccessibleText.ItemName(_text, Button, Title);
     public bool CanPress => _step is not (Step.Checking or Step.Updating);
+
+    private bool ShutsDown => _runs || _stops;
 
     private string Newer => string.Format(CultureInfo.CurrentCulture, _text.Get("Update_New"), _newer);
 
@@ -77,7 +83,7 @@ public sealed class UpdateRow : Shown
         if (_step == Step.Newer)
         {
             // Should a distribution have started meanwhile, the program refuses.
-            var words = _runs ? new[] { "update", "--stop" } : new[] { "update" };
+            var words = ShutsDown ? new[] { "update", "--stop" } : new[] { "update" };
             To(Step.Updating);
             var why = await _program.DoAsync(words);
             if (why is not null)
@@ -103,6 +109,7 @@ public sealed class UpdateRow : Shown
             using var answer = JsonDocument.Parse(printed);
             var newer = answer.RootElement.GetProperty("newer").GetString();
             _newer = newer ?? "";
+            _stops = answer.RootElement.TryGetProperty("stops", out var stops) && stops.GetBoolean();
             To(newer is null ? Step.Newest : Step.Newer);
         }
         catch (Exception e) when (e is JsonException or KeyNotFoundException or InvalidOperationException)

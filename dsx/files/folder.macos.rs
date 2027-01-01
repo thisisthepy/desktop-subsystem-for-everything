@@ -13,7 +13,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use super::{About, Errno, FILE, FOLDER};
+use super::{About, Errno, FILE, FOLDER, LINK};
 use crate::errno;
 
 #[path = "folder_holes.posix.rs"]
@@ -23,6 +23,10 @@ mod holes;
 mod names;
 pub(super) use holes::{hole, Holes};
 pub(super) use names::{names, Found};
+/// Links and names as they are.
+#[path = "folder_links.posix.rs"]
+mod links;
+pub(super) use links::{link, make_link, name_for, name_of, remove_link, LinkAt};
 #[path = "folder_parts.posix.rs"]
 mod parts;
 pub(super) use parts::read_parts;
@@ -53,23 +57,50 @@ pub(super) const NOTES_LATE: bool = false;
 pub(super) const GIVEN_WHOLE: bool = false;
 
 pub(super) fn open(path: &Path, purpose: For) -> Result<File> {
+    open_with(path, purpose, 0)
+}
+
+fn open_with(path: &Path, purpose: For, more: libc::c_int) -> Result<File> {
     let file = OpenOptions::new()
         // Rust refuses an open with no access mode, and `O_EVTONLY` goes with the read-only
         // mode, so a file opened to be looked at is opened for reading as Linux's is.
         .read(!matches!(purpose, For::Writing))
         .write(matches!(purpose, For::Writing | For::Both | For::Direct))
-        .custom_flags(match purpose {
-            // Open without the right to read it, as Linux's `O_PATH`.
-            For::Looking | For::Changing => libc::O_EVTONLY,
-            // A pipe would otherwise wait for its other end; `about` then refuses it.
-            _ => libc::O_NONBLOCK,
-        })
+        .custom_flags(
+            match purpose {
+                // Open without the right to read it, as Linux's `O_PATH`.
+                For::Looking | For::Changing => libc::O_EVTONLY,
+                // A pipe would otherwise wait for its other end; `about` then refuses it.
+                _ => libc::O_NONBLOCK,
+            } | more,
+        )
         .open(path)?;
     if matches!(purpose, For::Direct | For::ReadingDirect) {
         // SAFETY: an open file; the call only changes how it is cached.
         said(unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) })?;
     }
     Ok(file)
+}
+
+/// As [`open`], but a link that is at `path` is opened itself, to be looked at or changed. For
+/// anything else it is as if nothing were there: the guest follows its links itself.
+pub(super) fn open_itself(path: &Path, purpose: For) -> Result<File> {
+    let itself = match purpose {
+        For::Looking | For::Changing => libc::O_SYMLINK,
+        _ => libc::O_NOFOLLOW,
+    };
+    open_with(path, purpose, itself).map_err(|why| match why.raw_os_error() {
+        Some(libc::ELOOP) => ErrorKind::NotFound.into(),
+        _ => why,
+    })
+}
+
+/// The text of the open link `file`.
+pub(super) fn link_text(file: &File, _at: &LinkAt<'_>) -> Result<String> {
+    // macOS reads a link by a path alone before its version 13: by the one that it says itself the
+    // open link has.
+    let text = std::fs::read_link(real_path(file)?)?;
+    links::text(text.into_os_string().into_vec())
 }
 
 /// The number of the volume that a file is on.
@@ -100,10 +131,12 @@ pub(super) fn about(file: &File) -> Result<About> {
         FOLDER
     } else if about.is_file() {
         FILE
+    } else if about.is_symlink() {
+        LINK
     } else {
         return Err(Error::new(
             ErrorKind::PermissionDenied,
-            "only files and folders are shown to the guest",
+            "only files, folders and links are shown to the guest",
         ));
     };
     let born = about
@@ -122,7 +155,13 @@ pub(super) fn about(file: &File) -> Result<About> {
         links: about.nlink() as u32,
         read_only: (about.mode() & 0o222 == 0).into(),
         folds: FOLDS,
+        ..About::default()
     })
+}
+
+/// No Linux writes the modes that it has of a file beside it here.
+pub(super) fn mode_of(_file: &File) -> Option<u32> {
+    None
 }
 
 /// The size of a sector, which a direct read or write begins and ends at a multiple of.
@@ -151,6 +190,13 @@ pub(super) fn sync(file: &File) -> Result<()> {
     // Linux's fsync reaches the disk; macOS's needs `F_FULLFSYNC` for that.
     // SAFETY: an open file.
     said(unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC) })
+}
+
+/// [`sync`] of a disk that is a device, for which the host has another call (`DKIOCSYNCHRONIZECACHE`).
+pub(super) fn sync_device(file: &File) -> Result<()> {
+    const SYNCHRONIZE_CACHE: libc::c_ulong = 0x2000_6416;
+    // SAFETY: an open device, and a call that takes nothing else.
+    said(unsafe { libc::ioctl(file.as_raw_fd(), SYNCHRONIZE_CACHE) })
 }
 
 pub(super) fn reserve(file: &File, at: u64, length: u64) -> Result<()> {

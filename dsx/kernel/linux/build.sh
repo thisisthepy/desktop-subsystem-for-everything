@@ -154,6 +154,18 @@ if [[ -n "${DSX_KERNEL_CONFIG:-}" ]]; then
     make -s "${flags[@]}" olddefconfig
     check_kept "$DSX_KERNEL_CONFIG"
 fi
+# What nobody named is what was decided for it. A file of options that names one of these is taken at its word.
+named="$out/named.config"
+cat ${own:+"$own"} ${DSX_KERNEL_CONFIG:+"$DSX_KERNEL_CONFIG"} < /dev/null > "$named"
+check_kept "$here/arch/hosted/configs/decided.config" "$named"
+# And nothing is as it is only because the smallest kernel has it so.
+cat "$here/arch/hosted/configs/hosted.config" >> "$named"
+while read -r option; do
+    grep -qxF "$option" "$out/.config" || continue
+    grep -qE "^(# )?${option%%=*}[= ]" "$named" && continue
+    echo "tinyconfig chose $option, and nobody decided it: say in hosted.config what it is to be" >&2
+    exit 1
+done < <(grep -hE '^CONFIG_' "$src"/kernel/configs/tiny*.config)
 if [[ -n "${DSX_KERNEL_TEST_INIT:-}" ]]; then
     # A kernel carries its first files inside itself. The test kernel's are one program.
     program="$DSX_KERNEL_TEST_INIT"
@@ -199,6 +211,14 @@ if [[ -n "${DSX_KERNEL_TEST_INIT:-}" ]]; then
     "clang$suffix" "${alone[@]}" -o "$out/test-init/walks" "$here/tests/walks.c"
     # And of one that starts thousands of children.
     "clang$suffix" "${alone[@]}" -o "$out/test-init/spawns" "$here/tests/spawns.c"
+    # And of one whose threads sleep and wake each other.
+    "clang$suffix" "${alone[@]}" -o "$out/test-init/wakes" "$here/tests/wakes.c"
+    # And of one whose programs compute while their share of the processors changes.
+    "clang$suffix" "${alone[@]}" -o "$out/test-init/shares" "$here/tests/shares.c"
+    # And of one whose programs have filters for their calls.
+    "clang$suffix" "${alone[@]}" -o "$out/test-init/filters" "$here/tests/filters.c"
+    # And of one whose programs have a file mapped while its pages are dropped.
+    "clang$suffix" "${alone[@]}" -o "$out/test-init/shortage" "$here/tests/shortage.c"
     # With the console's node, as a guest's own first files have it: the kernel opens it for
     # the program before running it.
     printf 'dir /dev 0755 0 0\ndir /proc 0755 0 0\ndir /dev/pts 0755 0 0\ndir /host 0755 0 0\nnod /dev/console 0600 0 0 c 5 1\nfile /init %s 0755 0 0\n' \
@@ -222,5 +242,8 @@ if [[ "$target" == wasm64-* ]]; then
     exit 0
 fi
 
+# Whether what guards the kernel's branches is what this revision asks for, and is in what was built.
+"$here/tests/defences.sh" source "$src"
 make -s ${DSX_KERNEL_KEEP_GOING:+-k} "${flags[@]}" vmlinux
+"$here/tests/defences.sh" built "$out/vmlinux" "$out/.config" "${target%%-*}" "$suffix"
 echo "built: $out/vmlinux" >&2

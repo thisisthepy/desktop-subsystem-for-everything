@@ -111,9 +111,9 @@
 //!
 //! Host processes are made before the guest asks for them where that saves it a wait
 //! ([`crate::ahead`]). The variable `DSX_PROCESS_AHEAD` in this program's environment turns that off,
-//! to measure what it brings: `off` for all of it, `begun` for those that are guesses. With
-//! `take-over` the process of a program's child that ended is its next child's, once nothing of the
-//! first is left in it, instead of one that is made for that.
+//! to measure what it brings: `off` for all of it, `begun` for those that are guesses. The process of a
+//! program's child that ended is its next child's, once nothing of the first is left in it. With `made`
+//! a new one is made for each instead.
 //!
 //! With `--inside` it starts itself again in the host's container of that name, which lets
 //! the kernel and its guest processes read the folders of this program, of the guest program
@@ -631,7 +631,8 @@ fn inside(
         .iter()
         .map(|folder| container.dismiss(folder))
         .collect();
-    let removed = Container::remove(name);
+    // Another kernel may run in the same container.
+    let removed = container.leave(name);
     let ended = ended?;
     // The kernel's process says why it ends itself, and nothing when the host ends it.
     if let Some(why) = crate::ended::by_the_host(ended) {
@@ -906,7 +907,7 @@ fn take_orders(guests: &'static crate::guests::Guests) {
         match Order::parse(&line) {
             Some(Order::Rest) => dsx_kernel::start::ask_freeze(true),
             Some(Order::GoOn) => dsx_kernel::start::ask_freeze(false),
-            Some(Order::LetGo) => guests.rest(dsx_kernel::start::ask_let_go),
+            Some(Order::LetGo(quiet)) => guests.rest(quiet, dsx_kernel::start::ask_let_go),
             Some(Order::Work(speed)) => guests.work(speed),
             Some(Order::Opens(name)) => guests.opens(name.as_deref()),
             Some(Order::PowerOff) => dsx_kernel::start::ask_power_off(),
@@ -1199,6 +1200,8 @@ pub fn run(program: &Kernel<'_>, given: Vec<OsString>, test_words: &str) -> u32 
             }
         })
         .ok();
+    #[cfg(all(windows, feature = "settle-dump"))]
+    host::tell_tasks_when_asked(Box::new(dsx_kernel::start::ask_tasks));
     host::tell_memory_when_asked(Box::new(move || {
         #[cfg(feature = "settle-dump")]
         say_spent(true);

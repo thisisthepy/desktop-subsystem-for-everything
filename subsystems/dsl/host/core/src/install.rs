@@ -19,10 +19,12 @@ use sha2::{Digest, Sha256};
 use crate::distros::{Installed, Pin, Refused};
 use crate::image::{erofs, iso, squashfs, tar};
 use crate::integration::{menu, opener};
-use crate::lock::Lock;
 use crate::running::Running;
 use crate::system_pieces::Way;
-use crate::{data_files, fetch, layout, moving, place, system_pieces, terminal_profiles, wsl};
+use crate::{
+    data_files, fetch, import, layout, moving, place, ssh, system_pieces, terminal_profiles, wsl,
+};
+use dsx_files::lock::Lock;
 
 /// What an install asks of the host.
 pub trait Host {
@@ -36,14 +38,20 @@ pub trait Host {
     fn room(&self, folder: &Path) -> io::Result<u64>;
     /// Tells the user what is being done.
     fn say(&mut self, what: &str);
+    /// Hears how far a download is.
+    fn progress(&self) -> fetch::Progress;
 }
 
 /// This computer.
-pub struct Computer;
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Computer {
+    /// A program reads how far it is, and has words of its own for what is being done.
+    pub as_json: bool,
+}
 
 impl Host for Computer {
     fn fetch(&mut self, pin: &Pin, to: &Path) -> Result<(), String> {
-        fetch::fetch(pin, to)
+        fetch::fetch(pin, to, self.progress())
     }
 
     fn in_pieces(&self, pin: &Pin) -> Option<Way> {
@@ -56,7 +64,16 @@ impl Host for Computer {
     }
 
     fn say(&mut self, what: &str) {
-        eprintln!("dsl: {what}");
+        if !self.as_json {
+            eprintln!("dsl: {what}");
+        }
+    }
+
+    fn progress(&self) -> fetch::Progress {
+        match self.as_json {
+            true => fetch::Progress::as_json(),
+            false => fetch::Progress::new(),
+        }
     }
 }
 
@@ -108,6 +125,8 @@ pub struct Source<'a> {
     pub image: Option<&'a Path>,
     /// The folder the user chose for it.
     pub location: Option<&'a Path>,
+    /// What it is installed as, when that is not the image's own id: a desktop of a distribution.
+    pub id: Option<&'a str>,
 }
 
 /// Installs the distribution of `pin`.
@@ -119,10 +138,11 @@ pub fn install(
 ) -> Result<(), String> {
     let _change = change(state)?;
     let mut installed = installed_now(state)?;
-    installed.add_pinned(pin).map_err(|why| why.to_string())?;
+    let id = from.id.unwrap_or(&pin.id);
+    installed.add_own(id).map_err(|why| why.to_string())?;
     let location = from.location.map(|folder| place::chosen(state, folder));
     let location = location.transpose()?;
-    let work = layout::installing(state, &pin.id);
+    let work = layout::installing(state, id);
     let at = |path: &Path, why: io::Error| format!("{}: {why}", path.display());
     layout::make_folder(&work).map_err(|why| at(&work, why))?;
 
@@ -130,8 +150,7 @@ pub fn install(
         let room = host.room(folder).map_err(|why| at(folder, why))?;
         match room < needed {
             true => Err(format!(
-                "{} needs {} of free space where {} is, and there is {}",
-                pin.id,
+                "{id} needs {} of free space where {} is, and there is {}",
                 size(needed),
                 folder.display(),
                 size(room)
@@ -150,18 +169,18 @@ pub fn install(
         if let Some(location) = &location {
             has_room(host, there(location), needed)?;
         }
-        host.say(&format!("getting what {} starts with", pin.id));
+        host.say(&format!("getting what {id} starts with"));
         // In the folder that stays when this is cut off, so that the next try goes on.
         let system = work.join(layout::SYSTEM);
-        let mut progress = fetch::Progress::new();
+        let mut progress = host.progress();
         system_pieces::make(&way, &system, &mut |came, all| progress.at(came, all))
-            .map_err(|why| format!("{} could not be had: {why}", pin.id))?;
+            .map_err(|why| format!("{id} could not be had: {why}"))?;
         drop(progress);
         let fill = |new: &Path| {
             take_system(&system, &new.join(layout::SYSTEM), host)?;
             data_files::make(&new.join(layout::FILES))
         };
-        return add(state, &installed, &pin.id, location.as_deref(), fill);
+        return add(state, &installed, id, location.as_deref(), fill);
     }
 
     let downloaded = work.join("image");
@@ -178,7 +197,7 @@ pub fn install(
         None => has_room(host, &work, pin.disk + missing)?,
     }
     if from.image.is_none() {
-        host.say(&format!("downloading {} ({})", pin.id, size(pin.download)));
+        host.say(&format!("downloading {id} ({})", size(pin.download)));
         host.fetch(pin, &downloaded)?;
     }
     let image = from.image.unwrap_or(&downloaded);
@@ -194,9 +213,9 @@ pub fn install(
         ));
     }
 
-    host.say(&format!("making the disk of {}", pin.id));
+    host.say(&format!("making the disk of {id}"));
     let fill = |new: &Path| make(pin, image, new);
-    add(state, &installed, &pin.id, location.as_deref(), fill)
+    add(state, &installed, id, location.as_deref(), fill)
 }
 
 /// Has the folder `system`, which was made elsewhere, at `to`, which may be on another drive.
@@ -275,6 +294,7 @@ pub(crate) fn add(
     if let Err(why) = terminal_profiles::follow(state, installed.ids()) {
         eprintln!("dsl: {why}");
     }
+    ssh::follow_or_say(state);
     Ok(())
 }
 
@@ -310,9 +330,14 @@ fn again(state: &Path, released: Option<Box<dyn Connection>>) -> Result<bool, St
     opener::read_installed(state)
 }
 
-/// Removes a distribution and its disks. One that runs ends for it, and the others go on.
+/// Removes a distribution and its disks, with its desktops. One that runs ends for it, and the others go on.
 pub fn remove(state: &Path, id: &str) -> Result<(), String> {
     let _change = change(state)?;
+    let all = installed_now(state)?.all_of(id);
+    all.iter().try_for_each(|id| remove_one(state, id))
+}
+
+fn remove_one(state: &Path, id: &str) -> Result<(), String> {
     let mut installed = installed_now(state)?;
     installed.remove(id).map_err(|why| why.to_string())?;
     let folder = layout::distribution(state, id);
@@ -327,6 +352,7 @@ pub fn remove(state: &Path, id: &str) -> Result<(), String> {
     if !told? {
         menu::clear(state, installed.ids())?;
     }
+    ssh::follow_or_say(state);
     terminal_profiles::follow(state, installed.ids())
 }
 
@@ -357,6 +383,9 @@ fn clear(folder: &Path) -> Result<(), String> {
 
 /// Fills a distribution's folder, as [`layout`] has it, at `new`, which is there and the user's alone.
 fn make(pin: &Pin, image: &Path, new: &Path) -> io::Result<()> {
+    if pin.kind == "wsl" {
+        return import::make_published(&mut File::open(image)?, new).map(drop);
+    }
     let system = new.join(layout::SYSTEM);
     std::fs::create_dir(&system)?;
     let disk = File::create_new(system.join(crate::kernel::SYSTEM_FILE))?;
@@ -371,7 +400,7 @@ fn make(pin: &Pin, image: &Path, new: &Path) -> io::Result<()> {
         }
         "iso" => {
             let mut image = image;
-            let (begin, _) = iso::find(&mut image, &["casper", "filesystem.squashfs"])?;
+            let (begin, _) = iso::live_system(&mut image)?;
             let image = Mutex::new(image.into_inner());
             squashfs::read(&image, begin, &mut writer)?;
         }
@@ -455,6 +484,10 @@ mod tests {
         }
 
         fn say(&mut self, _what: &str) {}
+
+        fn progress(&self) -> fetch::Progress {
+            fetch::Progress::new()
+        }
     }
 
     #[test]
@@ -483,7 +516,7 @@ mod tests {
         std::fs::write(&own, &image).unwrap();
         let from = Source {
             image: Some(&own),
-            location: None,
+            ..Source::default()
         };
         install(&state, &super::tests::pin(&image), from, &mut host).unwrap();
         let system = layout::system(&state, &pin.id);
@@ -513,6 +546,10 @@ mod tests {
         }
 
         fn say(&mut self, _what: &str) {}
+
+        fn progress(&self) -> fetch::Progress {
+            fetch::Progress::new()
+        }
     }
 
     /// A tarball of no files, compressed as a publisher's is.
@@ -633,8 +670,8 @@ mod tests {
         let image = image();
         let pin = pin(&image);
         let from = Source {
-            image: None,
             location: Some(&there),
+            ..Source::default()
         };
         let mut host = Fake {
             image: b"broken".to_vec(),

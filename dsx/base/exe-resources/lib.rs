@@ -78,6 +78,12 @@ pub const RT_VERSION: Kind = Kind::Number(16);
 /// `RT_RCDATA`: raw data the program reads itself.
 pub const RT_RCDATA: Kind = Kind::Number(10);
 
+/// The types of the resources an app has of its own beside its name for a program that every app has a
+/// further name of ([`mui`]): its icon and its name.
+pub const PROCESS_BY_APP: [u16; 3] = [3, 14, 16];
+/// Those the program shows itself where there are none.
+pub const PROCESS_KEPT: [u16; 3] = [3, 14, 16];
+
 /// The largest image an icon resource holds, in pixels on a side.
 pub const MAX_ICON_IMAGE_SIDE: u32 = 256;
 

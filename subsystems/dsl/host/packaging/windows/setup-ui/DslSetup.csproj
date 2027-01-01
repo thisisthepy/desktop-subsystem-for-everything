@@ -40,6 +40,12 @@
     <Reference Include="System.Management" />
   </ItemGroup>
 
+  <!-- What every subsystem's setup does about its settings app. -->
+  <ItemGroup>
+    <Compile Include="..\..\..\..\..\..\dsx\setup\window.mingw\SettingsAfterSetup.cs" Link="Shared\SettingsAfterSetup.cs" />
+    <Compile Include="..\..\..\..\..\..\dsx\setup\window.mingw\SettingsOpener.cs" Link="Shared\SettingsOpener.cs" />
+  </ItemGroup>
+
   <ItemGroup>
     <Resource Include="assets\logo.png" />
     <Resource Include="assets\logo.ico" />

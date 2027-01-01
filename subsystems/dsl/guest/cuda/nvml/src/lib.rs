@@ -6,7 +6,7 @@
 
 use dsl_cuda_calls::wire::{Malformed, Reader, Writer};
 use dsl_cuda_calls::Library;
-use dsl_cuda_link::{told, Errors, Export, Lines};
+use dsl_cuda_link::{chosen, told, Errors, Export, Lines};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
@@ -153,6 +153,56 @@ mod own {
         result
     }
 
+    /// `result` of having the count put to `to`, as one of the GPUs that a container was given.
+    unsafe fn count(chosen: &[u32], result: i32, to: *mut u8) -> i32 {
+        if result == 0 && !chosen.is_empty() {
+            to.cast::<u32>().write_unaligned(chosen.len() as u32);
+        }
+        result
+    }
+
+    /// The host's number for the GPU that a container has as `index`.
+    fn number(chosen: &[u32], index: u32) -> Option<u32> {
+        if chosen.is_empty() {
+            return Some(index);
+        }
+        chosen.get(index as usize).copied()
+    }
+
+    pub unsafe fn nvmlDeviceGetCount_v2(deviceCount: *mut u8) -> i32 {
+        let result = calls::wire::nvmlDeviceGetCount_v2(deviceCount);
+        count(chosen(), result, deviceCount)
+    }
+
+    pub unsafe fn nvmlDeviceGetCount(deviceCount: *mut u8) -> i32 {
+        let result = calls::wire::nvmlDeviceGetCount(deviceCount);
+        count(chosen(), result, deviceCount)
+    }
+
+    pub unsafe fn nvmlDeviceGetHandleByIndex_v2(index: u32, device: *mut u8) -> i32 {
+        number(chosen(), index).map_or(INVALID, |index| {
+            calls::wire::nvmlDeviceGetHandleByIndex_v2(index, device)
+        })
+    }
+
+    pub unsafe fn nvmlDeviceGetHandleByIndex(index: u32, device: *mut u8) -> i32 {
+        number(chosen(), index).map_or(INVALID, |index| {
+            calls::wire::nvmlDeviceGetHandleByIndex(index, device)
+        })
+    }
+
+    pub unsafe fn nvmlDeviceGetIndex(device: u64, index: *mut u8) -> i32 {
+        let result = calls::wire::nvmlDeviceGetIndex(device, index);
+        if result == 0 {
+            let to = index.cast::<u32>();
+            let host = to.read_unaligned();
+            if let Some(here) = chosen().iter().position(|&one| one == host) {
+                to.write_unaligned(here as u32);
+            }
+        }
+        result
+    }
+
     pub unsafe fn nvmlErrorString(result: i32) -> *const u8 {
         text_of(result).as_ptr().cast()
     }
@@ -232,5 +282,24 @@ mod own {
             return INVALID;
         }
         none(info + 4)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn lfr8_a_container_counts_the_gpus_it_was_given() {
+            assert_eq!(number(&[], 4), Some(4));
+            let given = [1, 3];
+            let numbers = [0, 1, 2].map(|index| number(&given, index));
+            assert_eq!(numbers, [Some(1), Some(3), None]);
+            for (given, result, expected) in [(&given[..], 0, 2), (&given, 1, 7), (&[], 0, 7)] {
+                let mut told = 7u32;
+                // SAFETY: a number to write.
+                let said = unsafe { count(given, result, (&raw mut told).cast()) };
+                assert_eq!((said, told), (result, expected));
+            }
+        }
     }
 }

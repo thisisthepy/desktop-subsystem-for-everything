@@ -934,7 +934,7 @@ struct hosted_host {
 	void (*census_done)(const unsigned long *figures, unsigned long count);
 	/*
 	 * Address space `space` is of a process that is now `state` to the user: HOSTED_STATE_FRONT, as each
-	 * begins, HOSTED_STATE_BACKGROUND or HOSTED_STATE_CACHED. The host gives its process the priority
+	 * begins, or another HOSTED_STATE_*. The host gives its process the priority
 	 * that goes with it. The kernel calls it once for each change, also before the process has a
 	 * thread, and holds locks meanwhile: the host only sets it.
 	 */
@@ -1292,7 +1292,7 @@ struct hosted_host {
 	/*
 	 * The kernel's processor that calls has the lock at `word`: it has no place among those that wait for it
 	 * any more. The processor that has waited longest, plus 1, whether it sleeps or not, or 0 when none has a
-	 * place.
+	 * place. With bit 31 the one that calls had waited longest until now.
 	 */
 	unsigned long (*lock_got)(const unsigned int *word);
 	/*
@@ -1460,6 +1460,46 @@ struct hosted_host {
 	unsigned long kernel_undefined;
 	unsigned long (*kernel_apart)(unsigned long address, unsigned long length);
 	unsigned long (*kernel_empty)(unsigned long address, unsigned long length);
+	/*
+	 * 1 where a call that takes the kernel's memory from guest processes may wait for one of them, or for the host to
+	 * be done with one that ends, which takes seconds at times. A processor of the kernel's in such a call takes no
+	 * interrupts, and others wait for it. The kernel's task then has the host make the call on a thread that is no
+	 * processor, and sleeps: memory_aside makes the `count` calls at `calls`, one after another, each of four words
+	 * (struct hosted_aside): which call, its two arguments, and room for what it returns. It keeps the task, returns
+	 * HOSTED_WAIT_KEPT, writes 1 to `done` once all are made, and gives `task` back then as space_wait does. It uses
+	 * nothing of the kernel's after that. HOSTED_WAIT_ASKED: they are made already, and the task is not kept.
+	 */
+	unsigned long memory_waits;
+	unsigned long (*memory_aside)(unsigned long *calls, unsigned long count, unsigned long *done, unsigned long task);
+	/*
+	 * Not 0 where the thread of a program that sleeps in its compartment may wait there in the place of its processor.
+	 * In the words of timer_asks where a processor says that it sleeps it writes 2 then, and who rings that thread
+	 * writes 3. What hosted_ring takes for that is in the processor's last word there, where the host writes it: a
+	 * thread that waited so before may still take a ring, and the next one has another number then. With 0 none is to
+	 * wait so for now. What `carries` is itself hosted_ring takes for who keeps the timers' time: with a time in a word
+	 * of timer_asks that is before the first word's.
+	 */
+	unsigned long carries;
+	/*
+	 * How many bytes the smallest piece is that an open file is read and written in, which is somebody else's disk
+	 * (HOSTED_DISK): that of the disk in the file or of the device. Its bytes are those of the disk, whatever format the
+	 * file has, and file_about is not asked of it: what file_open says is its size.
+	 */
+	long (*file_sector)(unsigned long open);
+	/*
+	 * Links of the host's folders. file_links says that the guest has those of `folder` as links from now on, and names of
+	 * any letters that Linux takes: a link is of the kind HOSTED_LINK, and as large as its text is long. `drives` is where
+	 * the guest has the host's drives, for the text of a link to a place on one. It is said before anything of the
+	 * folder is asked, and fails with -EBUSY when other drives were said of it. A folder it is not said of has no links:
+	 * a name is the file that a link leads to.
+	 *
+	 * file_link_read writes the text of a link into `room` bytes at `text`, and returns how long it is. file_link_make makes a link
+	 * to the text. file_link gives the file at `from` the name `to` as well, which nothing has.
+	 */
+	long (*file_links)(unsigned long folder, const char *drives, unsigned long length);
+	long (*file_link_read)(unsigned long folder, const char *path, unsigned long length, char *text, unsigned long room);
+	long (*file_link_make)(unsigned long folder, const char *path, unsigned long length, const char *text, unsigned long text_length, struct hosted_about *about);
+	long (*file_link)(unsigned long folder, const char *from, unsigned long from_length, const char *to, unsigned long to_length);
 };
 
 #endif

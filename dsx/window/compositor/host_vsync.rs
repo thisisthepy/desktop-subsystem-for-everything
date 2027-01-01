@@ -26,6 +26,11 @@ const PERIOD_TOLERANCE_PER_MILLE: u128 = 1;
 /// blanks is a reading taken twice, not a refresh.
 const SHORTEST_PERIOD: Duration = Duration::from_millis(2);
 
+/// The longest gap between two blanks that may stand for the period, where the window system says none.
+/// Between two frames that a window showed there may be minutes, in which it was covered or its app drew
+/// nothing, and a guest that ticks once in so long draws nothing for as long.
+const LONGEST_GAP: Duration = Duration::from_millis(50);
+
 /// A display's refresh: one of its vertical blanks, and the time between two (`None` when
 /// the window system did not say).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,7 +120,8 @@ impl PhaseWatch {
         if phase.period.is_none() {
             if let Some(last) = self.last_blank {
                 let gap = distance(last, phase.vblank);
-                if gap >= SHORTEST_PERIOD && self.shortest_gap.is_none_or(|s| gap < s) {
+                let is_one = (SHORTEST_PERIOD..=LONGEST_GAP).contains(&gap);
+                if is_one && self.shortest_gap.is_none_or(|s| gap < s) {
                     self.shortest_gap = Some(gap);
                 }
             }
@@ -266,6 +272,22 @@ mod tests {
             Some(Duration::from_micros(16_667))
         );
         assert_eq!(watch.shown(at(66_667)), None);
+    }
+
+    #[test]
+    fn fr60_the_time_a_window_showed_nothing_new_is_no_period() {
+        let start = Instant::now();
+        let mut watch = PhaseWatch::new();
+        let at = |ms| Phase {
+            vblank: start + Duration::from_millis(ms),
+            period: None,
+        };
+        watch.shown(at(0));
+        // It was covered for more than six minutes.
+        assert_eq!(watch.shown(at(398_725)).map(|p| p.period), Some(None));
+        // Its next two frames are a refresh apart.
+        let told = watch.shown(at(398_742)).map(|p| p.period);
+        assert_eq!(told, Some(Some(Duration::from_millis(17))));
     }
 
     #[test]

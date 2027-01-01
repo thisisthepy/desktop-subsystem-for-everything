@@ -10,6 +10,10 @@
  *
  * It tells of these pages, and of no other that the process has: the rest of the address space is not
  * gone through. When an address space ends the host hears once that nothing is left.
+ *
+ * nfr4_an_unmap_tells_of_its_pages_once
+ *
+ * An unmap that empties whole tables frees them after the host was told of the pages, and tells of nothing more.
  */
 
 #include <linux/completion.h>
@@ -190,6 +194,29 @@ static const char *__init beside(struct mm_struct *mm)
 	return NULL;
 }
 
+/* A mapping that begins in the middle of a table, with nothing before it there, and goes over some more. */
+static const char *__init unmaps(struct mm_struct *mm)
+{
+	const unsigned long pages = 3 * PTRS_PER_PTE, at = AT + SZ_1G + 5 * PAGE_SIZE;
+	unsigned long page;
+
+	if (vm_mmap(NULL, at, pages * PAGE_SIZE, PROT_READ | PROT_WRITE,
+		    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, 0) != at)
+		return "no memory was mapped to be unmapped";
+	for (page = 0; page < pages; page++)
+		if (put_user(page, (unsigned long __user *)(at + page * PAGE_SIZE)))
+			return "a page to be unmapped could not be written";
+	watch_again();
+	if (vm_munmap(at, pages * PAGE_SIZE))
+		return "the memory was not unmapped";
+	if (atomic_long_read(&calls) != 1 || atomic_long_read(&went) != pages) {
+		pr_info("hosted_beside: %ld calls for %ld pages of %lu that were unmapped\n",
+			atomic_long_read(&calls), atomic_long_read(&went), pages);
+		return "an unmap told of more than its pages, or more than once";
+	}
+	return NULL;
+}
+
 static int __init beside_test(void)
 {
 	struct mm_struct *mm = mm_alloc();
@@ -204,7 +231,7 @@ static int __init beside_test(void)
 		space = mm->context.space;
 		smp_store_release(&hosted_host, &watching);
 		kthread_use_mm(mm);
-		wrong = beside(mm);
+		wrong = beside(mm) ?: unmaps(mm);
 		kthread_unuse_mm(mm);
 		watch_again();
 		mmput(mm);

@@ -97,6 +97,12 @@ impl Container {
         host::Container::remove(name)
     }
 
+    /// [`Container::remove`] for a program that is done with this container, which is `name`: the host
+    /// forgets it once no other program has it open.
+    pub fn leave(&self, name: &str) -> Result<()> {
+        self.0.leave(name)
+    }
+
     /// What the host calls the container `name` where it says who may reach something, such as
     /// the owner of a named pipe. It is the same whether or not the container was made yet.
     pub fn identity(name: &str) -> Result<String> {
@@ -181,9 +187,16 @@ impl Container {
     }
 
     /// Takes back what [`Container::admit`], [`Container::admit_kernel`] or
-    /// [`Container::admit_writing`] gave for `folder`.
+    /// [`Container::admit_writing`] gave for `folder`. What another program that runs has the same
+    /// container let into stays, until that one takes it back.
     pub fn dismiss(&self, folder: &Path) -> Result<()> {
-        self.0.admit(folder, host::Right::None)
+        self.0.dismiss(folder)
+    }
+
+    /// [`Container::dismiss`], whoever else has the same container let into `folder`: for one who removes
+    /// what runs in it.
+    pub fn expel(&self, folder: &Path) -> Result<()> {
+        self.0.expel(folder)
     }
 
     /// Lets programs of the host connect to what programs inside listen on over the host's own

@@ -12,13 +12,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
 use dsl_integration_protocol::desktop_id;
-use dsl_windows_protocol::types::envelope::Body;
-use dsl_windows_protocol::types::{
+use dsx_base::sandbox::app_name;
+use dsx_guest_windows::types::envelope::Body;
+use dsx_guest_windows::types::{
     window_call::Call, AppDescribed, CursorImage, CursorShape, Edge, KeyPressed, KeyboardLayout,
     LayoutKey, Monitor, Monitors, Popup, WindowCall as Asked, WindowConfigure, WindowCursor,
     WindowUpdated,
 };
-use dsx_base::sandbox::app_name;
 use dsx_protocol::control;
 use dsx_window::compositor::display_model::DisplayModel;
 use dsx_window::compositor::popup_place::{PopupPlace, PopupSide};
@@ -40,12 +40,16 @@ use dsx_window::window_words::{
 };
 
 use crate::integration::is_sandbox;
+use crate::systems::kernel_of;
 
 /// What a Linux app draws a window at a scale of 100% with, in dots per inch.
 const BASE: u32 = 96;
 
 /// The most pixels a window has on a side: no GPU has a larger texture.
 const MOST_PIXELS: u32 = 16_384;
+
+/// How many windows a renderer has numbers for (`DSX_MAX_TASK_DISPLAYS`, `dsx_display_id.h`).
+const RENDERER_DISPLAYS: u32 = 63;
 
 /// The most windows a distribution may have open. A window manager of a PC sees dozens.
 const MOST_WINDOWS: usize = 4_096;
@@ -209,6 +213,20 @@ impl Window {
     }
 }
 
+/// A window as the renderer of its kernel knows it. A Linux host has none: it lets the apps have the
+/// GPU itself.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RendererDisplay<'a> {
+    pub kernel: &'a str,
+    /// The renderer's own number for it.
+    pub own: u32,
+    /// The display its frames are known by here.
+    pub display: u32,
+    /// How high the host's title bar is over the app's content, in the app's pixels.
+    pub band: u32,
+}
+
 /// The windows of every guest.
 #[derive(Default)]
 pub struct Tasks {
@@ -299,17 +317,19 @@ fn place_of(popup: &Popup) -> PopupPlace {
         Edge::TopRight => PopupSide::TopRight,
         Edge::BottomRight => PopupSide::BottomRight,
     };
+    let bounds = |rect: control::Rect| Bounds {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+    };
     PopupPlace {
-        beside: Bounds {
-            left: beside.left,
-            top: beside.top,
-            right: beside.right,
-            bottom: beside.bottom,
-        },
+        beside: bounds(beside),
         anchor: side(popup.anchor),
         gravity: side(popup.gravity),
         offset: (popup.offset_x, popup.offset_y),
         adjust: popup.adjust,
+        body: popup.body.map(bounds),
     }
 }
 
@@ -374,6 +394,35 @@ impl Tasks {
         its.into_iter()
             .flat_map(|number| self.end(number))
             .collect()
+    }
+
+    /// The lowest number that no window on the same kernel has at the renderer, which draws for all
+    /// of them. 0 when every one is taken.
+    fn free_renderer_display(&self, guest: u32) -> u32 {
+        let kernel = |guest: u32| (self.guests.get(&guest)).map(|system| kernel_of(system));
+        let taken: BTreeSet<u32> = (self.windows.values())
+            .filter(|window| kernel(window.guest) == kernel(guest))
+            .map(|window| window.now.renderer_display)
+            .collect();
+        (1..=RENDERER_DISPLAYS)
+            .find(|free| !taken.contains(free))
+            .unwrap_or(0)
+    }
+
+    /// The windows that have a number at the renderer of their kernel, with what their frames are
+    /// known by here and how high the host's title bar is over them.
+    #[cfg(any(windows, test))]
+    pub fn renderer_displays(&self) -> impl Iterator<Item = RendererDisplay<'_>> {
+        (self.windows.iter()).filter_map(|(number, window)| {
+            let kernel = kernel_of(self.guests.get(&window.guest)?);
+            let own = window.now.renderer_display;
+            (own != 0).then_some(RendererDisplay {
+                kernel,
+                own,
+                display: *number as u32,
+                band: window.band(),
+            })
+        })
     }
 
     fn end(&mut self, number: i32) -> Vec<Do> {
@@ -601,6 +650,7 @@ impl Tasks {
                 let package = parent.unwrap_or_else(|| self.package(guest, &about.package_name));
                 self.numbers.insert((guest, id), number);
                 let band = self.band_at(density);
+                let renderer_display = self.free_renderer_display(guest);
                 self.windows.insert(
                     number,
                     Window {
@@ -617,6 +667,7 @@ impl Tasks {
                             window_id: id,
                             scale_120: scale_120_of(density),
                             display_id: number as u32,
+                            renderer_display,
                             ..Default::default()
                         },
                         open: false,
@@ -1216,6 +1267,31 @@ mod tests {
     }
 
     #[test]
+    fn l_fr4_windows_on_one_kernel_share_the_renderers_numbers_and_other_kernels_have_their_own() {
+        let mut tasks = started();
+        tasks.guest_up(8, "ubuntu+zorin-18-core", Instant::now());
+        tasks.guest_up(9, "debian", Instant::now());
+        for (guest, id) in [(GUEST_ID, 1), (8, 1), (9, 1), (GUEST_ID, 2)] {
+            tasks.said(guest, Body::WindowUpdated(window(id, (64, 48))));
+        }
+        let numbers = |tasks: &Tasks| {
+            let mut all: Vec<_> = (tasks.renderer_displays())
+                .map(|one| (one.kernel.to_owned(), one.own, one.band))
+                .collect();
+            all.sort();
+            all
+        };
+        let on = |kernel: &str, own| (kernel.to_owned(), own, 32);
+        let ubuntu = [1, 2, 3].map(|own| on("ubuntu", own));
+        assert_eq!(numbers(&tasks)[0], on("debian", 1));
+        assert_eq!(numbers(&tasks)[1..], ubuntu);
+        // One that is free again is the next window's.
+        tasks.guest_gone(8);
+        tasks.said(GUEST_ID, Body::WindowUpdated(window(3, (64, 48))));
+        assert_eq!(numbers(&tasks)[1..], ubuntu);
+    }
+
+    #[test]
     fn l_fr4_a_linux_window_is_one_window_and_is_drawn_once_it_is_there() {
         let mut tasks = started();
         let done = say(&mut tasks, Body::WindowUpdated(window(7, (640, 480))));
@@ -1498,6 +1574,12 @@ mod tests {
                 offset_x: 5,
                 offset_y: 6,
                 adjust: 9,
+                body: Some(control::Rect {
+                    left: 7,
+                    top: 8,
+                    right: 190,
+                    bottom: 280,
+                }),
                 ..Default::default()
             }
             .into(),
@@ -1514,6 +1596,12 @@ mod tests {
             gravity: PopupSide::BottomRight,
             offset: (5, 6),
             adjust: 9,
+            body: Some(Bounds {
+                left: 7,
+                top: 8,
+                right: 190,
+                bottom: 280,
+            }),
         };
         assert_eq!(place(&done), wanted);
     }

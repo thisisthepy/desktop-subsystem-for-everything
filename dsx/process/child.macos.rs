@@ -27,10 +27,16 @@ impl From<std::process::Child> for Child {
 }
 
 impl Child {
-    /// Starts `program` with `input` as its input, the descriptors `handed` at the fixed numbers
-    /// from [`CHANNEL`] on, this process's output and errors, and nothing else of this process.
-    pub(crate) fn start(program: &Path, input: RawFd, handed: [RawFd; 6]) -> Result<Self> {
-        let pid = start_program(program, input, handed)?;
+    /// Starts `program` with `arguments`, with `input` as its input, the descriptors `handed` at the
+    /// fixed numbers from [`CHANNEL`] on, this process's output and errors, and nothing else of this
+    /// process.
+    pub(crate) fn start(
+        program: &Path,
+        arguments: &[&str],
+        input: RawFd,
+        handed: &[RawFd],
+    ) -> Result<Self> {
+        let pid = start_program(program, arguments, input, handed)?;
         Ok(Self { pid, ended: None })
     }
 
@@ -81,14 +87,17 @@ fn called(number: libc::c_int) -> Result<()> {
     }
 }
 
-/// Starts `program` with `input` as its input, the descriptors `handed` at the fixed numbers from
-/// [`CHANNEL`] on, this process's output and errors, and nothing else of this process. Returns its
-/// process id.
+/// Starts `program` as [`Child::start`] says, and returns its process id.
 ///
 /// The host makes the process at once (`posix_spawn`), and not as a copy of this one that then
 /// becomes the program: the kernel's process has a mapping for each piece of its memory, and a
 /// copy takes as long as there are pieces.
-fn start_program(program: &Path, input: RawFd, handed: [RawFd; 6]) -> Result<libc::pid_t> {
+fn start_program(
+    program: &Path,
+    words: &[&str],
+    input: RawFd,
+    handed: &[RawFd],
+) -> Result<libc::pid_t> {
     let name = CString::new(program.as_os_str().as_bytes())?;
     // Above every fixed number, so that none is put over another's place before it moved.
     let high = |fd: RawFd| -> Result<OwnedFd> {
@@ -101,8 +110,8 @@ fn start_program(program: &Path, input: RawFd, handed: [RawFd; 6]) -> Result<lib
     };
     let input = high(input)?;
     let handed = handed
-        .into_iter()
-        .map(high)
+        .iter()
+        .map(|&fd| high(fd))
         .collect::<Result<Vec<OwnedFd>>>()?;
 
     /// What the host is to do with the new process, given back when it goes.
@@ -166,7 +175,10 @@ fn start_program(program: &Path, input: RawFd, handed: [RawFd; 6]) -> Result<lib
     let said = environment()?;
     let mut environment: Vec<_> = said.iter().map(|it| it.as_ptr().cast_mut()).collect();
     environment.push(std::ptr::null_mut());
-    let arguments = [name.as_ptr().cast_mut(), std::ptr::null_mut()];
+    let words = (words.iter().map(|&word| Ok(CString::new(word)?))).collect::<Result<Vec<_>>>()?;
+    let mut arguments = vec![name.as_ptr().cast_mut()];
+    arguments.extend(words.iter().map(|word| word.as_ptr().cast_mut()));
+    arguments.push(std::ptr::null_mut());
     let mut pid = 0;
     // SAFETY: the name, the arguments and the environment end in zero and live for the call.
     called(unsafe {
@@ -206,14 +218,19 @@ mod tests {
     #[test]
     fn fr48_a_guest_process_starts_with_what_it_is_handed_and_nothing_else() {
         let (ours, theirs): (Vec<OwnedFd>, Vec<OwnedFd>) = (0..6).map(|_| pair().unwrap()).unzip();
-        let handed = std::array::from_fn(|index| theirs[index].as_raw_fd());
+        let handed: Vec<RawFd> = theirs.iter().map(AsRawFd::as_raw_fd).collect();
         let (input, input_theirs) = pair().unwrap();
         // One that this process leaves open to the programs it starts.
         // SAFETY: a plain call on a descriptor of this test's.
         let open = unsafe { libc::fcntl(theirs[0].as_raw_fd(), libc::F_DUPFD, 200) };
         assert!(open >= 200);
-        let mut child =
-            Child::start(Path::new("/bin/sh"), input_theirs.as_raw_fd(), handed).unwrap();
+        let mut child = Child::start(
+            Path::new("/bin/sh"),
+            &["-s", "word"],
+            input_theirs.as_raw_fd(),
+            &handed,
+        )
+        .unwrap();
         // SAFETY: the descriptor made above.
         unsafe { libc::close(open) };
         drop((theirs, input_theirs));
@@ -221,6 +238,7 @@ mod tests {
             "for n in 3 4 5 6 7 8; do printf $n >&$n; done\n\
              (: >&{open}) 2>/dev/null && exit 9\n\
              (: >&9) 2>/dev/null && exit 8\n\
+             [ \"$1\" = word ] || exit 6\n\
              exit 7\n"
         );
         let mut input = std::fs::File::from(input);

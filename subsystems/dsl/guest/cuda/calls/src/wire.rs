@@ -62,6 +62,58 @@ impl Writer {
         unsafe { self.put_raw(from, count.saturating_mul(size)) };
     }
 
+    /// `size` bytes at `from`, or for a number that the device has (`there`) its address alone.
+    ///
+    /// # Safety
+    ///
+    /// `from` is null, or can be read for that many when it is not the device's.
+    pub unsafe fn scalar(&mut self, from: *const u8, there: bool, size: usize) {
+        if there {
+            self.word(0);
+            self.word(from as u64);
+        } else {
+            // SAFETY: the caller's contract.
+            unsafe { self.pointed(from, 1, size) };
+            if from.is_null() {
+                self.word(0);
+            }
+        }
+    }
+
+    /// As [`Writer::scalar`], of a kind that the other side finds out from another argument: how long it is
+    /// goes with it.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Writer::scalar`].
+    pub unsafe fn typed(&mut self, from: *const u8, there: bool, size: usize) {
+        if there || from.is_null() {
+            self.word(0);
+            self.word(from as u64);
+        } else {
+            // SAFETY: the caller's contract.
+            unsafe { self.pointed(from, size, 1) };
+        }
+    }
+
+    /// One number whose kind only the library knows, of at most 8 bytes: as many as may be read where
+    /// it is. A number is aligned to its size, so all of it is among them.
+    ///
+    /// # Safety
+    ///
+    /// `from` is null or has a number, aligned as its kind is.
+    pub unsafe fn number(&mut self, from: *const u8) {
+        if from.is_null() {
+            return self.word(0);
+        }
+        let mut whole = [0; 8];
+        let len = 1 << (from as usize).trailing_zeros().min(3);
+        // SAFETY: as many bytes as the address is aligned to are on one page, which has the number.
+        unsafe { std::ptr::copy_nonoverlapping(from, whole.as_mut_ptr(), len) };
+        self.word(whole.len() as u64 + 1);
+        self.put(&whole);
+    }
+
     /// A string with the zero at its end.
     ///
     /// # Safety
@@ -133,6 +185,34 @@ impl<'a> Reader<'a> {
         Ok(Pointed(Some(There { words, len, count })))
     }
 
+    /// What [`Writer::scalar`] wrote.
+    pub fn scalar(&mut self, size: usize) -> Result<Scalar, Malformed> {
+        let here = self.pointed(size)?;
+        here.holds(1)?;
+        let there = match here.0 {
+            Some(_) => 0,
+            None => self.word()?,
+        };
+        Ok(Scalar { here, there })
+    }
+
+    /// What [`Writer::typed`] wrote. [`Typed::holds`] says whether it is as long as its kind.
+    pub fn typed(&mut self) -> Result<Typed, Malformed> {
+        let here = self.pointed(1)?;
+        let there = match here.0 {
+            Some(_) => 0,
+            None => self.word()?,
+        };
+        Ok(Typed(Scalar { here, there }))
+    }
+
+    /// What [`Writer::number`] wrote.
+    pub fn number(&mut self) -> Result<Pointed, Malformed> {
+        let number = self.pointed(1)?;
+        number.holds(8)?;
+        Ok(number)
+    }
+
     /// What [`Writer::text`] wrote, which has its end.
     pub fn text(&mut self) -> Result<Pointed, Malformed> {
         let text = self.pointed(1)?;
@@ -164,6 +244,53 @@ impl<'a> Reader<'a> {
     /// What is left to read.
     pub fn rest(&self) -> &'a [u8] {
         self.bytes
+    }
+}
+
+/// Numbers that a function takes by a pointer: the program's, in this process, or the device's.
+#[derive(Debug)]
+pub struct Scalar {
+    here: Pointed,
+    there: u64,
+}
+
+impl Scalar {
+    /// The pointer to give the function.
+    pub fn as_ptr<T>(&mut self) -> *mut T {
+        match self.here.0 {
+            Some(_) => self.here.as_ptr(),
+            None => self.there as usize as *mut T,
+        }
+    }
+
+    /// Writes the program's back. The device has its own.
+    pub fn give(&self, to: &mut Writer) {
+        self.here.give(to);
+    }
+}
+
+/// A [`Scalar`] of a kind that another argument says.
+#[derive(Debug)]
+pub struct Typed(Scalar);
+
+impl Typed {
+    /// Whether it is as long as its kind is, or not here at all.
+    pub fn holds(&self, size: Option<usize>) -> Result<(), Malformed> {
+        match (&self.0.here.0, size) {
+            (None, _) => Ok(()),
+            (Some(here), Some(size)) if here.len == size => Ok(()),
+            _ => Err(Malformed),
+        }
+    }
+
+    /// The pointer to give the function.
+    pub fn as_ptr<T>(&mut self) -> *mut T {
+        self.0.as_ptr()
+    }
+
+    /// Writes the program's back.
+    pub fn give(&self, to: &mut Writer) {
+        self.0.give(to);
     }
 }
 
@@ -269,6 +396,54 @@ mod tests {
         // SAFETY: room for three.
         unsafe { Reader::new(&back.bytes).give(got.as_mut_ptr().cast(), 3, 4) }.unwrap();
         assert_eq!(got, [1, 20, 3]);
+    }
+
+    #[test]
+    fn lfr8_a_number_of_an_unknown_kind_goes_over_whole() {
+        #[repr(align(8))]
+        struct Numbers([f32; 2]);
+        let numbers = Numbers([1.5, 2.5]);
+        let double = 0.1f64;
+        let mut writer = Writer::default();
+        // SAFETY: numbers, and none.
+        unsafe {
+            writer.number((&raw const numbers.0[0]).cast());
+            writer.number((&raw const numbers.0[1]).cast());
+            writer.number((&raw const double).cast());
+            writer.number(std::ptr::null());
+        }
+        let mut reader = Reader::new(&writer.bytes);
+        let mut next = || reader.number().unwrap().bytes().map(<[u8]>::to_vec);
+        assert_eq!(next().unwrap()[..4], 1.5f32.to_le_bytes());
+        // Only what is its own: the next bytes may be on a page that is not there.
+        assert_eq!(next().unwrap(), [2.5f32.to_le_bytes(), [0; 4]].concat());
+        assert_eq!(next().unwrap(), double.to_le_bytes());
+        assert_eq!(next(), None);
+    }
+
+    #[test]
+    fn lfr8_a_number_of_a_kind_that_is_said_elsewhere_is_as_long_as_that() {
+        let mut writer = Writer::default();
+        let double = 0.5f64;
+        // SAFETY: a number, an address that is only sent, and none.
+        unsafe {
+            writer.typed((&raw const double).cast(), false, 8);
+            writer.typed(0x7000 as *const u8, true, 0);
+            writer.typed(std::ptr::null(), false, 8);
+        }
+        let mut reader = Reader::new(&writer.bytes);
+        let mut here = reader.typed().unwrap();
+        here.holds(Some(8)).unwrap();
+        assert_eq!(
+            (here.holds(Some(4)), here.holds(None)),
+            (Err(Malformed), Err(Malformed))
+        );
+        // SAFETY: the number that came.
+        assert_eq!(unsafe { here.as_ptr::<f64>().read() }, 0.5);
+        let mut there = reader.typed().unwrap();
+        there.holds(None).unwrap();
+        assert_eq!(there.as_ptr::<u8>() as usize, 0x7000);
+        assert!(reader.typed().unwrap().as_ptr::<u8>().is_null() && reader.is_empty());
     }
 
     #[test]

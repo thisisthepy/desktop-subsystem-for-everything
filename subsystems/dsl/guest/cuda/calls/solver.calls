@@ -1,0 +1,234 @@
+# The dense part of NVIDIA's cuSOLVER as DSL carries it (libcusolver.so.11 of CUDA 12, libcusolver.so.12
+# of CUDA 13), beside the driver API of cuda.calls. How a line is read is said in src/generate.rs. The
+# names and arguments are those of NVIDIA's public documentation.
+#
+# Those that are here are all that PyTorch 2.9.1 and 2.16.0 and TensorFlow 2.22.1 call. Matrices, what
+# comes of them and whether it went well are the device's. Room that a function wants on the host is made
+# there for the call.
+
+# As cusolverStatus_t says them.
+errors unsupported=9 handle=3 invalid=3 lost=7
+
+call cusolverDnCgeqrf sync (handle: cusolverDnHandle, m: i32, n: i32, A: CUdeviceptr, lda: i32, TAU: CUdeviceptr, Workspace: CUdeviceptr, Lwork: i32, devInfo: CUdeviceptr)
+call cusolverDnCgeqrf_bufferSize sync (handle: cusolverDnHandle, m: i32, n: i32, A: CUdeviceptr, lda: i32, lwork: out i32)
+call cusolverDnCgesvd sync (handle: cusolverDnHandle, jobu: u8, jobvt: u8, m: i32, n: i32, A: CUdeviceptr, lda: i32, S: CUdeviceptr, U: CUdeviceptr, ldu: i32, VT: CUdeviceptr, ldvt: i32, work: CUdeviceptr, lwork: i32, rwork: CUdeviceptr, info: CUdeviceptr)
+call cusolverDnCgesvd_bufferSize sync (handle: cusolverDnHandle, m: i32, n: i32, lwork: out i32)
+call cusolverDnCgesvdaStridedBatched sync (handle: cusolverDnHandle, jobz: u32, rank: i32, m: i32, n: i32, d_A: CUdeviceptr, lda: i32, strideA: i64, d_S: CUdeviceptr, strideS: i64, d_U: CUdeviceptr, ldu: i32, strideU: i64, d_V: CUdeviceptr, ldv: i32, strideV: i64, d_work: CUdeviceptr, lwork: i32, d_info: CUdeviceptr, h_R_nrmF: out f64[batchSize], batchSize: i32)
+call cusolverDnCgesvdaStridedBatched_bufferSize sync (handle: cusolverDnHandle, jobz: u32, rank: i32, m: i32, n: i32, d_A: CUdeviceptr, lda: i32, strideA: i64, d_S: CUdeviceptr, strideS: i64, d_U: CUdeviceptr, ldu: i32, strideU: i64, d_V: CUdeviceptr, ldv: i32, strideV: i64, lwork: out i32, batchSize: i32)
+call cusolverDnCgesvdj sync (handle: cusolverDnHandle, jobz: u32, econ: i32, m: i32, n: i32, A: CUdeviceptr, lda: i32, S: CUdeviceptr, U: CUdeviceptr, ldu: i32, V: CUdeviceptr, ldv: i32, work: CUdeviceptr, lwork: i32, info: CUdeviceptr, params: gesvdjInfo)
+call cusolverDnCgesvdjBatched sync (handle: cusolverDnHandle, jobz: u32, m: i32, n: i32, A: CUdeviceptr, lda: i32, S: CUdeviceptr, U: CUdeviceptr, ldu: i32, V: CUdeviceptr, ldv: i32, work: CUdeviceptr, lwork: i32, info: CUdeviceptr, params: gesvdjInfo, batchSize: i32)
+call cusolverDnCgesvdjBatched_bufferSize sync (handle: cusolverDnHandle, jobz: u32, m: i32, n: i32, A: CUdeviceptr, lda: i32, S: CUdeviceptr, U: CUdeviceptr, ldu: i32, V: CUdeviceptr, ldv: i32, lwork: out i32, params: gesvdjInfo, batchSize: i32)
+call cusolverDnCgesvdj_bufferSize sync (handle: cusolverDnHandle, jobz: u32, econ: i32, m: i32, n: i32, A: CUdeviceptr, lda: i32, S: CUdeviceptr, U: CUdeviceptr, ldu: i32, V: CUdeviceptr, ldv: i32, lwork: out i32, params: gesvdjInfo)
+call cusolverDnCgetrf sync (handle: cusolverDnHandle, m: i32, n: i32, A: CUdeviceptr, lda: i32, Workspace: CUdeviceptr, devIpiv: CUdeviceptr, devInfo: CUdeviceptr)
+call cusolverDnCgetrf_bufferSize sync (handle: cusolverDnHandle, m: i32, n: i32, A: CUdeviceptr, lda: i32, Lwork: out i32)
+call cusolverDnCgetrs sync (handle: cusolverDnHandle, trans: u32, n: i32, nrhs: i32, A: CUdeviceptr, lda: i32, devIpiv: CUdeviceptr, B: CUdeviceptr, ldb: i32, devInfo: CUdeviceptr)
+call cusolverDnCheevd sync (handle: cusolverDnHandle, jobz: u32, uplo: u32, n: i32, A: CUdeviceptr, lda: i32, W: CUdeviceptr, work: CUdeviceptr, lwork: i32, info: CUdeviceptr)
+call cusolverDnCheevd_bufferSize sync (handle: cusolverDnHandle, jobz: u32, uplo: u32, n: i32, A: CUdeviceptr, lda: i32, W: CUdeviceptr, lwork: out i32)
+call cusolverDnCheevj sync (handle: cusolverDnHandle, jobz: u32, uplo: u32, n: i32, A: CUdeviceptr, lda: i32, W: CUdeviceptr, work: CUdeviceptr, lwork: i32, info: CUdeviceptr, params: syevjInfo)
+call cusolverDnCheevjBatched sync (handle: cusolverDnHandle, jobz: u32, uplo: u32, n: i32, A: CUdeviceptr, lda: i32, W: CUdeviceptr, work: CUdeviceptr, lwork: i32, info: CUdeviceptr, params: syevjInfo, batchSize: i32)
+call cusolverDnCheevjBatched_bufferSize sync (handle: cusolverDnHandle, jobz: u32, uplo: u32, n: i32, A: CUdeviceptr, lda: i32, W: CUdeviceptr, lwork: out i32, params: syevjInfo, batchSize: i32)
+call cusolverDnCheevj_bufferSize sync (handle: cusolverDnHandle, jobz: u32, uplo: u32, n: i32, A: CUdeviceptr, lda: i32, W: CUdeviceptr, lwork: out i32, params: syevjInfo)
+call cusolverDnCpotrf sync (handle: cusolverDnHandle, uplo: u32, n: i32, A: CUdeviceptr, lda: i32, Workspace: CUdeviceptr, Lwork: i32, devInfo: CUdeviceptr)
+call cusolverDnCpotrfBatched sync (handle: cusolverDnHandle, uplo: u32, n: i32, Aarray: CUdeviceptr, lda: i32, infoArray: CUdeviceptr, batchSize: i32)
+call cusolverDnCpotrf_bufferSize sync (handle: cusolverDnHandle, uplo: u32, n: i32, A: CUdeviceptr, lda: i32, Lwork: out i32)
+call cusolverDnCpotrs sync (handle: cusolverDnHandle, uplo: u32, n: i32, nrhs: i32, A: CUdeviceptr, lda: i32, B: CUdeviceptr, ldb: i32, devInfo: CUdeviceptr)
+call cusolverDnCpotrsBatched sync (handle: cusolverDnHandle, uplo: u32, n: i32, nrhs: i32, A: CUdeviceptr, lda: i32, B: CUdeviceptr, ldb: i32, d_info: CUdeviceptr, batchSize: i32)
+call cusolverDnCreate sync (handle: out cusolverDnHandle)
+call cusolverDnCreateGesvdjInfo sync (info: out gesvdjInfo)
+call cusolverDnCreateParams sync (params: out cusolverDnParams)
+call cusolverDnCreateSyevjInfo sync (info: out syevjInfo)
+call cusolverDnCsytrf sync (handle: cusolverDnHandle, uplo: u32, n: i32, A: CUdeviceptr, lda: i32, ipiv: CUdeviceptr, work: CUdeviceptr, lwork: i32, info: CUdeviceptr)
+call cusolverDnCsytrf_bufferSize sync (handle: cusolverDnHandle, n: i32, A: CUdeviceptr, lda: i32, lwork: out i32)
+call cusolverDnCungqr sync (handle: cusolverDnHandle, m: i32, n: i32, k: i32, A: CUdeviceptr, lda: i32, tau: CUdeviceptr, work: CUdeviceptr, lwork: i32, info: CUdeviceptr)
+call cusolverDnCungqr_bufferSize sync (handle: cusolverDnHandle, m: i32, n: i32, k: i32, A: CUdeviceptr, lda: i32, tau: CUdeviceptr, lwork: out i32)
+call cusolverDnCunmqr sync (handle: cusolverDnHandle, side: u32, trans: u32, m: i32, n: i32, k: i32, A: CUdeviceptr, lda: i32, tau: CUdeviceptr, C: CUdeviceptr, ldc: i32, work: CUdeviceptr, lwork: i32, devInfo: CUdeviceptr)
+call cusolverDnCunmqr_bufferSize sync (handle: cusolverDnHandle, side: u32, trans: u32, m: i32, n: i32, k: i32, A: CUdeviceptr, lda: i32, tau: CUdeviceptr, C: CUdeviceptr, ldc: i32, lwork: out i32)
+bent cusolverDnDestroy sync (handle: drop cusolverDnHandle)
+call cusolverDnDestroyGesvdjInfo sync (info: drop gesvdjInfo)
+call cusolverDnDestroyParams sync (params: drop cusolverDnParams)
+call cusolverDnDestroySyevjInfo sync (info: drop syevjInfo)
+call cusolverDnDgeqrf sync (handle: cusolverDnHandle, m: i32, n: i32, A: CUdeviceptr, lda: i32, TAU: CUdeviceptr, Workspace: CUdeviceptr, Lwork: i32, devInfo: CUdeviceptr)
+call cusolverDnDgeqrf_bufferSize sync (handle: cusolverDnHandle, m: i32, n: i32, A: CUdeviceptr, lda: i32, lwork: out i32)
+call cusolverDnDgesvd sync (handle: cusolverDnHandle, jobu: u8, jobvt: u8, m: i32, n: i32, A: CUdeviceptr, lda: i32, S: CUdeviceptr, U: CUdeviceptr, ldu: i32, VT: CUdeviceptr, ldvt: i32, work: CUdeviceptr, lwork: i32, rwork: CUdeviceptr, info: CUdeviceptr)
+call cusolverDnDgesvd_bufferSize sync (handle: cusolverDnHandle, m: i32, n: i32, lwork: out i32)
+call cusolverDnDgesvdaStridedBatched sync (handle: cusolverDnHandle, jobz: u32, rank: i32, m: i32, n: i32, d_A: CUdeviceptr, lda: i32, strideA: i64, d_S: CUdeviceptr, strideS: i64, d_U: CUdeviceptr, ldu: i32, strideU: i64, d_V: CUdeviceptr, ldv: i32, strideV: i64, d_work: CUdeviceptr, lwork: i32, d_info: CUdeviceptr, h_R_nrmF: out f64[batchSize], batchSize: i32)
+call cusolverDnDgesvdaStridedBatched_bufferSize sync (handle: cusolverDnHandle, jobz: u32, rank: i32, m: i32, n: i32, d_A: CUdeviceptr, lda: i32, strideA: i64, d_S: CUdeviceptr, strideS: i64, d_U: CUdeviceptr, ldu: i32, strideU: i64, d_V: CUdeviceptr, ldv: i32, strideV: i64, lwork: out i32, batchSize: i32)
+call cusolverDnDgesvdj sync (handle: cusolverDnHandle, jobz: u32, econ: i32, m: i32, n: i32, A: CUdeviceptr, lda: i32, S: CUdeviceptr, U: CUdeviceptr, ldu: i32, V: CUdeviceptr, ldv: i32, work: CUdeviceptr, lwork: i32, info: CUdeviceptr, params: gesvdjInfo)
+call cusolverDnDgesvdjBatched sync (handle: cusolverDnHandle, jobz: u32, m: i32, n: i32, A: CUdeviceptr, lda: i32, S: CUdeviceptr, U: CUdeviceptr, ldu: i32, V: CUdeviceptr, ldv: i32, work: CUdeviceptr, lwork: i32, info: CUdeviceptr, params: gesvdjInfo, batchSize: i32)
+call cusolverDnDgesvdjBatched_bufferSize sync (handle: cusolverDnHandle, jobz: u32, m: i32, n: i32, A: CUdeviceptr, lda: i32, S: CUdeviceptr, U: CUdeviceptr, ldu: i32, V: CUdeviceptr, ldv: i32, lwork: out i32, params: gesvdjInfo, batchSize: i32)
+call cusolverDnDgesvdj_bufferSize sync (handle: cusolverDnHandle, jobz: u32, econ: i32, m: i32, n: i32, A: CUdeviceptr, lda: i32, S: CUdeviceptr, U: CUdeviceptr, ldu: i32, V: CUdeviceptr, ldv: i32, lwork: out i32, params: gesvdjInfo)
+call cusolverDnDgetrf sync (handle: cusolverDnHandle, m: i32, n: i32, A: CUdeviceptr, lda: i32, Workspace: CUdeviceptr, devIpiv: CUdeviceptr, devInfo: CUdeviceptr)
+call cusolverDnDgetrf_bufferSize sync (handle: cusolverDnHandle, m: i32, n: i32, A: CUdeviceptr, lda: i32, Lwork: out i32)
+call cusolverDnDgetrs sync (handle: cusolverDnHandle, trans: u32, n: i32, nrhs: i32, A: CUdeviceptr, lda: i32, devIpiv: CUdeviceptr, B: CUdeviceptr, ldb: i32, devInfo: CUdeviceptr)
+call cusolverDnDorgqr sync (handle: cusolverDnHandle, m: i32, n: i32, k: i32, A: CUdeviceptr, lda: i32, tau: CUdeviceptr, work: CUdeviceptr, lwork: i32, info: CUdeviceptr)
+call cusolverDnDorgqr_bufferSize sync (handle: cusolverDnHandle, m: i32, n: i32, k: i32, A: CUdeviceptr, lda: i32, tau: CUdeviceptr, lwork: out i32)
+call cusolverDnDormqr sync (handle: cusolverDnHandle, side: u32, trans: u32, m: i32, n: i32, k: i32, A: CUdeviceptr, lda: i32, tau: CUdeviceptr, C: CUdeviceptr, ldc: i32, work: CUdeviceptr, lwork: i32, devInfo: CUdeviceptr)
+call cusolverDnDormqr_bufferSize sync (handle: cusolverDnHandle, side: u32, trans: u32, m: i32, n: i32, k: i32, A: CUdeviceptr, lda: i32, tau: CUdeviceptr, C: CUdeviceptr, ldc: i32, lwork: out i32)
+call cusolverDnDpotrf sync (handle: cusolverDnHandle, uplo: u32, n: i32, A: CUdeviceptr, lda: i32, Workspace: CUdeviceptr, Lwork: i32, devInfo: CUdeviceptr)
+call cusolverDnDpotrfBatched sync (handle: cusolverDnHandle, uplo: u32, n: i32, Aarray: CUdeviceptr, lda: i32, infoArray: CUdeviceptr, batchSize: i32)
+call cusolverDnDpotrf_bufferSize sync (handle: cusolverDnHandle, uplo: u32, n: i32, A: CUdeviceptr, lda: i32, Lwork: out i32)
+call cusolverDnDpotrs sync (handle: cusolverDnHandle, uplo: u32, n: i32, nrhs: i32, A: CUdeviceptr, lda: i32, B: CUdeviceptr, ldb: i32, devInfo: CUdeviceptr)
+call cusolverDnDpotrsBatched sync (handle: cusolverDnHandle, uplo: u32, n: i32, nrhs: i32, A: CUdeviceptr, lda: i32, B: CUdeviceptr, ldb: i32, d_info: CUdeviceptr, batchSize: i32)
+call cusolverDnDsyevd sync (handle: cusolverDnHandle, jobz: u32, uplo: u32, n: i32, A: CUdeviceptr, lda: i32, W: CUdeviceptr, work: CUdeviceptr, lwork: i32, info: CUdeviceptr)
+call cusolverDnDsyevd_bufferSize sync (handle: cusolverDnHandle, jobz: u32, uplo: u32, n: i32, A: CUdeviceptr, lda: i32, W: CUdeviceptr, lwork: out i32)
+call cusolverDnDsyevj sync (handle: cusolverDnHandle, jobz: u32, uplo: u32, n: i32, A: CUdeviceptr, lda: i32, W: CUdeviceptr, work: CUdeviceptr, lwork: i32, info: CUdeviceptr, params: syevjInfo)
+call cusolverDnDsyevjBatched sync (handle: cusolverDnHandle, jobz: u32, uplo: u32, n: i32, A: CUdeviceptr, lda: i32, W: CUdeviceptr, work: CUdeviceptr, lwork: i32, info: CUdeviceptr, params: syevjInfo, batchSize: i32)
+call cusolverDnDsyevjBatched_bufferSize sync (handle: cusolverDnHandle, jobz: u32, uplo: u32, n: i32, A: CUdeviceptr, lda: i32, W: CUdeviceptr, lwork: out i32, params: syevjInfo, batchSize: i32)
+call cusolverDnDsyevj_bufferSize sync (handle: cusolverDnHandle, jobz: u32, uplo: u32, n: i32, A: CUdeviceptr, lda: i32, W: CUdeviceptr, lwork: out i32, params: syevjInfo)
+call cusolverDnDsytrf sync (handle: cusolverDnHandle, uplo: u32, n: i32, A: CUdeviceptr, lda: i32, ipiv: CUdeviceptr, work: CUdeviceptr, lwork: i32, info: CUdeviceptr)
+call cusolverDnDsytrf_bufferSize sync (handle: cusolverDnHandle, n: i32, A: CUdeviceptr, lda: i32, lwork: out i32)
+bent cusolverDnSetStream sync (handle: cusolverDnHandle, streamId: CUstream)
+call cusolverDnSgeqrf sync (handle: cusolverDnHandle, m: i32, n: i32, A: CUdeviceptr, lda: i32, TAU: CUdeviceptr, Workspace: CUdeviceptr, Lwork: i32, devInfo: CUdeviceptr)
+call cusolverDnSgeqrf_bufferSize sync (handle: cusolverDnHandle, m: i32, n: i32, A: CUdeviceptr, lda: i32, lwork: out i32)
+call cusolverDnSgesvd sync (handle: cusolverDnHandle, jobu: u8, jobvt: u8, m: i32, n: i32, A: CUdeviceptr, lda: i32, S: CUdeviceptr, U: CUdeviceptr, ldu: i32, VT: CUdeviceptr, ldvt: i32, work: CUdeviceptr, lwork: i32, rwork: CUdeviceptr, info: CUdeviceptr)
+call cusolverDnSgesvd_bufferSize sync (handle: cusolverDnHandle, m: i32, n: i32, lwork: out i32)
+call cusolverDnSgesvdaStridedBatched sync (handle: cusolverDnHandle, jobz: u32, rank: i32, m: i32, n: i32, d_A: CUdeviceptr, lda: i32, strideA: i64, d_S: CUdeviceptr, strideS: i64, d_U: CUdeviceptr, ldu: i32, strideU: i64, d_V: CUdeviceptr, ldv: i32, strideV: i64, d_work: CUdeviceptr, lwork: i32, d_info: CUdeviceptr, h_R_nrmF: out f64[batchSize], batchSize: i32)
+call cusolverDnSgesvdaStridedBatched_bufferSize sync (handle: cusolverDnHandle, jobz: u32, rank: i32, m: i32, n: i32, d_A: CUdeviceptr, lda: i32, strideA: i64, d_S: CUdeviceptr, strideS: i64, d_U: CUdeviceptr, ldu: i32, strideU: i64, d_V: CUdeviceptr, ldv: i32, strideV: i64, lwork: out i32, batchSize: i32)
+call cusolverDnSgesvdj sync (handle: cusolverDnHandle, jobz: u32, econ: i32, m: i32, n: i32, A: CUdeviceptr, lda: i32, S: CUdeviceptr, U: CUdeviceptr, ldu: i32, V: CUdeviceptr, ldv: i32, work: CUdeviceptr, lwork: i32, info: CUdeviceptr, params: gesvdjInfo)
+call cusolverDnSgesvdjBatched sync (handle: cusolverDnHandle, jobz: u32, m: i32, n: i32, A: CUdeviceptr, lda: i32, S: CUdeviceptr, U: CUdeviceptr, ldu: i32, V: CUdeviceptr, ldv: i32, work: CUdeviceptr, lwork: i32, info: CUdeviceptr, params: gesvdjInfo, batchSize: i32)
+call cusolverDnSgesvdjBatched_bufferSize sync (handle: cusolverDnHandle, jobz: u32, m: i32, n: i32, A: CUdeviceptr, lda: i32, S: CUdeviceptr, U: CUdeviceptr, ldu: i32, V: CUdeviceptr, ldv: i32, lwork: out i32, params: gesvdjInfo, batchSize: i32)
+call cusolverDnSgesvdj_bufferSize sync (handle: cusolverDnHandle, jobz: u32, econ: i32, m: i32, n: i32, A: CUdeviceptr, lda: i32, S: CUdeviceptr, U: CUdeviceptr, ldu: i32, V: CUdeviceptr, ldv: i32, lwork: out i32, params: gesvdjInfo)
+call cusolverDnSgetrf sync (handle: cusolverDnHandle, m: i32, n: i32, A: CUdeviceptr, lda: i32, Workspace: CUdeviceptr, devIpiv: CUdeviceptr, devInfo: CUdeviceptr)
+call cusolverDnSgetrf_bufferSize sync (handle: cusolverDnHandle, m: i32, n: i32, A: CUdeviceptr, lda: i32, Lwork: out i32)
+call cusolverDnSgetrs sync (handle: cusolverDnHandle, trans: u32, n: i32, nrhs: i32, A: CUdeviceptr, lda: i32, devIpiv: CUdeviceptr, B: CUdeviceptr, ldb: i32, devInfo: CUdeviceptr)
+call cusolverDnSorgqr sync (handle: cusolverDnHandle, m: i32, n: i32, k: i32, A: CUdeviceptr, lda: i32, tau: CUdeviceptr, work: CUdeviceptr, lwork: i32, info: CUdeviceptr)
+call cusolverDnSorgqr_bufferSize sync (handle: cusolverDnHandle, m: i32, n: i32, k: i32, A: CUdeviceptr, lda: i32, tau: CUdeviceptr, lwork: out i32)
+call cusolverDnSormqr sync (handle: cusolverDnHandle, side: u32, trans: u32, m: i32, n: i32, k: i32, A: CUdeviceptr, lda: i32, tau: CUdeviceptr, C: CUdeviceptr, ldc: i32, work: CUdeviceptr, lwork: i32, devInfo: CUdeviceptr)
+call cusolverDnSormqr_bufferSize sync (handle: cusolverDnHandle, side: u32, trans: u32, m: i32, n: i32, k: i32, A: CUdeviceptr, lda: i32, tau: CUdeviceptr, C: CUdeviceptr, ldc: i32, lwork: out i32)
+call cusolverDnSpotrf sync (handle: cusolverDnHandle, uplo: u32, n: i32, A: CUdeviceptr, lda: i32, Workspace: CUdeviceptr, Lwork: i32, devInfo: CUdeviceptr)
+call cusolverDnSpotrfBatched sync (handle: cusolverDnHandle, uplo: u32, n: i32, Aarray: CUdeviceptr, lda: i32, infoArray: CUdeviceptr, batchSize: i32)
+call cusolverDnSpotrf_bufferSize sync (handle: cusolverDnHandle, uplo: u32, n: i32, A: CUdeviceptr, lda: i32, Lwork: out i32)
+call cusolverDnSpotrs sync (handle: cusolverDnHandle, uplo: u32, n: i32, nrhs: i32, A: CUdeviceptr, lda: i32, B: CUdeviceptr, ldb: i32, devInfo: CUdeviceptr)
+call cusolverDnSpotrsBatched sync (handle: cusolverDnHandle, uplo: u32, n: i32, nrhs: i32, A: CUdeviceptr, lda: i32, B: CUdeviceptr, ldb: i32, d_info: CUdeviceptr, batchSize: i32)
+call cusolverDnSsyevd sync (handle: cusolverDnHandle, jobz: u32, uplo: u32, n: i32, A: CUdeviceptr, lda: i32, W: CUdeviceptr, work: CUdeviceptr, lwork: i32, info: CUdeviceptr)
+call cusolverDnSsyevd_bufferSize sync (handle: cusolverDnHandle, jobz: u32, uplo: u32, n: i32, A: CUdeviceptr, lda: i32, W: CUdeviceptr, lwork: out i32)
+call cusolverDnSsyevj sync (handle: cusolverDnHandle, jobz: u32, uplo: u32, n: i32, A: CUdeviceptr, lda: i32, W: CUdeviceptr, work: CUdeviceptr, lwork: i32, info: CUdeviceptr, params: syevjInfo)
+call cusolverDnSsyevjBatched sync (handle: cusolverDnHandle, jobz: u32, uplo: u32, n: i32, A: CUdeviceptr, lda: i32, W: CUdeviceptr, work: CUdeviceptr, lwork: i32, info: CUdeviceptr, params: syevjInfo, batchSize: i32)
+call cusolverDnSsyevjBatched_bufferSize sync (handle: cusolverDnHandle, jobz: u32, uplo: u32, n: i32, A: CUdeviceptr, lda: i32, W: CUdeviceptr, lwork: out i32, params: syevjInfo, batchSize: i32)
+call cusolverDnSsyevj_bufferSize sync (handle: cusolverDnHandle, jobz: u32, uplo: u32, n: i32, A: CUdeviceptr, lda: i32, W: CUdeviceptr, lwork: out i32, params: syevjInfo)
+call cusolverDnSsytrf sync (handle: cusolverDnHandle, uplo: u32, n: i32, A: CUdeviceptr, lda: i32, ipiv: CUdeviceptr, work: CUdeviceptr, lwork: i32, info: CUdeviceptr)
+call cusolverDnSsytrf_bufferSize sync (handle: cusolverDnHandle, n: i32, A: CUdeviceptr, lda: i32, lwork: out i32)
+call cusolverDnXgeev sync (handle: cusolverDnHandle, params: cusolverDnParams, jobvl: u32, jobvr: u32, n: i64, dataTypeA: u32, A: CUdeviceptr, lda: i64, dataTypeW: u32, W: CUdeviceptr, dataTypeVL: u32, VL: CUdeviceptr, ldvl: i64, dataTypeVR: u32, VR: CUdeviceptr, ldvr: i64, computeType: u32, bufferOnDevice: CUdeviceptr, workspaceInBytesOnDevice: usize, bufferOnHost: beside[workspaceInBytesOnHost], workspaceInBytesOnHost: usize, info: CUdeviceptr)
+call cusolverDnXgeev_bufferSize sync (handle: cusolverDnHandle, params: cusolverDnParams, jobvl: u32, jobvr: u32, n: i64, dataTypeA: u32, A: CUdeviceptr, lda: i64, dataTypeW: u32, W: CUdeviceptr, dataTypeVL: u32, VL: CUdeviceptr, ldvl: i64, dataTypeVR: u32, VR: CUdeviceptr, ldvr: i64, computeType: u32, workspaceInBytesOnDevice: out usize, workspaceInBytesOnHost: out usize)
+call cusolverDnXgeqrf sync (handle: cusolverDnHandle, params: cusolverDnParams, m: i64, n: i64, dataTypeA: u32, A: CUdeviceptr, lda: i64, dataTypeTau: u32, tau: CUdeviceptr, computeType: u32, bufferOnDevice: CUdeviceptr, workspaceInBytesOnDevice: usize, bufferOnHost: beside[workspaceInBytesOnHost], workspaceInBytesOnHost: usize, info: CUdeviceptr)
+call cusolverDnXgeqrf_bufferSize sync (handle: cusolverDnHandle, params: cusolverDnParams, m: i64, n: i64, dataTypeA: u32, A: CUdeviceptr, lda: i64, dataTypeTau: u32, tau: CUdeviceptr, computeType: u32, workspaceInBytesOnDevice: out usize, workspaceInBytesOnHost: out usize)
+call cusolverDnXgesvdjSetMaxSweeps sync (info: gesvdjInfo, max_sweeps: i32)
+call cusolverDnXgesvdjSetSortEig sync (info: gesvdjInfo, sort_svd: i32)
+call cusolverDnXgesvdjSetTolerance sync (info: gesvdjInfo, tolerance: f64)
+call cusolverDnXpotrf sync (handle: cusolverDnHandle, params: cusolverDnParams, uplo: u32, n: i64, dataTypeA: u32, A: CUdeviceptr, lda: i64, computeType: u32, bufferOnDevice: CUdeviceptr, workspaceInBytesOnDevice: usize, bufferOnHost: beside[workspaceInBytesOnHost], workspaceInBytesOnHost: usize, info: CUdeviceptr)
+call cusolverDnXpotrf_bufferSize sync (handle: cusolverDnHandle, params: cusolverDnParams, uplo: u32, n: i64, dataTypeA: u32, A: CUdeviceptr, lda: i64, computeType: u32, workspaceInBytesOnDevice: out usize, workspaceInBytesOnHost: out usize)
+call cusolverDnXpotrs sync (handle: cusolverDnHandle, params: cusolverDnParams, uplo: u32, n: i64, nrhs: i64, dataTypeA: u32, A: CUdeviceptr, lda: i64, dataTypeB: u32, B: CUdeviceptr, ldb: i64, info: CUdeviceptr)
+call cusolverDnXsyevBatched sync (handle: cusolverDnHandle, params: cusolverDnParams, jobz: u32, uplo: u32, n: i64, dataTypeA: u32, A: CUdeviceptr, lda: i64, dataTypeW: u32, W: CUdeviceptr, computeType: u32, bufferOnDevice: CUdeviceptr, workspaceInBytesOnDevice: usize, bufferOnHost: beside[workspaceInBytesOnHost], workspaceInBytesOnHost: usize, info: CUdeviceptr, batchSize: i64)
+call cusolverDnXsyevBatched_bufferSize sync (handle: cusolverDnHandle, params: cusolverDnParams, jobz: u32, uplo: u32, n: i64, dataTypeA: u32, A: CUdeviceptr, lda: i64, dataTypeW: u32, W: CUdeviceptr, computeType: u32, workspaceInBytesOnDevice: out usize, workspaceInBytesOnHost: out usize, batchSize: i64)
+call cusolverDnXsyevd sync (handle: cusolverDnHandle, params: cusolverDnParams, jobz: u32, uplo: u32, n: i64, dataTypeA: u32, A: CUdeviceptr, lda: i64, dataTypeW: u32, W: CUdeviceptr, computeType: u32, bufferOnDevice: CUdeviceptr, workspaceInBytesOnDevice: usize, bufferOnHost: beside[workspaceInBytesOnHost], workspaceInBytesOnHost: usize, info: CUdeviceptr)
+call cusolverDnXsyevd_bufferSize sync (handle: cusolverDnHandle, params: cusolverDnParams, jobz: u32, uplo: u32, n: i64, dataTypeA: u32, A: CUdeviceptr, lda: i64, dataTypeW: u32, W: CUdeviceptr, computeType: u32, workspaceInBytesOnDevice: out usize, workspaceInBytesOnHost: out usize)
+call cusolverDnXsytrs sync (handle: cusolverDnHandle, uplo: u32, n: i64, nrhs: i64, dataTypeA: u32, A: CUdeviceptr, lda: i64, ipiv: CUdeviceptr, dataTypeB: u32, B: CUdeviceptr, ldb: i64, bufferOnDevice: CUdeviceptr, workspaceInBytesOnDevice: usize, bufferOnHost: beside[workspaceInBytesOnHost], workspaceInBytesOnHost: usize, info: CUdeviceptr)
+call cusolverDnXsytrs_bufferSize sync (handle: cusolverDnHandle, uplo: u32, n: i64, nrhs: i64, dataTypeA: u32, A: CUdeviceptr, lda: i64, ipiv: CUdeviceptr, dataTypeB: u32, B: CUdeviceptr, ldb: i64, workspaceInBytesOnDevice: out usize, workspaceInBytesOnHost: out usize)
+call cusolverDnZgeqrf sync (handle: cusolverDnHandle, m: i32, n: i32, A: CUdeviceptr, lda: i32, TAU: CUdeviceptr, Workspace: CUdeviceptr, Lwork: i32, devInfo: CUdeviceptr)
+call cusolverDnZgeqrf_bufferSize sync (handle: cusolverDnHandle, m: i32, n: i32, A: CUdeviceptr, lda: i32, lwork: out i32)
+call cusolverDnZgesvd sync (handle: cusolverDnHandle, jobu: u8, jobvt: u8, m: i32, n: i32, A: CUdeviceptr, lda: i32, S: CUdeviceptr, U: CUdeviceptr, ldu: i32, VT: CUdeviceptr, ldvt: i32, work: CUdeviceptr, lwork: i32, rwork: CUdeviceptr, info: CUdeviceptr)
+call cusolverDnZgesvd_bufferSize sync (handle: cusolverDnHandle, m: i32, n: i32, lwork: out i32)
+call cusolverDnZgesvdaStridedBatched sync (handle: cusolverDnHandle, jobz: u32, rank: i32, m: i32, n: i32, d_A: CUdeviceptr, lda: i32, strideA: i64, d_S: CUdeviceptr, strideS: i64, d_U: CUdeviceptr, ldu: i32, strideU: i64, d_V: CUdeviceptr, ldv: i32, strideV: i64, d_work: CUdeviceptr, lwork: i32, d_info: CUdeviceptr, h_R_nrmF: out f64[batchSize], batchSize: i32)
+call cusolverDnZgesvdaStridedBatched_bufferSize sync (handle: cusolverDnHandle, jobz: u32, rank: i32, m: i32, n: i32, d_A: CUdeviceptr, lda: i32, strideA: i64, d_S: CUdeviceptr, strideS: i64, d_U: CUdeviceptr, ldu: i32, strideU: i64, d_V: CUdeviceptr, ldv: i32, strideV: i64, lwork: out i32, batchSize: i32)
+call cusolverDnZgesvdj sync (handle: cusolverDnHandle, jobz: u32, econ: i32, m: i32, n: i32, A: CUdeviceptr, lda: i32, S: CUdeviceptr, U: CUdeviceptr, ldu: i32, V: CUdeviceptr, ldv: i32, work: CUdeviceptr, lwork: i32, info: CUdeviceptr, params: gesvdjInfo)
+call cusolverDnZgesvdjBatched sync (handle: cusolverDnHandle, jobz: u32, m: i32, n: i32, A: CUdeviceptr, lda: i32, S: CUdeviceptr, U: CUdeviceptr, ldu: i32, V: CUdeviceptr, ldv: i32, work: CUdeviceptr, lwork: i32, info: CUdeviceptr, params: gesvdjInfo, batchSize: i32)
+call cusolverDnZgesvdjBatched_bufferSize sync (handle: cusolverDnHandle, jobz: u32, m: i32, n: i32, A: CUdeviceptr, lda: i32, S: CUdeviceptr, U: CUdeviceptr, ldu: i32, V: CUdeviceptr, ldv: i32, lwork: out i32, params: gesvdjInfo, batchSize: i32)
+call cusolverDnZgesvdj_bufferSize sync (handle: cusolverDnHandle, jobz: u32, econ: i32, m: i32, n: i32, A: CUdeviceptr, lda: i32, S: CUdeviceptr, U: CUdeviceptr, ldu: i32, V: CUdeviceptr, ldv: i32, lwork: out i32, params: gesvdjInfo)
+call cusolverDnZgetrf sync (handle: cusolverDnHandle, m: i32, n: i32, A: CUdeviceptr, lda: i32, Workspace: CUdeviceptr, devIpiv: CUdeviceptr, devInfo: CUdeviceptr)
+call cusolverDnZgetrf_bufferSize sync (handle: cusolverDnHandle, m: i32, n: i32, A: CUdeviceptr, lda: i32, Lwork: out i32)
+call cusolverDnZgetrs sync (handle: cusolverDnHandle, trans: u32, n: i32, nrhs: i32, A: CUdeviceptr, lda: i32, devIpiv: CUdeviceptr, B: CUdeviceptr, ldb: i32, devInfo: CUdeviceptr)
+call cusolverDnZheevd sync (handle: cusolverDnHandle, jobz: u32, uplo: u32, n: i32, A: CUdeviceptr, lda: i32, W: CUdeviceptr, work: CUdeviceptr, lwork: i32, info: CUdeviceptr)
+call cusolverDnZheevd_bufferSize sync (handle: cusolverDnHandle, jobz: u32, uplo: u32, n: i32, A: CUdeviceptr, lda: i32, W: CUdeviceptr, lwork: out i32)
+call cusolverDnZheevj sync (handle: cusolverDnHandle, jobz: u32, uplo: u32, n: i32, A: CUdeviceptr, lda: i32, W: CUdeviceptr, work: CUdeviceptr, lwork: i32, info: CUdeviceptr, params: syevjInfo)
+call cusolverDnZheevjBatched sync (handle: cusolverDnHandle, jobz: u32, uplo: u32, n: i32, A: CUdeviceptr, lda: i32, W: CUdeviceptr, work: CUdeviceptr, lwork: i32, info: CUdeviceptr, params: syevjInfo, batchSize: i32)
+call cusolverDnZheevjBatched_bufferSize sync (handle: cusolverDnHandle, jobz: u32, uplo: u32, n: i32, A: CUdeviceptr, lda: i32, W: CUdeviceptr, lwork: out i32, params: syevjInfo, batchSize: i32)
+call cusolverDnZheevj_bufferSize sync (handle: cusolverDnHandle, jobz: u32, uplo: u32, n: i32, A: CUdeviceptr, lda: i32, W: CUdeviceptr, lwork: out i32, params: syevjInfo)
+call cusolverDnZpotrf sync (handle: cusolverDnHandle, uplo: u32, n: i32, A: CUdeviceptr, lda: i32, Workspace: CUdeviceptr, Lwork: i32, devInfo: CUdeviceptr)
+call cusolverDnZpotrfBatched sync (handle: cusolverDnHandle, uplo: u32, n: i32, Aarray: CUdeviceptr, lda: i32, infoArray: CUdeviceptr, batchSize: i32)
+call cusolverDnZpotrf_bufferSize sync (handle: cusolverDnHandle, uplo: u32, n: i32, A: CUdeviceptr, lda: i32, Lwork: out i32)
+call cusolverDnZpotrs sync (handle: cusolverDnHandle, uplo: u32, n: i32, nrhs: i32, A: CUdeviceptr, lda: i32, B: CUdeviceptr, ldb: i32, devInfo: CUdeviceptr)
+call cusolverDnZpotrsBatched sync (handle: cusolverDnHandle, uplo: u32, n: i32, nrhs: i32, A: CUdeviceptr, lda: i32, B: CUdeviceptr, ldb: i32, d_info: CUdeviceptr, batchSize: i32)
+call cusolverDnZsytrf sync (handle: cusolverDnHandle, uplo: u32, n: i32, A: CUdeviceptr, lda: i32, ipiv: CUdeviceptr, work: CUdeviceptr, lwork: i32, info: CUdeviceptr)
+call cusolverDnZsytrf_bufferSize sync (handle: cusolverDnHandle, n: i32, A: CUdeviceptr, lda: i32, lwork: out i32)
+call cusolverDnZungqr sync (handle: cusolverDnHandle, m: i32, n: i32, k: i32, A: CUdeviceptr, lda: i32, tau: CUdeviceptr, work: CUdeviceptr, lwork: i32, info: CUdeviceptr)
+call cusolverDnZungqr_bufferSize sync (handle: cusolverDnHandle, m: i32, n: i32, k: i32, A: CUdeviceptr, lda: i32, tau: CUdeviceptr, lwork: out i32)
+call cusolverDnZunmqr sync (handle: cusolverDnHandle, side: u32, trans: u32, m: i32, n: i32, k: i32, A: CUdeviceptr, lda: i32, tau: CUdeviceptr, C: CUdeviceptr, ldc: i32, work: CUdeviceptr, lwork: i32, devInfo: CUdeviceptr)
+call cusolverDnZunmqr_bufferSize sync (handle: cusolverDnHandle, side: u32, trans: u32, m: i32, n: i32, k: i32, A: CUdeviceptr, lda: i32, tau: CUdeviceptr, C: CUdeviceptr, ldc: i32, lwork: out i32)
+
+# The rest of the documentation's.
+absent cusolverDnCCgels cusolverDnCCgels_bufferSize cusolverDnCCgesv cusolverDnCCgesv_bufferSize
+absent cusolverDnCEgels cusolverDnCEgels_bufferSize cusolverDnCEgesv cusolverDnCEgesv_bufferSize
+absent cusolverDnCKgels cusolverDnCKgels_bufferSize cusolverDnCKgesv cusolverDnCKgesv_bufferSize
+absent cusolverDnCYgels cusolverDnCYgels_bufferSize cusolverDnCYgesv cusolverDnCYgesv_bufferSize
+absent cusolverDnCgebrd cusolverDnCgebrd_bufferSize cusolverDnCheevdx cusolverDnCheevdx_bufferSize
+absent cusolverDnChegvd cusolverDnChegvd_bufferSize cusolverDnChegvdx cusolverDnChegvdx_bufferSize
+absent cusolverDnChegvj cusolverDnChegvj_bufferSize cusolverDnChetrd cusolverDnChetrd_bufferSize
+absent cusolverDnClaswp cusolverDnClauum cusolverDnClauum_bufferSize cusolverDnCpotri
+absent cusolverDnCpotri_bufferSize cusolverDnCsytri cusolverDnCsytri_bufferSize cusolverDnCungbr
+absent cusolverDnCungbr_bufferSize cusolverDnCungtr cusolverDnCungtr_bufferSize cusolverDnCunmtr
+absent cusolverDnCunmtr_bufferSize cusolverDnDBgels cusolverDnDBgels_bufferSize cusolverDnDBgesv
+absent cusolverDnDBgesv_bufferSize cusolverDnDDgels cusolverDnDDgels_bufferSize cusolverDnDDgesv
+absent cusolverDnDDgesv_bufferSize cusolverDnDHgels cusolverDnDHgels_bufferSize cusolverDnDHgesv
+absent cusolverDnDHgesv_bufferSize cusolverDnDSgels cusolverDnDSgels_bufferSize cusolverDnDSgesv
+absent cusolverDnDSgesv_bufferSize cusolverDnDXgels cusolverDnDXgels_bufferSize cusolverDnDXgesv
+absent cusolverDnDXgesv_bufferSize cusolverDnDgebrd cusolverDnDgebrd_bufferSize cusolverDnDlaswp
+absent cusolverDnDlauum cusolverDnDlauum_bufferSize cusolverDnDorgbr cusolverDnDorgbr_bufferSize
+absent cusolverDnDorgtr cusolverDnDorgtr_bufferSize cusolverDnDormtr cusolverDnDormtr_bufferSize
+absent cusolverDnDpotri cusolverDnDpotri_bufferSize cusolverDnDsyevdx cusolverDnDsyevdx_bufferSize
+absent cusolverDnDsygvd cusolverDnDsygvd_bufferSize cusolverDnDsygvdx cusolverDnDsygvdx_bufferSize
+absent cusolverDnDsygvj cusolverDnDsygvj_bufferSize cusolverDnDsytrd cusolverDnDsytrd_bufferSize
+absent cusolverDnDsytri cusolverDnDsytri_bufferSize cusolverDnGeqrf cusolverDnGeqrf_bufferSize
+absent cusolverDnGesvd cusolverDnGesvd_bufferSize cusolverDnGetDeterministicMode
+absent cusolverDnGetEmulationSpecialValuesSupport cusolverDnGetEmulationStrategy
+absent cusolverDnGetFixedPointEmulationMantissaBitOffset
+absent cusolverDnGetFixedPointEmulationMantissaControl
+absent cusolverDnGetFixedPointEmulationMaxMantissaBitCount cusolverDnGetMathMode cusolverDnGetStream
+absent cusolverDnGetrf cusolverDnGetrf_bufferSize cusolverDnGetrs cusolverDnIRSInfosCreate
+absent cusolverDnIRSInfosDestroy cusolverDnIRSInfosGetMaxIters cusolverDnIRSInfosGetNiters
+absent cusolverDnIRSInfosGetOuterNiters cusolverDnIRSInfosGetResidualHistory
+absent cusolverDnIRSInfosRequestResidual cusolverDnIRSParamsCreate cusolverDnIRSParamsDestroy
+absent cusolverDnIRSParamsDisableFallback cusolverDnIRSParamsEnableFallback
+absent cusolverDnIRSParamsGetMaxIters cusolverDnIRSParamsSetMaxIters
+absent cusolverDnIRSParamsSetMaxItersInner cusolverDnIRSParamsSetRefinementSolver
+absent cusolverDnIRSParamsSetSolverLowestPrecision cusolverDnIRSParamsSetSolverMainPrecision
+absent cusolverDnIRSParamsSetSolverPrecisions cusolverDnIRSParamsSetTol
+absent cusolverDnIRSParamsSetTolInner cusolverDnIRSXgels cusolverDnIRSXgels_bufferSize
+absent cusolverDnIRSXgesv cusolverDnIRSXgesv_bufferSize cusolverDnLoggerForceDisable
+absent cusolverDnLoggerOpenFile cusolverDnLoggerSetCallback cusolverDnLoggerSetFile
+absent cusolverDnLoggerSetLevel cusolverDnLoggerSetMask cusolverDnPotrf cusolverDnPotrf_bufferSize
+absent cusolverDnPotrs cusolverDnSBgels cusolverDnSBgels_bufferSize cusolverDnSBgesv
+absent cusolverDnSBgesv_bufferSize cusolverDnSHgels cusolverDnSHgels_bufferSize cusolverDnSHgesv
+absent cusolverDnSHgesv_bufferSize cusolverDnSSgels cusolverDnSSgels_bufferSize cusolverDnSSgesv
+absent cusolverDnSSgesv_bufferSize cusolverDnSXgels cusolverDnSXgels_bufferSize cusolverDnSXgesv
+absent cusolverDnSXgesv_bufferSize cusolverDnSetAdvOptions cusolverDnSetDeterministicMode
+absent cusolverDnSetEmulationSpecialValuesSupport cusolverDnSetEmulationStrategy
+absent cusolverDnSetFixedPointEmulationMantissaBitOffset
+absent cusolverDnSetFixedPointEmulationMantissaControl
+absent cusolverDnSetFixedPointEmulationMaxMantissaBitCount cusolverDnSetMathMode cusolverDnSgebrd
+absent cusolverDnSgebrd_bufferSize cusolverDnSlaswp cusolverDnSlauum cusolverDnSlauum_bufferSize
+absent cusolverDnSorgbr cusolverDnSorgbr_bufferSize cusolverDnSorgtr cusolverDnSorgtr_bufferSize
+absent cusolverDnSormtr cusolverDnSormtr_bufferSize cusolverDnSpotri cusolverDnSpotri_bufferSize
+absent cusolverDnSsyevdx cusolverDnSsyevdx_bufferSize cusolverDnSsygvd cusolverDnSsygvd_bufferSize
+absent cusolverDnSsygvdx cusolverDnSsygvdx_bufferSize cusolverDnSsygvj cusolverDnSsygvj_bufferSize
+absent cusolverDnSsytrd cusolverDnSsytrd_bufferSize cusolverDnSsytri cusolverDnSsytri_bufferSize
+absent cusolverDnSyevd cusolverDnSyevd_bufferSize cusolverDnSyevdx cusolverDnSyevdx_bufferSize
+absent cusolverDnXgesvd cusolverDnXgesvd_bufferSize cusolverDnXgesvdjGetResidual
+absent cusolverDnXgesvdjGetSweeps cusolverDnXgesvdp cusolverDnXgesvdp_bufferSize cusolverDnXgesvdr
+absent cusolverDnXgesvdr_bufferSize cusolverDnXgetrf cusolverDnXgetrf_bufferSize cusolverDnXgetrs
+absent cusolverDnXlarft cusolverDnXlarft_bufferSize cusolverDnXpolar cusolverDnXpolar_bufferSize
+absent cusolverDnXstedc cusolverDnXstedc_bufferSize cusolverDnXsyevdx cusolverDnXsyevdx_bufferSize
+absent cusolverDnXsyevjGetResidual cusolverDnXsyevjGetSweeps cusolverDnXsyevjSetMaxSweeps
+absent cusolverDnXsyevjSetSortEig cusolverDnXsyevjSetTolerance cusolverDnXsygvd
+absent cusolverDnXsygvd_bufferSize cusolverDnXsygvdx cusolverDnXsygvdx_bufferSize cusolverDnXtrtri
+absent cusolverDnXtrtri_bufferSize cusolverDnZCgels cusolverDnZCgels_bufferSize cusolverDnZCgesv
+absent cusolverDnZCgesv_bufferSize cusolverDnZEgels cusolverDnZEgels_bufferSize cusolverDnZEgesv
+absent cusolverDnZEgesv_bufferSize cusolverDnZKgels cusolverDnZKgels_bufferSize cusolverDnZKgesv
+absent cusolverDnZKgesv_bufferSize cusolverDnZYgels cusolverDnZYgels_bufferSize cusolverDnZYgesv
+absent cusolverDnZYgesv_bufferSize cusolverDnZZgels cusolverDnZZgels_bufferSize cusolverDnZZgesv
+absent cusolverDnZZgesv_bufferSize cusolverDnZgebrd cusolverDnZgebrd_bufferSize cusolverDnZheevdx
+absent cusolverDnZheevdx_bufferSize cusolverDnZhegvd cusolverDnZhegvd_bufferSize cusolverDnZhegvdx
+absent cusolverDnZhegvdx_bufferSize cusolverDnZhegvj cusolverDnZhegvj_bufferSize cusolverDnZhetrd
+absent cusolverDnZhetrd_bufferSize cusolverDnZlaswp cusolverDnZlauum cusolverDnZlauum_bufferSize
+absent cusolverDnZpotri cusolverDnZpotri_bufferSize cusolverDnZsytri cusolverDnZsytri_bufferSize
+absent cusolverDnZungbr cusolverDnZungbr_bufferSize cusolverDnZungtr cusolverDnZungtr_bufferSize
+absent cusolverDnZunmtr cusolverDnZunmtr_bufferSize

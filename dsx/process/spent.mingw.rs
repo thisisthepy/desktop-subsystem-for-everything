@@ -448,6 +448,8 @@ pub fn attached(_channel: &Channel, _from: Option<Instant>) {
 /// Why a thread left the kernel's code in the middle.
 #[derive(Debug, Clone, Copy)]
 pub enum Leaves {
+    /// By the function that is there for that, with nothing asked of the hypervisor.
+    Itself,
     Fault,
     Stopped,
     WithoutPiece,
@@ -463,6 +465,7 @@ pub fn leaves(_channel: &Channel, _why: Leaves, _call: Option<u64>) {
         /// No call has a number like this.
         const NO_CALL: u64 = 1024;
         let work = match _why {
+            Leaves::Itself => Work::LeftByItself,
             Leaves::Fault => Work::LeftAtFault,
             Leaves::Stopped => Work::LeftStopped,
             Leaves::WithoutPiece => Work::LeftWithoutPiece,
@@ -707,12 +710,24 @@ impl Attach for Timed<'_> {
         self.to.noted(guest, len);
     }
 
-    fn has_room(&self, guest: u64) {
-        self.to.has_room(guest);
+    fn taken(&self, guest: u64, len: u64) {
+        self.to.taken(guest, len);
+    }
+
+    fn tidy(&self) {
+        self.to.tidy();
+    }
+
+    fn has_room(&self, guest: u64, fill: bool) {
+        self.to.has_room(guest, fill);
     }
 
     fn release(&self, memory: Memory) -> Result<(), Self::Error> {
         self.count(3, || Attach::release(self.to, memory))
+    }
+
+    fn empties(&self, memory: Memory) -> Result<(), Self::Error> {
+        self.count(3, || Attach::empties(self.to, memory))
     }
 
     fn host<T>(&self, step: Step, work: impl FnOnce() -> T) -> T {

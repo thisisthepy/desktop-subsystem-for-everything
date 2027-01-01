@@ -7,14 +7,27 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus};
 
-use crate::lock::Lock;
+use dsx_files::lock::Lock;
 
 /// The file says so itself.
 pub fn kernel_left(_state: &Path, _wait: bool) -> io::Result<bool> {
     Ok(false)
 }
 
-pub fn start(lock: &Lock, _state: &Path, kernel: &mut Command) -> io::Result<Child> {
+/// The host itself knows which ones run.
+#[derive(Debug, Default)]
+pub struct Kernels {}
+
+impl Kernels {
+    pub fn start(&self, lock: &Lock, _state: &Path, kernel: &mut Command) -> io::Result<Child> {
+        start(lock, kernel)
+    }
+
+    /// It held the file no longer than it ran.
+    pub fn ended(&self, _state: &Path, _process: u32) {}
+}
+
+fn start(lock: &Lock, kernel: &mut Command) -> io::Result<Child> {
     let file = lock.give().as_raw_fd();
     // SAFETY: only calls that may be made between a fork and an exec. The signals this service
     // waits for ([`crate::session_end`]) are blocked in it, and are not to be in the kernel.

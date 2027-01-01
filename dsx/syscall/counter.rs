@@ -87,6 +87,15 @@ impl std::fmt::Display for Unsure {
     }
 }
 
+/// Why nothing could be told last of the counter of a compartment of this process, for whoever says that its
+/// code asks its kernel for the time. `None` where that never was so.
+pub fn untold() -> Option<Unsure> {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    return host::last();
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    None
+}
+
 /// The counter that the code in a compartment and the kernel's process both read, or why there is
 /// none: programs then ask the kernel for the time. On a host where it takes a compartment to say,
 /// one is made for it, once in a process.

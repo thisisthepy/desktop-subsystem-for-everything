@@ -1,0 +1,16 @@
+<Project>
+  <!--
+    The window that the settings apps of every subsystem share: how it looks (Theme.xaml), its
+    navigation pane, its controls for screen readers, and what it does with its memory. A WPF app
+    imports this file, merges Theme.xaml after the library's dictionaries in its App.xaml, and calls
+    Look.Speak at its start and WindowLook.Attach for its window.
+  -->
+  <ItemGroup>
+    <Compile Include="$(MSBuildThisFileDirectory)*.cs" Link="Shared\%(Filename)%(Extension)" />
+    <Page Include="$(MSBuildThisFileDirectory)Theme.xaml" Link="Theme.xaml" />
+    <Page Include="$(MSBuildThisFileDirectory)TitleBarStyle.xaml" Link="TitleBarStyle.xaml" />
+    <Page Include="$(MSBuildThisFileDirectory)GuideWindow.xaml" Link="GuideWindow.xaml" />
+    <Using Include="Dsx.Setup.UiLanguage" Alias="UiLanguage" />
+    <Using Include="Dsx.Setup.KoreanWords" Alias="KoreanWords" />
+  </ItemGroup>
+</Project>

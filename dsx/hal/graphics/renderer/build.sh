@@ -7,7 +7,8 @@
 # Usage: build.sh [scratch dir] [out dir] [config] [--test-library]
 #
 # --test-library also builds the shared library the renderer's own tests load
-# (dist/test/libgfxstream_backend.so). Nothing ships it.
+# (dist/test/libgfxstream_backend.so), and those that need none (dsx_*_test).
+# Nothing ships them.
 set -euo pipefail
 
 test_library=0

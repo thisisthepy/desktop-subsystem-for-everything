@@ -199,7 +199,11 @@ pub fn hand(space: &mut Space<'_>, symbols: &Symbols, given: &Given<'_>) -> Resu
         const ENABLED: u32 = 1;
         /// Drivers that somebody signed for a test are taken as well. Every loader says so when the computer's settings of
         /// the start have that option, which then is among the words of the command line, where any program finds it.
-        const FOR_TESTS: u32 = 2;
+        ///
+        /// What a loader says it with is 8, by what is written of the kernel and of another free loader. The 2 is what the
+        /// system tells programs, and with it alone such a driver was refused. The screen's driver tells what the system
+        /// made of this.
+        const FOR_TESTS: u32 = 2 | 8;
         let is_for_tests = given.options.split(' ').any(|word| word == TESTSIGNING);
         let options = ENABLED | if is_for_tests { FOR_TESTS } else { 0 };
         signatures.number("CodeIntegrityOptions", options)?;

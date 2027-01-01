@@ -1,0 +1,22 @@
+[package]
+name = "dsw-guest-link"
+version = "0.1.0"
+description = "How a program of the guest's system talks with the host"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+path = "lib.rs"
+
+[target.'cfg(windows)'.dependencies]
+dsx-transport = { path = "../../../../dsx/protocol/transport" }
+windows-sys = { version = "0.61", features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Threading",
+] }

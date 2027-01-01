@@ -37,6 +37,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Memory",
     # The host's clock as both processes of a channel read it, for `counts`.
     "Win32_System_Performance",
+    # The ID registers of an ARM64 computer's processors, which say what they need of the way into the kernel.
+    "Win32_System_Registry",
     # Which processors are two threads of one core, for the counter.
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
@@ -55,6 +57,8 @@ libc = "0.2"
 windows-sys = { version = "0.61", features = [
     # The test that has a process hold none of its pages while code writes to them.
     "Win32_System_Memory",
+    # Where the pages are that examples/lost.rs has leave memory.
+    "Win32_System_ProcessStatus",
     "Win32_System_SystemInformation",
     "Win32_System_WindowsProgramming",
 ] }

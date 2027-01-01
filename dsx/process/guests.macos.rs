@@ -8,7 +8,7 @@ use super::{Begins, Guests, Host};
 use crate::kernel::{Asked, Guest};
 use crate::kernel_place::Place;
 use crate::named::Program;
-use dsx_kernel::spaces::{KernelMaps, KernelPlace};
+use dsx_kernel::spaces::{KernelMaps, KernelPlace, Ring};
 use dsx_memory::Pool;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -60,13 +60,19 @@ impl Host for ThisHost {
     /// `HOSTED_INSIDE` in the kernel's Kconfig says the same of its kernel.
     const RUNS_KERNEL: bool = true;
 
+    /// What an ARM64 processor needs is on the way into the kernel, and not in its image.
+    fn branches(&self) -> u32 {
+        0
+    }
+
     /// A compartment is given each piece of the kernel's memory by itself, so nothing has to follow.
     fn kernel_inside(&self, place: &KernelPlace) -> bool {
         self.kernel.memory(place)
     }
 
-    fn kernel_rings(&self, rings: &[usize]) -> bool {
-        self.kernel.is_inside() && self.rings.set(rings.to_vec()).is_ok()
+    fn kernel_rings(&self, rings: &[Ring]) -> bool {
+        let numbers = rings.iter().map(|ring| ring.number).collect();
+        self.kernel.is_inside() && self.rings.set(numbers).is_ok()
     }
 
     fn kernel_maps(&self, maps: &KernelMaps) -> Option<u64> {

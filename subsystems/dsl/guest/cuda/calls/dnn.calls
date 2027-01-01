@@ -1,0 +1,188 @@
+# NVIDIA's cuDNN as DSL carries it (libcudnn.so.9), beside the driver API of cuda.calls, whose types
+# these are. How a line is read is said in src/generate.rs. The names and arguments are those of
+# NVIDIA's public documentation.
+#
+# Those that are here are all that PyTorch 2.9.1 and 2.16.0 and TensorFlow 2.22.1 call, and cudnnDestroy. Tensors are the device's:
+# only their addresses go to the host. A `number` is one of the program's, as cuDNN takes them.
+#
+# What only describes (a tensor, a filter, a convolution, an activation) stays in the guest, and is
+# `described` to the host with each call that uses it: programs make such ones for every layer they
+# run, and each would be several calls. So are the addresses of one execution of a graph (its variant
+# pack).
+
+# As cudnnStatus_t says them.
+errors unsupported=3000 handle=2000 invalid=2000 lost=4000
+
+struct cudnnAlgoPerf 48
+# A description, as src/described.rs has it.
+struct cudnnDescription 128
+
+bent cudnnBackendCreateDescriptor sync (descriptorType: u32, descriptor: out cudnnBackendDescriptor)
+bent cudnnBackendDestroyDescriptor sync (descriptor: drop cudnnBackendDescriptor)
+guest cudnnBackendExecute (handle: ptr, executionPlan: ptr, variantPack: ptr)
+bent cudnnBackendFinalize sync (descriptor: cudnnBackendDescriptor)
+guest cudnnBackendGetAttribute (descriptor: ptr, attributeName: u32, attributeType: u32, requestedElementCount: i64, elementCount: ptr, arrayOfElements: ptr)
+guest cudnnBackendSetAttribute (descriptor: ptr, attributeName: u32, attributeType: u32, elementCount: i64, arrayOfElements: ptr)
+call cudnnBatchNormalizationBackwardEx sync (handle: cudnnHandle, mode: u32, bnOps: u32, alphaDataDiff: number, betaDataDiff: number, alphaParamDiff: number, betaParamDiff: number, xDesc: described, xData: CUdeviceptr, yDesc: described, yData: CUdeviceptr, dyDesc: described, dyData: CUdeviceptr, dzDesc: described, dzData: CUdeviceptr, dxDesc: described, dxData: CUdeviceptr, dBnScaleBiasDesc: described, bnScaleData: CUdeviceptr, bnBiasData: CUdeviceptr, dBnScaleData: CUdeviceptr, dBnBiasData: CUdeviceptr, epsilon: f64, savedMean: CUdeviceptr, savedInvVariance: CUdeviceptr, activationDesc: described, workSpace: CUdeviceptr, workSpaceSizeInBytes: usize, reserveSpace: CUdeviceptr, reserveSpaceSizeInBytes: usize)
+call cudnnBatchNormalizationForwardInference sync (handle: cudnnHandle, mode: u32, alpha: number, beta: number, xDesc: described, x: CUdeviceptr, yDesc: described, y: CUdeviceptr, bnScaleBiasMeanVarDesc: described, bnScale: CUdeviceptr, bnBias: CUdeviceptr, estimatedMean: CUdeviceptr, estimatedVariance: CUdeviceptr, epsilon: f64)
+call cudnnBatchNormalizationForwardTrainingEx sync (handle: cudnnHandle, mode: u32, bnOps: u32, alpha: number, beta: number, xDesc: described, xData: CUdeviceptr, zDesc: described, zData: CUdeviceptr, yDesc: described, yData: CUdeviceptr, bnScaleBiasMeanVarDesc: described, bnScale: CUdeviceptr, bnBias: CUdeviceptr, exponentialAverageFactor: f64, resultRunningMean: CUdeviceptr, resultRunningVariance: CUdeviceptr, epsilon: f64, resultSaveMean: CUdeviceptr, resultSaveInvVariance: CUdeviceptr, activationDesc: described, workspace: CUdeviceptr, workSpaceSizeInBytes: usize, reserveSpace: CUdeviceptr, reserveSpaceSizeInBytes: usize)
+guest cudnnCTCLoss (handle: ptr, probsDesc: ptr, probs: ptr, hostLabels: ptr, hostLabelLengths: ptr, hostInputLengths: ptr, costs: ptr, gradientsDesc: ptr, gradients: ptr, algo: u32, ctcLossDesc: ptr, workspace: ptr, workSpaceSizeInBytes: usize)
+call cudnnCTCLoss_v8 sync (handle: cudnnHandle, algo: u32, ctcLossDesc: cudnnCTCLossDescriptor, probsDesc: described, probs: CUdeviceptr, labels: CUdeviceptr, labelLengths: CUdeviceptr, inputLengths: CUdeviceptr, costs: CUdeviceptr, gradientsDesc: described, gradients: CUdeviceptr, workSpaceSizeInBytes: usize, workspace: CUdeviceptr)
+call cudnnConvolutionBackwardData sync (handle: cudnnHandle, alpha: number, wDesc: described, w: CUdeviceptr, dyDesc: described, dy: CUdeviceptr, convDesc: described, algo: u32, workSpace: CUdeviceptr, workSpaceSizeInBytes: usize, beta: number, dxDesc: described, dx: CUdeviceptr)
+call cudnnConvolutionBackwardFilter sync (handle: cudnnHandle, alpha: number, xDesc: described, x: CUdeviceptr, dyDesc: described, dy: CUdeviceptr, convDesc: described, algo: u32, workSpace: CUdeviceptr, workSpaceSizeInBytes: usize, beta: number, dwDesc: described, dw: CUdeviceptr)
+call cudnnConvolutionBiasActivationForward sync (handle: cudnnHandle, alpha1: number, xDesc: described, x: CUdeviceptr, wDesc: described, w: CUdeviceptr, convDesc: described, algo: u32, workSpace: CUdeviceptr, workSpaceSizeInBytes: usize, alpha2: number, zDesc: described, z: CUdeviceptr, biasDesc: described, bias: CUdeviceptr, activationDesc: described, yDesc: described, y: CUdeviceptr)
+call cudnnConvolutionForward sync (handle: cudnnHandle, alpha: number, xDesc: described, x: CUdeviceptr, wDesc: described, w: CUdeviceptr, convDesc: described, algo: u32, workSpace: CUdeviceptr, workSpaceSizeInBytes: usize, beta: number, yDesc: described, y: CUdeviceptr)
+call cudnnCreate sync (handle: out cudnnHandle)
+guest cudnnCreateActivationDescriptor (activationDesc: ptr)
+call cudnnCreateCTCLossDescriptor sync (ctcLossDesc: out cudnnCTCLossDescriptor)
+guest cudnnCreateConvolutionDescriptor (convDesc: ptr)
+call cudnnCreateDropoutDescriptor sync (dropoutDesc: out cudnnDropoutDescriptor)
+guest cudnnCreateFilterDescriptor (filterDesc: ptr)
+call cudnnCreatePoolingDescriptor sync (poolingDesc: out cudnnPoolingDescriptor)
+call cudnnCreateRNNDataDescriptor sync (rnnDataDesc: out cudnnRNNDataDescriptor)
+call cudnnCreateRNNDescriptor sync (rnnDesc: out cudnnRNNDescriptor)
+call cudnnCreateSpatialTransformerDescriptor sync (stDesc: out cudnnSpatialTransformerDescriptor)
+guest cudnnCreateTensorDescriptor (tensorDesc: ptr)
+bent cudnnDestroy sync (handle: drop cudnnHandle)
+guest cudnnDestroyActivationDescriptor (activationDesc: ptr)
+call cudnnDestroyCTCLossDescriptor sync (ctcLossDesc: drop cudnnCTCLossDescriptor)
+guest cudnnDestroyConvolutionDescriptor (convDesc: ptr)
+call cudnnDestroyDropoutDescriptor sync (dropoutDesc: drop cudnnDropoutDescriptor)
+guest cudnnDestroyFilterDescriptor (filterDesc: ptr)
+call cudnnDestroyRNNDataDescriptor sync (rnnDataDesc: drop cudnnRNNDataDescriptor)
+call cudnnDestroyRNNDescriptor sync (rnnDesc: drop cudnnRNNDescriptor)
+call cudnnDestroySpatialTransformerDescriptor sync (stDesc: drop cudnnSpatialTransformerDescriptor)
+guest cudnnDestroyTensorDescriptor (tensorDesc: ptr)
+call cudnnDropoutGetStatesSize sync (handle: cudnnHandle, sizeInBytes: out usize)
+call cudnnFindConvolutionBackwardDataAlgorithmEx sync (handle: cudnnHandle, wDesc: described, w: CUdeviceptr, dyDesc: described, dy: CUdeviceptr, convDesc: described, dxDesc: described, dx: CUdeviceptr, requestedAlgoCount: i32, returnedAlgoCount: out i32, perfResults: out cudnnAlgoPerf[requestedAlgoCount], workSpace: CUdeviceptr, workSpaceSizeInBytes: usize)
+call cudnnFindConvolutionBackwardFilterAlgorithmEx sync (handle: cudnnHandle, xDesc: described, x: CUdeviceptr, dyDesc: described, y: CUdeviceptr, convDesc: described, dwDesc: described, dw: CUdeviceptr, requestedAlgoCount: i32, returnedAlgoCount: out i32, perfResults: out cudnnAlgoPerf[requestedAlgoCount], workSpace: CUdeviceptr, workSpaceSizeInBytes: usize)
+call cudnnFindConvolutionForwardAlgorithmEx sync (handle: cudnnHandle, xDesc: described, x: CUdeviceptr, wDesc: described, w: CUdeviceptr, convDesc: described, yDesc: described, y: CUdeviceptr, requestedAlgoCount: i32, returnedAlgoCount: out i32, perfResults: out cudnnAlgoPerf[requestedAlgoCount], workSpace: CUdeviceptr, workSpaceSizeInBytes: usize)
+call cudnnGetBatchNormalizationBackwardExWorkspaceSize sync (handle: cudnnHandle, mode: u32, bnOps: u32, xDesc: described, yDesc: described, dyDesc: described, dzDesc: described, dxDesc: described, dBnScaleBiasDesc: described, activationDesc: described, sizeInBytes: out usize)
+call cudnnGetBatchNormalizationForwardTrainingExWorkspaceSize sync (handle: cudnnHandle, mode: u32, bnOps: u32, xDesc: described, zDesc: described, yDesc: described, bnScaleBiasMeanVarDesc: described, activationDesc: described, sizeInBytes: out usize)
+call cudnnGetBatchNormalizationTrainingExReserveSpaceSize sync (handle: cudnnHandle, mode: u32, bnOps: u32, activationDesc: described, xDesc: described, sizeInBytes: out usize)
+guest cudnnGetCTCLossWorkspaceSize (handle: ptr, probsDesc: ptr, gradientsDesc: ptr, labels: ptr, labelLengths: ptr, inputLengths: ptr, algo: u32, ctcLossDesc: ptr, sizeInBytes: ptr)
+call cudnnGetCTCLossWorkspaceSize_v8 sync (handle: cudnnHandle, algo: u32, ctcLossDesc: cudnnCTCLossDescriptor, probsDesc: described, gradientsDesc: described, sizeInBytes: out usize)
+call cudnnGetConvolutionBackwardDataAlgorithm_v7 sync (handle: cudnnHandle, filterDesc: described, diffDesc: described, convDesc: described, gradDesc: described, requestedAlgoCount: i32, returnedAlgoCount: out i32, perfResults: out cudnnAlgoPerf[requestedAlgoCount])
+call cudnnGetConvolutionBackwardDataWorkspaceSize sync (handle: cudnnHandle, wDesc: described, dyDesc: described, convDesc: described, dxDesc: described, algo: u32, sizeInBytes: out usize)
+call cudnnGetConvolutionBackwardFilterAlgorithm_v7 sync (handle: cudnnHandle, srcDesc: described, diffDesc: described, convDesc: described, gradDesc: described, requestedAlgoCount: i32, returnedAlgoCount: out i32, perfResults: out cudnnAlgoPerf[requestedAlgoCount])
+call cudnnGetConvolutionBackwardFilterWorkspaceSize sync (handle: cudnnHandle, xDesc: described, dyDesc: described, convDesc: described, gradDesc: described, algo: u32, sizeInBytes: out usize)
+call cudnnGetConvolutionForwardAlgorithm_v7 sync (handle: cudnnHandle, srcDesc: described, filterDesc: described, convDesc: described, destDesc: described, requestedAlgoCount: i32, returnedAlgoCount: out i32, perfResults: out cudnnAlgoPerf[requestedAlgoCount])
+call cudnnGetConvolutionForwardWorkspaceSize sync (handle: cudnnHandle, xDesc: described, wDesc: described, convDesc: described, yDesc: described, algo: u32, sizeInBytes: out usize)
+guest cudnnGetCudartVersion () -> size
+guest cudnnGetErrorString (status: u32) -> text
+guest cudnnGetFilterNdDescriptor (filterDesc: ptr, nbDimsRequested: i32, dataType: ptr, format: ptr, nbDims: ptr, filterDimA: ptr)
+guest cudnnGetLastErrorString (message: ptr, max_size: usize)
+guest cudnnGetProperty (kind: u32, value: ptr)
+call cudnnGetRNNTempSpaceSizes sync (handle: cudnnHandle, rnnDesc: cudnnRNNDescriptor, fwdMode: u32, xDesc: cudnnRNNDataDescriptor, workSpaceSize: out usize, reserveSpaceSize: out usize)
+guest cudnnGetRNNWeightParams (handle: ptr, rnnDesc: ptr, pseudoLayer: i32, weightSpaceSize: usize, weightSpace: ptr, linLayerID: i32, mDesc: ptr, mAddr: ptr, bDesc: ptr, bAddr: ptr)
+call cudnnGetRNNWeightSpaceSize sync (handle: cudnnHandle, rnnDesc: cudnnRNNDescriptor, weightSpaceSize: out usize)
+call cudnnGetStream sync (handle: cudnnHandle, streamId: out CUstream)
+guest cudnnGetTensorNdDescriptor (tensorDesc: ptr, nbDimsRequested: i32, dataType: ptr, nbDims: ptr, dimA: ptr, strideA: ptr)
+guest cudnnGetVersion () -> size
+call cudnnPoolingForward sync (handle: cudnnHandle, poolingDesc: cudnnPoolingDescriptor, alpha: number, xDesc: described, x: CUdeviceptr, beta: number, yDesc: described, y: CUdeviceptr)
+call cudnnRNNBackwardData_v8 sync (handle: cudnnHandle, rnnDesc: cudnnRNNDescriptor, devSeqLengths: CUdeviceptr, yDesc: cudnnRNNDataDescriptor, y: CUdeviceptr, dy: CUdeviceptr, xDesc: cudnnRNNDataDescriptor, dx: CUdeviceptr, hDesc: described, hx: CUdeviceptr, dhy: CUdeviceptr, dhx: CUdeviceptr, cDesc: described, cx: CUdeviceptr, dcy: CUdeviceptr, dcx: CUdeviceptr, weightSpaceSize: usize, weightSpace: CUdeviceptr, workSpaceSize: usize, workSpace: CUdeviceptr, reserveSpaceSize: usize, reserveSpace: CUdeviceptr)
+call cudnnRNNBackwardWeights_v8 sync (handle: cudnnHandle, rnnDesc: cudnnRNNDescriptor, addGrad: u32, devSeqLengths: CUdeviceptr, xDesc: cudnnRNNDataDescriptor, x: CUdeviceptr, hDesc: described, hx: CUdeviceptr, yDesc: cudnnRNNDataDescriptor, y: CUdeviceptr, weightSpaceSize: usize, dweightSpace: CUdeviceptr, workSpaceSize: usize, workSpace: CUdeviceptr, reserveSpaceSize: usize, reserveSpace: CUdeviceptr)
+call cudnnRNNForward sync (handle: cudnnHandle, rnnDesc: cudnnRNNDescriptor, fwdMode: u32, devSeqLengths: CUdeviceptr, xDesc: cudnnRNNDataDescriptor, x: CUdeviceptr, yDesc: cudnnRNNDataDescriptor, y: CUdeviceptr, hDesc: described, hx: CUdeviceptr, hy: CUdeviceptr, cDesc: described, cx: CUdeviceptr, cy: CUdeviceptr, weightSpaceSize: usize, weightSpace: CUdeviceptr, workSpaceSize: usize, workSpace: CUdeviceptr, reserveSpaceSize: usize, reserveSpace: CUdeviceptr)
+call cudnnRestoreDropoutDescriptor sync (dropoutDesc: cudnnDropoutDescriptor, handle: cudnnHandle, dropout: f32, states: CUdeviceptr, stateSizeInBytes: usize, seed: u64)
+guest cudnnSetActivationDescriptor (activationDesc: ptr, mode: u32, reluNanOpt: u32, coef: f64)
+call cudnnSetCTCLossDescriptorEx sync (ctcLossDesc: cudnnCTCLossDescriptor, compType: u32, normMode: u32, gradMode: u32)
+call cudnnSetCTCLossDescriptor_v9 sync (ctcLossDesc: cudnnCTCLossDescriptor, compType: u32, normMode: u32, ctcGradMode: u32, maxLabelLength: i32)
+guest cudnnSetConvolutionGroupCount (convDesc: ptr, groupCount: i32)
+guest cudnnSetConvolutionMathType (convDesc: ptr, mathType: u32)
+guest cudnnSetConvolutionNdDescriptor (convDesc: ptr, arrayLength: i32, padA: ptr, filterStrideA: ptr, dilationA: ptr, mode: u32, computeType: u32)
+call cudnnSetDropoutDescriptor sync (dropoutDesc: cudnnDropoutDescriptor, handle: cudnnHandle, dropout: f32, states: CUdeviceptr, stateSizeInBytes: usize, seed: u64)
+guest cudnnSetFilterNdDescriptor (filterDesc: ptr, dataType: u32, format: u32, nbDims: i32, filterDimA: ptr)
+call cudnnSetPooling2dDescriptor sync (poolingDesc: cudnnPoolingDescriptor, mode: u32, maxpoolingNanOpt: u32, windowHeight: i32, windowWidth: i32, verticalPadding: i32, horizontalPadding: i32, verticalStride: i32, horizontalStride: i32)
+call cudnnSetRNNDataDescriptor sync (rnnDataDesc: cudnnRNNDataDescriptor, dataType: u32, layout: u32, maxSeqLength: i32, batchSize: i32, vectorSize: i32, seqLengthArray: in i32[batchSize], paddingFill: number)
+call cudnnSetRNNDescriptor_v8 sync (rnnDesc: cudnnRNNDescriptor, algo: u32, cellMode: u32, biasMode: u32, dirMode: u32, inputMode: u32, dataType: u32, mathPrec: u32, mathType: u32, inputSize: i32, hiddenSize: i32, projSize: i32, numLayers: i32, dropoutDesc: cudnnDropoutDescriptor, auxFlags: u32)
+call cudnnSetSpatialTransformerNdDescriptor sync (stDesc: cudnnSpatialTransformerDescriptor, samplerType: u32, dataType: u32, nbDims: i32, dimA: in i32[nbDims])
+bent cudnnSetStream sync (handle: cudnnHandle, streamId: CUstream)
+guest cudnnSetTensorNdDescriptor (tensorDesc: ptr, dataType: u32, nbDims: i32, dimA: ptr, strideA: ptr)
+call cudnnSpatialTfGridGeneratorBackward sync (handle: cudnnHandle, stDesc: cudnnSpatialTransformerDescriptor, dgrid: CUdeviceptr, dtheta: CUdeviceptr)
+call cudnnSpatialTfGridGeneratorForward sync (handle: cudnnHandle, stDesc: cudnnSpatialTransformerDescriptor, theta: CUdeviceptr, grid: CUdeviceptr)
+call cudnnSpatialTfSamplerBackward sync (handle: cudnnHandle, stDesc: cudnnSpatialTransformerDescriptor, alpha: number, xDesc: described, x: CUdeviceptr, beta: number, dxDesc: described, dx: CUdeviceptr, alphaDgrid: number, dyDesc: described, dy: CUdeviceptr, grid: CUdeviceptr, betaDgrid: number, dgrid: CUdeviceptr)
+call cudnnSpatialTfSamplerForward sync (handle: cudnnHandle, stDesc: cudnnSpatialTransformerDescriptor, alpha: number, xDesc: described, x: CUdeviceptr, grid: CUdeviceptr, beta: number, yDesc: described, y: CUdeviceptr)
+call cudnnBatchNormalizationForwardTraining sync (handle: cudnnHandle, mode: u32, alpha: number, beta: number, xDesc: described, x: CUdeviceptr, yDesc: described, y: CUdeviceptr, bnScaleBiasMeanVarDesc: described, bnScale: CUdeviceptr, bnBias: CUdeviceptr, exponentialAverageFactor: f64, resultRunningMean: CUdeviceptr, resultRunningVariance: CUdeviceptr, epsilon: f64, resultSaveMean: CUdeviceptr, resultSaveInvVariance: CUdeviceptr)
+call cudnnBatchNormalizationBackward sync (handle: cudnnHandle, mode: u32, alphaDataDiff: number, betaDataDiff: number, alphaParamDiff: number, betaParamDiff: number, xDesc: described, x: CUdeviceptr, dyDesc: described, dy: CUdeviceptr, dxDesc: described, dx: CUdeviceptr, dBnScaleBiasDesc: described, bnScale: CUdeviceptr, dBnScaleResult: CUdeviceptr, dBnBiasResult: CUdeviceptr, epsilon: f64, savedMean: CUdeviceptr, savedInvVariance: CUdeviceptr)
+call cudnnBuildRNNDynamic sync (handle: cudnnHandle, rnnDesc: cudnnRNNDescriptor, miniBatch: i32)
+call cudnnCreateLRNDescriptor sync (normDesc: out cudnnLRNDescriptor)
+call cudnnDestroyLRNDescriptor sync (lrnDesc: drop cudnnLRNDescriptor)
+call cudnnSetLRNDescriptor sync (normDesc: cudnnLRNDescriptor, lrnN: u32, lrnAlpha: f64, lrnBeta: f64, lrnK: f64)
+call cudnnLRNCrossChannelForward sync (handle: cudnnHandle, normDesc: cudnnLRNDescriptor, lrnMode: u32, alpha: number, xDesc: described, x: CUdeviceptr, beta: number, yDesc: described, y: CUdeviceptr)
+call cudnnLRNCrossChannelBackward sync (handle: cudnnHandle, normDesc: cudnnLRNDescriptor, lrnMode: u32, alpha: number, yDesc: described, y: CUdeviceptr, dyDesc: described, dy: CUdeviceptr, xDesc: described, x: CUdeviceptr, beta: number, dxDesc: described, dx: CUdeviceptr)
+call cudnnDestroyPoolingDescriptor sync (poolingDesc: drop cudnnPoolingDescriptor)
+call cudnnSetPoolingNdDescriptor sync (poolingDesc: cudnnPoolingDescriptor, mode: u32, maxpoolingNanOpt: u32, nbDims: i32, windowDimA: in i32[nbDims], paddingA: in i32[nbDims], strideA: in i32[nbDims])
+call cudnnPoolingBackward sync (handle: cudnnHandle, poolingDesc: cudnnPoolingDescriptor, alpha: number, yDesc: described, y: CUdeviceptr, dyDesc: described, dy: CUdeviceptr, xDesc: described, x: CUdeviceptr, beta: number, dxDesc: described, dx: CUdeviceptr)
+call cudnnGetConvolutionNdForwardOutputDim sync (convDesc: described, inputTensorDesc: described, filterDesc: described, nbDims: i32, tensorOuputDimA: out i32[nbDims])
+call cudnnGetRNNDescriptor_v8 sync (rnnDesc: cudnnRNNDescriptor, algo: out u32, cellMode: out u32, biasMode: out u32, dirMode: out u32, inputMode: out u32, dataType: out u32, mathPrec: out u32, mathType: out u32, inputSize: out i32, hiddenSize: out i32, projSize: out i32, numLayers: out i32, dropoutDesc: out cudnnDropoutDescriptor, auxFlags: out u32)
+call cudnnReorderFilterAndBias sync (handle: cudnnHandle, filterDesc: described, reorderType: u32, filterData: CUdeviceptr, reorderedFilterData: CUdeviceptr, reorderBias: i32, biasData: CUdeviceptr, reorderedBiasData: CUdeviceptr)
+call cudnnTransformTensor sync (handle: cudnnHandle, alpha: number, xDesc: described, x: CUdeviceptr, beta: number, yDesc: described, y: CUdeviceptr)
+guest cudnnSetTensor4dDescriptor (tensorDesc: ptr, format: u32, dataType: u32, n: i32, c: i32, h: i32, w: i32)
+guest cudnnGraphVersionCheck ()
+guest cudnnOpsVersionCheck ()
+guest cudnnCnnVersionCheck ()
+guest cudnnAdvVersionCheck ()
+
+# An attribute of any kind: `size` bytes are as many elements as `count` says.
+host set_attribute sync (descriptor: cudnnBackendDescriptor, attribute: u32, kind: u32, count: i64, values: in u8[size], size: usize)
+host get_attribute sync (descriptor: cudnnBackendDescriptor, attribute: u32, kind: u32, requested: i64, count: out i64, values: io u8[size], size: usize)
+# A plan with the addresses of its tensors, by their numbers. For one that is the program's own number
+# `is_own` is not 0, and the word is the number itself.
+host execute sync (handle: cudnnHandle, plan: cudnnBackendDescriptor, ids: in i64[count], words: in u64[count], is_own: in u8[count], count: usize, workspace: CUdeviceptr)
+host weight_params sync (handle: cudnnHandle, rnn: cudnnRNNDescriptor, layer: i32, size: usize, space: CUdeviceptr, linear: i32, matrix: out cudnnDescription, matrix_at: out u64, bias: out cudnnDescription, bias_at: out u64)
+# The labels and lengths are the program's.
+host ctc_loss sync (handle: cudnnHandle, probsDesc: described, probs: CUdeviceptr, labels: in i32[many], label_lengths: in i32[batch], input_lengths: in i32[batch], many: usize, batch: usize, costs: CUdeviceptr, gradientsDesc: described, gradients: CUdeviceptr, algo: u32, loss: cudnnCTCLossDescriptor, workspace: CUdeviceptr, size: usize)
+host ctc_loss_size sync (handle: cudnnHandle, probsDesc: described, gradientsDesc: described, labels: in i32[many], label_lengths: in i32[batch], input_lengths: in i32[batch], many: usize, batch: usize, algo: u32, loss: cudnnCTCLossDescriptor, size: out usize)
+host cudart_version sync (version: out usize)
+host last_error sync (said: out u8[room], room: usize)
+
+# The rest of the documentation's.
+absent cudnnActivationBackward cudnnActivationForward cudnnAddTensor
+absent cudnnBackendInitialize cudnnBackendPopulateCudaGraph cudnnBackendUpdateCudaGraph
+absent cudnnConvolutionBackwardBias cudnnCreateAttnDescriptor
+absent cudnnCreateFusedOpsConstParamPack cudnnCreateFusedOpsPlan cudnnCreateFusedOpsVariantParamPack
+absent cudnnCreateOpTensorDescriptor cudnnCreateReduceTensorDescriptor
+absent cudnnCreateSeqDataDescriptor cudnnCreateTensorTransformDescriptor
+absent cudnnDeriveBNTensorDescriptor cudnnDeriveNormTensorDescriptor cudnnDestroyAttnDescriptor
+absent cudnnDestroyFusedOpsConstParamPack cudnnDestroyFusedOpsPlan
+absent cudnnDestroyFusedOpsVariantParamPack cudnnDestroyOpTensorDescriptor
+absent cudnnDestroyReduceTensorDescriptor
+absent cudnnDestroySeqDataDescriptor cudnnDestroyTensorTransformDescriptor
+absent cudnnDivisiveNormalizationBackward cudnnDivisiveNormalizationForward cudnnDropoutBackward
+absent cudnnDropoutForward cudnnDropoutGetReserveSpaceSize cudnnFindConvolutionBackwardDataAlgorithm
+absent cudnnFindConvolutionBackwardFilterAlgorithm cudnnFindConvolutionForwardAlgorithm
+absent cudnnFusedOpsExecute cudnnGetActivationDescriptor cudnnGetActivationDescriptorSwishBeta
+absent cudnnGetAttnDescriptor cudnnGetCTCLossDescriptor cudnnGetCTCLossDescriptorEx
+absent cudnnGetCTCLossDescriptor_v8 cudnnGetCTCLossDescriptor_v9 cudnnGetCallback
+absent cudnnGetConvolution2dDescriptor cudnnGetConvolution2dForwardOutputDim
+absent cudnnGetConvolutionBackwardDataAlgorithmMaxCount
+absent cudnnGetConvolutionBackwardFilterAlgorithmMaxCount
+absent cudnnGetConvolutionForwardAlgorithmMaxCount cudnnGetConvolutionGroupCount
+absent cudnnGetConvolutionMathType cudnnGetConvolutionNdDescriptor
+absent cudnnGetConvolutionReorderType
+absent cudnnGetDropoutDescriptor cudnnGetFilter4dDescriptor cudnnGetFilterSizeInBytes
+absent cudnnGetFoldedConvBackwardDataDescriptors cudnnGetFusedOpsConstParamPackAttribute
+absent cudnnGetFusedOpsVariantParamPackAttribute cudnnGetLRNDescriptor cudnnGetMaxDeviceVersion
+absent cudnnGetMultiHeadAttnBuffers cudnnGetMultiHeadAttnWeights
+absent cudnnGetNormalizationBackwardWorkspaceSize cudnnGetNormalizationForwardTrainingWorkspaceSize
+absent cudnnGetNormalizationTrainingReserveSpaceSize cudnnGetOpTensorDescriptor
+absent cudnnGetPooling2dDescriptor cudnnGetPooling2dForwardOutputDim cudnnGetPoolingNdDescriptor
+absent cudnnGetPoolingNdForwardOutputDim cudnnGetRNNDataDescriptor
+absent cudnnGetReduceTensorDescriptor cudnnGetReductionIndicesSize cudnnGetReductionWorkspaceSize
+absent cudnnGetSeqDataDescriptor cudnnGetTensor4dDescriptor cudnnGetTensorSizeInBytes
+absent cudnnGetTensorTransformDescriptor cudnnIm2Col cudnnInitTransformDest
+absent cudnnMakeFusedOpsPlan
+absent cudnnMultiHeadAttnBackwardData cudnnMultiHeadAttnBackwardWeights cudnnMultiHeadAttnForward
+absent cudnnNormalizationBackward cudnnNormalizationForwardInference
+absent cudnnNormalizationForwardTraining cudnnOpTensor
+absent cudnnQueryRuntimeError cudnnRNNGetClip_v8 cudnnRNNGetClip_v9 cudnnRNNSetClip_v8
+absent cudnnRNNSetClip_v9 cudnnReduceTensor cudnnScaleTensor
+absent cudnnSetActivationDescriptorSwishBeta cudnnSetAttnDescriptor cudnnSetCTCLossDescriptor
+absent cudnnSetCTCLossDescriptor_v8 cudnnSetCallback cudnnSetConvolution2dDescriptor
+absent cudnnSetConvolutionReorderType cudnnSetFilter4dDescriptor
+absent cudnnSetFusedOpsConstParamPackAttribute cudnnSetFusedOpsVariantParamPackAttribute
+absent cudnnSetOpTensorDescriptor
+absent cudnnSetReduceTensorDescriptor cudnnSetSeqDataDescriptor cudnnSetTensor
+absent cudnnSetTensor4dDescriptorEx cudnnSetTensorNdDescriptorEx
+absent cudnnSetTensorTransformDescriptor cudnnSoftmaxBackward cudnnSoftmaxForward
+absent cudnnTransformFilter cudnnTransformTensorEx

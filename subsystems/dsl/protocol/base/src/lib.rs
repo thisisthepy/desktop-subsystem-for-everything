@@ -30,6 +30,39 @@ pub const LINK: &str = "dsl-base";
 /// The name the guest opens a shell's own connection by: `/dev/host-dsl-shell`.
 pub const SHELL_LINK: &str = "dsl-shell";
 
+/// The name the guest's compositor reaches the host's window manager by: `/dev/host-dsl-windows`.
+pub const WINDOWS_LINK: &str = "dsl-windows";
+
+/// The names the Vulkan driver of an app reaches the host's renderer by, for what a thread draws
+/// and for the process as a whole: `/dev/host-graphics` and `/dev/host-graphics-process`. A host has
+/// them where it has a renderer. Over these an app reaches its own pictures alone.
+pub const GRAPHICS_LINK: &str = "graphics";
+pub const GRAPHICS_PROCESS_LINK: &str = "graphics-process";
+
+/// The compositor's way to the renderer: it shows the pictures of every app, in the windows. So the
+/// device is root's.
+pub const GRAPHICS_WINDOWS_LINK: &str = "graphics-windows";
+
+/// The folder of the host with that driver, as the guest mounts it.
+pub const GRAPHICS_FOLDER: &str = "graphics-driver";
+
+/// The driver's file in it.
+pub const GRAPHICS_DRIVER: &str = "libvulkan_dsl.so";
+/// What stands for the host's GPU among the guest's devices. The kernel has it while the host has a
+/// renderer.
+pub const GRAPHICS_NODE: &str = "/dev/dri/renderD128";
+
+/// The folder of the host with the X server for distributions that have none of their own, as the guest
+/// mounts it, and the server's file in it. A host has it where it shows windows.
+pub const X_SERVER_FOLDER: &str = "x-server";
+pub const X_SERVER: &str = "Xwayland";
+
+/// The name it reaches the link of its buffers by, which only a Linux host serves.
+pub const BUFFERS_LINK: &str = "dsl-buffers";
+/// The name it reaches the link of the pictures by that it draws with the processor, for a Linux host
+/// where no GPU draws. Each connection carries the memory of one, which the host may write.
+pub const PICTURES_LINK: &str = "dsl-pictures";
+
 /// Encodes `body` as one frame.
 pub fn encode(body: Body) -> Vec<u8> {
     Envelope { body: Some(body) }.encode_to_vec()

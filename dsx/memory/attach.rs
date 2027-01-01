@@ -71,12 +71,28 @@ pub trait Attach {
     /// has to know of them from now on.
     fn noted(&self, _guest: u64, _len: u64) {}
 
+    /// The kernel's code took the `len` bytes at `guest` away itself, all of which were attached. It may have
+    /// attached others there since, which it has yet to say ([`Attach::noted`]).
+    fn taken(&self, _guest: u64, _len: u64) {}
+
+    /// All that the kernel's code did by itself is known, and it does nothing before this process says that it
+    /// applied its changes.
+    fn tidy(&self) {}
+
     /// The host has room for the whole piece that the page at `guest` is attached from: the kernel's code may
     /// attach others of it, for as long as this one is there as it is now.
-    fn has_room(&self, _guest: u64) {}
+    /// With `fill` the pages behind it in the piece are to be in memory before the code touches them.
+    fn has_room(&self, _guest: u64, _fill: bool) {}
 
     /// `memory`, which nothing is attached from any more, is about to go.
     fn release(&self, memory: Memory) -> Result<(), Self::Error>;
+
+    /// Nothing is attached from `memory` any more, whose pages are about to go. Its addresses stay and are the
+    /// next program's memory, so what the compartment has for them may stay too: as [`Attach::release`]
+    /// where that is not so.
+    fn empties(&self, memory: Memory) -> Result<(), Self::Error> {
+        self.release(memory)
+    }
 
     /// Does `work`, which asks the host for `step` and the compartment for nothing. Here for who
     /// wants to know how long each takes.

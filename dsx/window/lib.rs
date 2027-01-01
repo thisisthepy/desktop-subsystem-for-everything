@@ -27,8 +27,12 @@
 //!   on the CPU.
 //! - [`key_map_windows`]: what every host's window code does with the key maps of its task
 //!   windows.
+//! - [`links`]: opens the web links of a guest's programs in the user's default browser.
 //! - [`media`]: what a window's media buttons show of an app's media session, and what they
 //!   ask of it.
+//! - [`notice`]: tells the user that something waits for the internet, and hears what they choose. [`notice_waiting`]
+//!   does so for the programs that wait for a part of their system, and [`notice_connected`] for what is opened while
+//!   it is not on this computer. [`notice_board`] keeps those of a service that runs in no session of the user's.
 //! - [`pointer_lock`]: the mouse held for an app that holds pointer capture.
 //! - [`program_names`]: the names a window program goes by where each has its own windows
 //!   (macOS): its Objective-C classes, threads and log lines.
@@ -88,7 +92,12 @@ pub mod key_map_overlay;
 pub mod key_map_theme;
 pub mod key_map_windows;
 pub mod keys;
+pub mod links;
 pub mod media;
+pub mod notice;
+pub mod notice_board;
+pub mod notice_connected;
+pub mod notice_waiting;
 #[cfg(target_os = "macos")]
 #[path = "objc.macos.rs"]
 pub mod objc;

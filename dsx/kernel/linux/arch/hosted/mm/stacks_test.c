@@ -16,6 +16,7 @@
 #include <linux/sched/task.h>
 #include <linux/sched/task_stack.h>
 
+#include <asm/host.h>
 #include <asm/report.h>
 #include <asm/stack.h>
 #include <asm/vmalloc.h>
@@ -80,10 +81,23 @@ static unsigned long __init still_written(unsigned long low, unsigned long end)
 	return count;
 }
 
+/* How many pages of the stack at `low` the host has in memory. */
+static unsigned long __init stack_there(unsigned long low)
+{
+	unsigned char held[THREAD_SIZE >> PAGE_SHIFT];
+	unsigned long there = 0;
+	unsigned int at;
+
+	hosted_host->memory_held(__pa(low), ARRAY_SIZE(held), held);
+	for (at = 0; at < ARRAY_SIZE(held); at++)
+		there += held[at];
+	return there;
+}
+
 static int __init stacks_test(void)
 {
 	struct task_struct *task = kthread_create(sleeper, NULL, "stacks_test");
-	unsigned long low, end, words, before, after, again = 0, given;
+	unsigned long low, end, words, before, after, again = 0, given, there, stays;
 	bool asleep, right;
 
 	if (IS_ERR(task)) {
@@ -100,10 +114,12 @@ static int __init stacks_test(void)
 	end = end > low + PAGE_SIZE ? end - PAGE_SIZE : low;
 	words = (end - low) / sizeof(unsigned long);
 	before = still_written(low, end);
+	there = stack_there(low);
 
 	given = hosted_stacks_given();
 	hosted_small_test();
 	given = hosted_stacks_given() - given;
+	stays = stack_there(low);
 	after = still_written(low, end);
 
 	/* It sleeps on, so this stays. */
@@ -116,13 +132,14 @@ static int __init stacks_test(void)
 	right = kthread_stop(task) == 1;
 	put_task_struct(task);
 	/* On a host with pages as large as a stack there is nothing to give. */
-	pr_info("hosted_stacks: %s: of %lu words a sleeping thread had written below its stack pointer %lu were there, then %lu (%lu pages given in all, asleep %d, woke whole %d; the walk took %lu us, the longest call for a thread %lu ns)\n",
+	pr_info("hosted_stacks: %s: of %lu words a sleeping thread had written below its stack pointer %lu were there, then %lu (%lu pages given in all, asleep %d, woke whole %d; the walk took %lu us, the longest call for a thread %lu ns; of its pages %lu were in memory, then %lu)\n",
 		asleep && right && before * 2 >= words && !after &&
 				(HOSTED_GRANULE_MASK != PAGE_MASK ||
-				 (words && given && again == WRITTEN)) ?
+				 (words && given && again == WRITTEN && stays < there &&
+				  hosted_stacks_there() >= stays)) ?
 			"PASSED" : "FAILED",
 		words, before, after, given, asleep, right, hosted_stacks_us(),
-		hosted_stacks_longest_ns());
+		hosted_stacks_longest_ns(), there, stays);
 	return 0;
 }
 late_initcall_sync(stacks_test);

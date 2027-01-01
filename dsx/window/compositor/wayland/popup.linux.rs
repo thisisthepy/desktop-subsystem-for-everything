@@ -16,7 +16,7 @@ use wayland_protocols::xdg::shell::client::{
 
 use super::pip::Pip;
 use super::{State, Window};
-use crate::compositor::popup_place::{placed_popup, PlacedPopup, PopupPlace};
+use crate::compositor::popup_place::{body_units, placed_popup, PlacedPopup, PopupPlace};
 use crate::compositor::window_hosts::FromHost;
 use crate::window_words::WindowPlace;
 
@@ -35,6 +35,13 @@ pub struct AppPopup {
 }
 
 impl AppPopup {
+    /// Tells the desktop which part of the surface is the popup, with the surface's next commit.
+    fn say_body(&self) {
+        if let Some((left, top, width, height)) = self.asked.body {
+            (self.xdg_surface).set_window_geometry(left, top, width, height);
+        }
+    }
+
     pub(super) fn destroy(self) {
         if let Some(fractional) = self.fractional {
             fractional.destroy();
@@ -91,7 +98,14 @@ impl State {
         let from = window.popup_of?;
         let overlay = window.overlay?;
         let parent = self.windows.get(&from)?;
-        let (across, down) = parent.model.to_logical(parent.model.shown);
+        // A menu that opened from another one is placed from that one and not from its shadow.
+        let (across, down) = (self.popup_places.get(&from))
+            .and_then(|above| above.body)
+            .map(|body| body_units(body, parent.model.scale_120()))
+            .map_or_else(
+                || parent.model.to_logical(parent.model.shown),
+                |(_, _, width, height)| (width, height),
+            );
         let band = parent.content_top;
         let place = self.popup_places.get(&task_id).copied().unwrap_or_else(|| {
             // Said from the window's corner, over its title bar.
@@ -125,6 +139,7 @@ impl State {
                 }) = self.windows.get_mut(&task_id)
                 {
                     popup.asked = asked;
+                    popup.say_body();
                 }
             }
             return;
@@ -146,20 +161,22 @@ impl State {
             nowhere.destroy();
         }
         let fractional = self.watch_scale(&surface, task_id);
+        let popup = AppPopup {
+            surface,
+            xdg_surface,
+            popup,
+            viewport: None,
+            fractional,
+            configured: false,
+            parent: from,
+            asked,
+        };
+        popup.say_body();
         // Without a buffer: the desktop answers with where the popup is.
-        surface.commit();
+        popup.surface.commit();
         if let Some(window) = self.windows.get_mut(&task_id) {
             window.unmap();
-            window.pip = Some(Pip::Popup(AppPopup {
-                surface,
-                xdg_surface,
-                popup,
-                viewport: None,
-                fractional,
-                configured: false,
-                parent: from,
-                asked,
-            }));
+            window.pip = Some(Pip::Popup(popup));
         }
         // It is on the parent's monitor before the desktop says so.
         self.rescaled(task_id, |model| model.rescale_120(scale));

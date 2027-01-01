@@ -20,6 +20,7 @@
 #include <linux/sched.h>
 #include <linux/spinlock.h>
 
+#include <asm/carries.h>
 #include <asm/door.h>
 #include <asm/inside.h>
 #include <asm/lock_wait.h>
@@ -61,7 +62,8 @@ void notrace hosted_test_one(const unsigned int *word)
 	state = READ_ONCE(current->thread.door.state);
 	/* Each of these may have had it go on in the kernel's process, and then what was read is of both. */
 	if (inside == hosted_is_inside()) {
-		if (inside && waits != current)
+		/* The thread that the processor waits for runs its idle task, too. */
+		if (inside && waits != current && !(is_idle_task(current) && hosted_carrier(cpu) == waits))
 			two("is in its compartment, and the processor does not wait for it", waits);
 		else if (inside && state != HOSTED_DOOR_INSIDE)
 			two("goes on in its compartment with what was taken over", current);

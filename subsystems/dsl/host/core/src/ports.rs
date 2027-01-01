@@ -2,7 +2,7 @@
 //!
 //! A port is of TCP or of UDP, and is open until the user closes it, and has the same number on the host until the user
 //! gives it another. What was chosen is kept in the distribution's folder of the state, by the
-//! port, and goes with the distribution. The kernel's process opens and closes the ports: this
+//! port, and goes with the distribution. The process of each kernel opens and closes the ports: this
 //! service tells it the rule when it connects and at each change, and hears from it where the
 //! distributions' programs listen. Nothing here waits on a timer.
 //!
@@ -25,8 +25,9 @@ use dsx_transport::accept_wait::accept_until_stopped;
 use dsx_transport::{Closer, Connection, FrameSender, Stop, TransportError};
 
 use crate::channels::{self, Caller};
+use crate::kernels::Guest;
 use crate::layout;
-use crate::parts::{Given, Part, Running};
+use crate::parts::{ForKernel, Given, Part, Running};
 
 /// What a port is until the user says otherwise.
 pub const OPEN_BY_DEFAULT: bool = true;
@@ -119,9 +120,10 @@ pub struct Ports {
 struct Now {
     distributions: Vec<String>,
     choices: Choices,
-    listening: Vec<ListeningPort>,
-    /// Tells the kernel's process the rule, once that is there.
-    kernel: Option<Box<dyn FrameSender>>,
+    /// By the number of the kernel that says so.
+    listening: BTreeMap<u64, Vec<ListeningPort>>,
+    /// Tells the process of each kernel the rule, once that is there.
+    kernels: BTreeMap<u64, Box<dyn FrameSender>>,
     watches: BTreeMap<u64, Box<dyn FrameSender>>,
     last_watch: u64,
 }
@@ -133,14 +135,15 @@ impl Now {
         rule(chosen, OPEN_BY_DEFAULT)
     }
 
-    fn tell_kernel(&mut self) {
+    fn tell_kernels(&mut self) {
         let rule = self.rule();
-        if let Some(kernel) = &mut self.kernel {
-            if let Err(why) = kernel_memory::tell_localhost_ports(&mut **kernel, rule) {
+        self.kernels.retain(|_, kernel| {
+            let told = kernel_memory::tell_localhost_ports(&mut **kernel, rule.clone());
+            if let Err(why) = &told {
                 say(&format!("the ports at localhost stay as they were: {why}"));
-                self.kernel = None;
             }
-        }
+            told.is_ok()
+        });
     }
 }
 
@@ -171,13 +174,13 @@ impl Ports {
         self.change(|now| {
             now.distributions = distributions.to_vec();
             now.choices = read(&self.state, distributions);
-            now.tell_kernel();
+            now.tell_kernels();
         });
     }
 
     /// Every port of the distributions: where their programs listen, and what the user changed.
     fn rows(&self, now: &Now) -> Vec<GuestPort> {
-        let listeners = (now.listening.iter())
+        let listeners = (now.listening.values().flatten())
             // What is in no distribution is DSL's own.
             .filter(|one| now.distributions.contains(&one.group))
             .filter_map(|one| {
@@ -217,7 +220,7 @@ impl Ports {
             choices.set(&set.owner, port, choice, OPEN_BY_DEFAULT);
             write(&self.state, &set.owner, &choices)?;
             now.choices = choices;
-            now.tell_kernel();
+            now.tell_kernels();
             Ok(())
         })
     }
@@ -237,15 +240,17 @@ impl Ports {
         self.now().watches.remove(&number);
     }
 
-    /// The kernel's process says where the guest's programs listen, until it ends.
-    fn hear(&self, connection: Box<dyn Connection>) {
-        let mut heard = |listening| self.change(|now| now.listening = listening);
+    /// The process of the kernel `number` says where its guest's programs listen, until it ends.
+    fn hear(&self, number: u64, connection: Box<dyn Connection>) {
+        let mut heard = |listening| {
+            self.change(|now| drop(now.listening.insert(number, listening)));
+        };
         listening_ports::hear(connection, &build(), &mut heard, &say);
-        heard(Vec::new());
+        self.change(|now| drop(now.listening.remove(&number)));
     }
 
-    /// The kernel's process is told the rule, now and at each change, until it ends.
-    fn tell(&self, mut connection: Box<dyn Connection>) {
+    /// The process of the kernel `number` is told the rule, now and at each change, until it ends.
+    fn tell(&self, number: u64, mut connection: Box<dyn Connection>) {
         if let Err(why) = kernel_memory::accept(&mut *connection, &build()) {
             return say(&format!(
                 "the kernel is not told the ports at localhost: {why}"
@@ -256,29 +261,27 @@ impl Ports {
         };
         {
             let mut now = self.now();
-            now.kernel = Some(sender);
-            now.tell_kernel();
+            now.kernels.insert(number, sender);
+            now.tell_kernels();
         }
         // It says nothing: this ends with the kernel's process.
         while connection.recv(None).is_ok() {}
-        self.now().kernel = None;
+        self.now().kernels.remove(&number);
     }
 }
 
-/// The two channels of the kernel's process for its ports.
+/// The two channels of each kernel's process for its ports.
 #[derive(Default)]
-pub struct Channels(Vec<Closer>);
+pub struct Channels(Option<(PathBuf, Arc<Ports>)>);
 
 impl Channels {
     fn listen(
-        &mut self,
         place: &str,
         serve: impl Fn(Box<dyn Connection>) + Send + 'static,
-    ) -> Result<(), String> {
+    ) -> Result<Closer, String> {
         let mut listener: LinkListener = channels::bind(place, Carries::Frames, Caller::Guest)?;
         let stop = Stop::new();
         let over = stop.clone();
-        self.0.push(Closer::new(move || stop.stop()));
         // The kernel's process connects once, as it starts, so it needs no thread apart.
         let run = move || {
             let lost = |why: &TransportError| {
@@ -294,8 +297,8 @@ impl Channels {
         std::thread::Builder::new()
             .name("ports".into())
             .spawn(run)
-            .map(drop)
-            .map_err(|why| why.to_string())
+            .map_err(|why| why.to_string())?;
+        Ok(Closer::new(move || stop.stop()))
     }
 }
 
@@ -305,27 +308,29 @@ impl Part for Channels {
     }
 
     fn prepare(&mut self, running: &Running<'_>) -> Result<Given, String> {
-        let (heard, rule) = ("listening-ports", "localhost-ports");
-        let (heard, rule) = (
-            channels::link(running.state, heard),
-            channels::link(running.state, rule),
-        );
-        let ports = Arc::clone(&running.ports);
-        self.listen(&heard, move |connection| ports.hear(connection))?;
-        let ports = Arc::clone(&running.ports);
-        self.listen(&rule, move |connection| ports.tell(connection))?;
-        Ok(Given {
-            arguments: ["--listening-ports", &heard, "--kernel-memory", &rule]
-                .map(str::to_owned)
-                .to_vec(),
-            ..Given::default()
-        })
+        self.0 = Some((running.state.to_owned(), Arc::clone(&running.ports)));
+        Ok(Given::default())
     }
 
-    fn stopped(&mut self) {
-        for closer in self.0.drain(..) {
-            closer.close();
-        }
+    fn for_kernel(&self, guest: &Guest) -> Result<ForKernel, String> {
+        let (state, ports) = self.0.as_ref().ok_or("it is not prepared")?;
+        let number = guest.number;
+        let [heard, rule] = ["listening-ports", "localhost-ports"]
+            .map(|name| channels::link_of(state, number, name));
+        let mut own = ForKernel::default();
+        let hears = Arc::clone(ports);
+        own.at_end
+            .close(Channels::listen(&heard, move |connection| {
+                hears.hear(number, connection);
+            })?);
+        let tells = Arc::clone(ports);
+        own.at_end.close(Channels::listen(&rule, move |connection| {
+            tells.tell(number, connection);
+        })?);
+        own.given.arguments = ["--listening-ports", &heard, "--kernel-memory", &rule]
+            .map(str::to_owned)
+            .to_vec();
+        Ok(own)
     }
 }
 
@@ -396,7 +401,7 @@ mod tests {
         let state = state("kept");
         let ports = Arc::new(Ports::new(&state, &two()));
         let telling = Arc::clone(&ports);
-        let mut kernel = kernel(move |connection| telling.tell(connection));
+        let mut kernel = kernel(move |connection| telling.tell(1, connection));
         let rule = rule_of(&mut kernel);
         assert!(rule.open_by_default && rule.ports.is_empty());
 
@@ -430,7 +435,12 @@ mod tests {
         ports.set(&set(UBUNTU, 3000, false, 0)).unwrap();
         ports.set(&set(ZORIN, 3000, true, 3001)).unwrap();
         ports.change(|now| {
-            now.listening = vec![listens(UBUNTU, 3000, "node"), listens(ZORIN, 3000, "node")];
+            // Each on a kernel of its own.
+            now.listening = [
+                (1, vec![listens(UBUNTU, 3000, "node")]),
+                (2, vec![listens(ZORIN, 3000, "node")]),
+            ]
+            .into();
         });
         let of = |id: &str| {
             let all = ports.rows(&ports.now());
@@ -460,7 +470,7 @@ mod tests {
 
         // The kernel's own programs are in no distribution, and not shown.
         let hearing = Arc::clone(&ports);
-        let mut kernel = kernel(move |connection| hearing.hear(connection));
+        let mut kernel = kernel(move |connection| hearing.hear(1, connection));
         let mut says = |ports: Vec<ListeningPort>| {
             let body =
                 Body::ListeningPorts(dsx_protocol::host_api::types::ListeningPorts { ports });

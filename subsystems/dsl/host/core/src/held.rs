@@ -1,9 +1,9 @@
-//! The folders of the distributions, as the kernel's process has them.
+//! The folders of a distribution's systems, as the process of its kernel has them.
 //!
-//! That process opens the files of a distribution itself, so its container is let into their folders,
-//! and the kernel knows each by a name. It is started with those of every distribution there is then.
-//! One that is installed later gets its folders as it starts, and one that is moved or removed has them
-//! taken back first, while the others go on.
+//! That process opens the files of a system itself, so its container is let into their folders, and the
+//! kernel knows each by a name. It is started with those of every system there is on it then. One that is
+//! added later gets its folders as it starts, and one that is moved or removed has them taken back first,
+//! while the others go on.
 //!
 //! On Linux a container that runs is let into no folder but those in DSL's own ([`layout::distributions`]).
 //! The files of a distribution that came later to a folder of the user's choice are opened by this
@@ -18,11 +18,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use dsl_integration_protocol::{ChangeFeatures, Installed, Starts};
-use dsx_files::folder::{is_same_volume, Bringing, Offered};
+use dsx_files::feature_store::Looks;
+use dsx_files::folder::{is_same_volume, Bringing, LentDisk, Offered};
 use dsx_process::admissions::Admissions;
+use dsx_window::notice_waiting;
+
+use crate::systems::kernel_of;
 
 use crate::kernel::{Distribution, DATA_FOLDER, OLD_FOLDER, SYSTEM_FILE, SYSTEM_FOLDER};
-use crate::{data_files, features, layout, place, system_pieces, waiting};
+use crate::{data_files, features, layout, notices, place, system_pieces};
 
 /// How the kernel's process has a folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,19 +45,27 @@ struct Folder {
     had: Had,
 }
 
+/// What one kernel's process has.
 pub struct Held {
-    state: PathBuf,
+    pieces: Arc<Pieces>,
     offered: Arc<Offered>,
     admissions: Admissions,
     now: Mutex<BTreeMap<String, Vec<Folder>>>,
+}
+
+/// What brings the pieces of the systems of every kernel that runs.
+pub struct Pieces {
+    state: PathBuf,
     brings: All,
+    /// Held while a kernel gets a system's files, and while those of one that no kernel has change.
+    giving: Mutex<()>,
 }
 
 /// Who brings the pieces of a system, and what looks after its features.
 #[derive(Clone)]
 struct Brings {
     by: Weak<Bringing>,
-    looks: features::Looks,
+    looks: Looks,
     /// The volume that the system is on.
     path: PathBuf,
 }
@@ -102,15 +114,16 @@ fn ready(state: &Path, id: &str) -> Result<Distribution, String> {
     })
 }
 
-/// The distributions of `ids` that the kernel is started with. One without its files is left out, and
+/// The systems of `ids` that the kernel `kernel` is started with. One without its files is left out, and
 /// says why when it is to start.
-pub fn at_start(state: &Path, ids: &[String]) -> Vec<Distribution> {
+pub fn at_start(state: &Path, kernel: &str, ids: &[String]) -> Vec<Distribution> {
     let one = |id: &String| {
         ready(state, id)
             .inspect_err(|why| eprintln!("dsl-hostd: {id}: {why}"))
             .ok()
     };
-    ids.iter().filter_map(one).collect()
+    let its = ids.iter().filter(|id| kernel_of(id) == kernel);
+    its.filter_map(one).collect()
 }
 
 /// Has the pieces of the folder `name`, when it is a system that comes in pieces, brought from now on.
@@ -133,7 +146,7 @@ fn bring(
         by.hold_more();
         looks.starts();
     }
-    waiting::tell(id, &by);
+    notice_waiting::tell(id, &by, notices::program_beside());
     let one = Brings {
         by: Arc::downgrade(&by),
         looks: looks.clone(),
@@ -161,41 +174,17 @@ fn bring(
     Ok(())
 }
 
-impl Held {
-    /// The kernel is started with the folders of `first`, of which it starts those of `starts`.
-    pub fn new(
-        state: &Path,
-        first: &[Distribution],
-        starts: &[String],
-        offered: Arc<Offered>,
-        admissions: Admissions,
-    ) -> Held {
-        let brings = All::default();
-        let own = |(name, path): (String, PathBuf), starts: bool| {
-            if let Err(why) = bring(&offered, &brings, state, (&name, &path), starts) {
-                // The kernel cannot read it then, and says so as the distribution starts.
-                eprintln!("dsl-hostd: {}: {why}", path.display());
-            }
-            Folder {
-                name,
-                path,
-                had: Had::Own,
-            }
-        };
-        let now = (first.iter())
-            .map(|one| {
-                let starts = starts.contains(&one.id);
-                let all = folders(one).into_iter().map(|one| own(one, starts));
-                (one.id.clone(), all.collect())
-            })
-            .collect();
-        Held {
+impl Pieces {
+    pub fn new(state: &Path) -> Pieces {
+        Pieces {
             state: state.to_owned(),
-            offered,
-            admissions,
-            now: Mutex::new(now),
-            brings,
+            brings: All::default(),
+            giving: Mutex::default(),
         }
+    }
+
+    fn giving(&self) -> MutexGuard<'_, ()> {
+        self.giving.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The user of a distribution installed something there ([`system_pieces::user_installed`]).
@@ -220,8 +209,11 @@ impl Held {
         if let Some(by) = self.by(id) {
             return features::change_here(&self.state, id, Some(by), asked);
         }
-        // The kernel does not get the files meanwhile.
-        let _now = self.now();
+        // No kernel gets the files meanwhile.
+        let _giving = self.giving();
+        if let Some(by) = self.by(id) {
+            return features::change_here(&self.state, id, Some(by), asked);
+        }
         features::change_here(&self.state, id, None, asked)
     }
 
@@ -245,7 +237,7 @@ impl Held {
             .map_err(|why| format!("{id}: {why}"))
     }
 
-    fn one(&self, id: &str) -> Option<(Arc<Bringing>, features::Looks)> {
+    fn one(&self, id: &str) -> Option<(Arc<Bringing>, Looks)> {
         let brings = self.brings.lock().unwrap_or_else(PoisonError::into_inner);
         let one = brings.get(&format!("{SYSTEM_FOLDER}{id}"))?;
         Some((one.by.upgrade()?, one.looks.clone()))
@@ -258,6 +250,67 @@ impl Held {
             one.looks.look();
         }
     }
+}
+
+impl Held {
+    /// The kernel is started with the folders of `first`, of which it starts those of `starts`.
+    pub fn new(
+        pieces: &Arc<Pieces>,
+        first: &[Distribution],
+        starts: &[String],
+        offered: Arc<Offered>,
+        admissions: Admissions,
+    ) -> Held {
+        let _giving = pieces.giving();
+        let (state, brings) = (&pieces.state, &pieces.brings);
+        let own = |(name, path): (String, PathBuf), starts: bool| {
+            if let Err(why) = bring(&offered, brings, state, (&name, &path), starts) {
+                // The kernel cannot read it then, and says so as the distribution starts.
+                eprintln!("dsl-hostd: {}: {why}", path.display());
+            }
+            Folder {
+                name,
+                path,
+                had: Had::Own,
+            }
+        };
+        let now = (first.iter())
+            .map(|one| {
+                let starts = starts.contains(&one.id);
+                let all = folders(one).into_iter().map(|one| own(one, starts));
+                (one.id.clone(), all.collect())
+            })
+            .collect();
+        Held {
+            pieces: Arc::clone(pieces),
+            offered,
+            admissions,
+            now: Mutex::new(now),
+        }
+    }
+
+    /// The process is gone, and with it what brought the pieces of its systems.
+    pub fn over(&self) {
+        let gone: Vec<_> = std::mem::take(&mut *self.now())
+            .into_values()
+            .flatten()
+            .collect();
+        let mut brings = (self.pieces.brings.lock()).unwrap_or_else(PoisonError::into_inner);
+        for folder in gone {
+            brings.remove(&folder.name);
+        }
+    }
+
+    /// Lends the kernel a disk of the host's by the folder `name` ([`crate::disks`]).
+    pub fn lend_disk(&self, name: &str, disk: LentDisk) -> Result<(), String> {
+        let lent = self.offered.lend_disk(name, disk);
+        lent.map_err(|why| format!("the kernel does not take the disk: {why}"))
+    }
+
+    /// Takes it back. The kernel's process has it no longer when this returns.
+    pub fn take_disk(&self, name: &str) {
+        self.offered.remove(name);
+    }
 
     fn now(&self) -> MutexGuard<'_, BTreeMap<String, Vec<Folder>>> {
         self.now.lock().unwrap_or_else(PoisonError::into_inner)
@@ -265,16 +318,17 @@ impl Held {
 
     /// Has the kernel have the folders of `id`, which is about to start.
     pub fn give(&self, id: &str) -> Result<(), String> {
+        let _giving = self.pieces.giving();
         let mut now = self.now();
         if now.contains_key(id) {
-            if let Some((by, looks)) = self.one(id) {
+            if let Some((by, looks)) = self.pieces.one(id) {
                 by.hold_more();
                 looks.starts();
             }
             return Ok(());
         }
         let mut given = Vec::new();
-        for (name, path) in folders(&ready(&self.state, id)?) {
+        for (name, path) in folders(&ready(&self.pieces.state, id)?) {
             match self.give_one(name, path) {
                 Ok(folder) => given.push(folder),
                 Err(why) => {
@@ -292,8 +346,8 @@ impl Held {
     fn give_one(&self, name: String, path: PathBuf) -> Result<Folder, String> {
         bring(
             &self.offered,
-            &self.brings,
-            &self.state,
+            &self.pieces.brings,
+            &self.pieces.state,
             (&name, &path),
             true,
         )
@@ -328,6 +382,7 @@ impl Held {
     /// Has the kernel's process let go of the folders of `id`, whose disks the guest closed. While a
     /// file there is open nothing is taken back, and the error says so.
     pub fn take_back(&self, id: &str) -> Result<(), String> {
+        let _giving = self.pieces.giving();
         let mut now = self.now();
         let Some(folders) = now.get(id) else {
             return Ok(());
@@ -371,8 +426,8 @@ impl Held {
                     // The container still has it, and so has the kernel then.
                     let _ = bring(
                         &self.offered,
-                        &self.brings,
-                        &self.state,
+                        &self.pieces.brings,
+                        &self.pieces.state,
                         (&folder.name, &folder.path),
                         false,
                     );

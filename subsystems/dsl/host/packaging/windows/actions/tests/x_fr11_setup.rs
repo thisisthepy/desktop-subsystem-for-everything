@@ -193,6 +193,30 @@ fn l_fr6_a_removal_takes_the_terminals_profiles_along() {
     std::fs::remove_dir_all(&profile).unwrap();
 }
 
+#[test]
+fn l_fr23_a_removal_takes_dsls_line_out_of_the_users_file_for_ssh() {
+    use dsl_host_core::ssh;
+    for is_users in [true, false] {
+        let home = folder("ssh");
+        let state = home.join(r"AppData\Local\DSL");
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        let file = home.join(ssh::USERS);
+        let line = ssh::include(&ssh::names(&state));
+        let forget = || profiles::forget_names(&home, &state, is_users);
+        std::fs::write(&file, format!("{line}\r\nHost work\r\n")).unwrap();
+        assert_eq!(forget(), Vec::<String>::new());
+        assert_eq!(std::fs::read(&file).unwrap(), b"Host work\r\n");
+        // Again, when nothing is DSL's.
+        assert_eq!(forget(), Vec::<String>::new());
+        assert_eq!(std::fs::read(&file).unwrap(), b"Host work\r\n");
+        std::fs::write(&file, format!("{line}\n")).unwrap();
+        assert_eq!(forget(), Vec::<String>::new());
+        assert!(!file.exists() && home.join(".ssh").is_dir());
+        assert_eq!(forget(), Vec::<String>::new());
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+}
+
 /// Makes `link` lead to the folder `to`, as any user may.
 fn junction(link: &Path, to: &Path) {
     let made = Command::new("cmd")
@@ -226,6 +250,29 @@ fn x_fr11_a_link_of_the_users_leads_the_removal_nowhere() {
     for folder in [profile, others] {
         std::fs::remove_dir_all(folder).unwrap();
     }
+}
+
+#[test]
+fn l_fr23_the_system_follows_no_link_to_the_users_file_for_ssh() {
+    use dsl_host_core::ssh;
+    let home = folder("ssh-link");
+    let state = home.join(r"AppData\Local\DSL");
+    let elsewhere = home.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let text = format!("{}\n", ssh::include(&ssh::names(&state)));
+    std::fs::write(elsewhere.join("config"), &text).unwrap();
+    junction(&home.join(".ssh"), &elsewhere);
+    let read = || std::fs::read_to_string(elsewhere.join("config"));
+    profiles::forget_names(&home, &state, false);
+    assert_eq!(read().unwrap(), text);
+    // The user may have it there.
+    assert_eq!(
+        profiles::forget_names(&home, &state, true),
+        Vec::<String>::new()
+    );
+    assert!(read().is_err());
+    std::fs::remove_dir(home.join(".ssh")).unwrap();
+    std::fs::remove_dir_all(&home).unwrap();
 }
 
 /// Whether the list of who may use `path` names the container `sid`.

@@ -6,6 +6,8 @@ public struct Update: Equatable, Sendable {
     /// What `update --check --json` prints.
     private struct Answer: Decodable {
         let newer: String?
+        /// An update shuts something down, which may be another user's.
+        let stops: Bool?
     }
 
     private enum Step: Equatable, Sendable {
@@ -20,6 +22,9 @@ public struct Update: Equatable, Sendable {
     private var step = Step.unasked
     /// Distributions run, which an update shuts down.
     private var runs = false
+    /// The program said that an update shuts something down.
+    private var stops = false
+    private var shutsDown: Bool { runs || stops }
 
     init(kind: Kind) { self.kind = kind }
 
@@ -36,7 +41,7 @@ public struct Update: Equatable, Sendable {
         case .updating: return texts["Update_Doing"]
         case .newer(let version):
             let newer = texts.fill("Update_New", version)
-            return runs ? newer + "\n" + texts["Update_Stops"] : newer
+            return shutsDown ? newer + "\n" + texts["Update_Stops"] : newer
         case .failed(let what, let why): return texts.fill("Notice", texts[what], why)
         }
     }
@@ -44,7 +49,7 @@ public struct Update: Equatable, Sendable {
     /// What the button does. It says so when it shuts distributions down.
     public func button(_ texts: Texts) -> String {
         switch step {
-        case .newer, .updating: return texts[runs ? "Update_StopDo" : "Update_Do"]
+        case .newer, .updating: return texts[shutsDown ? "Update_StopDo" : "Update_Do"]
         default: return texts["Update_Check"]
         }
     }
@@ -64,7 +69,7 @@ public struct Update: Equatable, Sendable {
         if case .newer = step {
             step = .updating
             // Should a distribution have started meanwhile, the program refuses.
-            return runs ? ["update", "--stop"] : ["update"]
+            return shutsDown ? ["update", "--stop"] : ["update"]
         }
         step = .checking
         return ["update", "--check", "--json"]
@@ -77,6 +82,7 @@ public struct Update: Equatable, Sendable {
             do {
                 let answer = try JSONDecoder().decode(Answer.self, from: Data(printed.utf8))
                 step = answer.newer.map(Step.newer) ?? .newest
+                stops = answer.stops ?? false
             } catch {
                 step = .failed("Update_Unchecked", error.localizedDescription)
             }

@@ -148,7 +148,6 @@ const TARGET_UNIT: &str = "\
 Description=What an app of DSL needs
 Documentation=https://github.com/thisisthepy/desktop-subsystem-for-everything
 Requires=sysinit.target dbus.socket systemd-journald.socket
-Wants=systemd-user-sessions.service
 After=sysinit.target dbus.socket systemd-journald.socket
 AllowIsolate=yes
 ";
@@ -171,9 +170,25 @@ const FSTAB: &str = "\
 # Add other file systems below, as on any computer.
 ";
 
+/// The kernel has this file when it can load modules.
+const HAS_MODULES: &str = "[Unit]\nConditionPathExists=/proc/modules\n";
+
+/// netplan writes what the user has in its files for systemd-networkd and NetworkManager. Without a
+/// file it has nothing to write, and does not start. After it, its publisher has udev give the
+/// cards their names, and the unit fails where udev does not run, as here: the devices are the
+/// host's.
+const NETPLAN: &str = "\
+[Unit]
+ConditionPathExistsGlob=|/etc/netplan/*.yaml
+ConditionPathExistsGlob=|/run/netplan/*.yaml
+ConditionPathExistsGlob=|/usr/lib/netplan/*.yaml
+[Service]
+ExecStartPost=
+";
+
 /// What units have to know of DSL to run in it, once the user turns them on. The network is the
 /// host's: it is there from the start, with no card that a program of the guest could set up.
-const HERE: [(&str, &str); 3] = [
+const HERE: [(&str, &str); 6] = [
     // They would wait two minutes for a card, and hold up whatever comes after the network.
     (
         "systemd/system/systemd-networkd-wait-online.service.d/dsl.conf",
@@ -185,6 +200,17 @@ const HERE: [(&str, &str); 3] = [
     ),
     // It would take the servers' names out of `/etc/resolv.conf`, having found none itself.
     ("NetworkManager/conf.d/dsl.conf", "[main]\ndns=none\n"),
+    (
+        "systemd/system/netplan-configure.service.d/dsl.conf",
+        NETPLAN,
+    ),
+    // The kernel has all of its parts from the start, and none is loaded into it. systemd sees that by
+    // itself, and starts no program that would find it out.
+    ("systemd/system/modprobe@.service.d/dsl.conf", HAS_MODULES),
+    (
+        "systemd/system/systemd-modules-load.service.d/dsl.conf",
+        HAS_MODULES,
+    ),
 ];
 
 /// Which servers systemd-resolved asks, which reads them from no `resolv.conf` that it writes
@@ -223,6 +249,8 @@ pub const HOST_IDLE_JOBS: &[Job] = &[
     every(1, "motd-news"),
     every(1, "logrotate"),
     every(1, "dpkg-db-backup"),
+    every(1, "dnf-makecache"),
+    every(1, "unbound-anchor"),
     every(1, "fwupd-refresh"),
     every(1, "update-notifier-download"),
     every(1, "snapd.snap-repair"),
@@ -516,6 +544,29 @@ mod tests {
         for name in ["systemd-networkd", "NetworkManager"] {
             let unit = format!("/run/systemd/system/{name}-wait-online.service.d/dsl.conf");
             assert!(text(&entries, &unit).ends_with("ExecStart=\nExecStart=/bin/true\n"));
+        }
+    }
+
+    #[test]
+    fn l_fr3_netplan_starts_for_a_file_of_the_users_and_asks_nothing_of_udev() {
+        let entries = entries(&[], &[]);
+        let unit = "/run/systemd/system/netplan-configure.service.d/dsl.conf";
+        let (when, what) = text(&entries, unit).split_once("[Service]\n").unwrap();
+        // One of the folders is enough.
+        for folder in ["/etc", "/run", "/usr/lib"] {
+            let has = format!("\nConditionPathExistsGlob=|{folder}/netplan/*.yaml\n");
+            assert!(when.contains(&has), "{folder}: {when}");
+        }
+        // What the publisher runs to write the files stays.
+        assert_eq!(what, "ExecStartPost=\n");
+    }
+
+    #[test]
+    fn l_fr3_no_program_looks_for_parts_of_the_kernel_that_it_cannot_load() {
+        let entries = entries(&[], &[]);
+        for unit in ["modprobe@", "systemd-modules-load"] {
+            let path = format!("/run/systemd/system/{unit}.service.d/dsl.conf");
+            assert!(text(&entries, &path).ends_with("\nConditionPathExists=/proc/modules\n"));
         }
     }
 

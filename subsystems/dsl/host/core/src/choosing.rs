@@ -8,15 +8,14 @@ use std::path::Path;
 
 use crate::install;
 use crate::layout;
+use crate::systems::{desktop_of, kernel_of};
 
 /// The distribution DSL opens when none is named; `None` when none is installed.
 pub fn default_id(state: &Path) -> Option<String> {
     let installed = install::read_installed(state);
     let chosen = std::fs::read_to_string(layout::default_distribution(state)).unwrap_or_default();
     let chosen = Some(chosen.trim()).filter(|id| installed.contains(id));
-    chosen
-        .map(str::to_owned)
-        .or_else(|| installed.ids().first().cloned())
+    chosen.or(installed.default_target()).map(str::to_owned)
 }
 
 /// The distribution that `name` means, or the default one for no name. An error for a name that is
@@ -42,6 +41,12 @@ fn none() -> String {
 /// Makes `id` the default from now on.
 pub fn set_default(state: &Path, id: &str) -> Result<(), String> {
     let id = named(state, Some(id))?;
+    if desktop_of(&id).is_some() {
+        let whose = kernel_of(&id);
+        return Err(format!(
+            "{id} is a desktop of {whose}, and the default is a distribution"
+        ));
+    }
     let path = layout::default_distribution(state);
     dsx_files::file_write::replace_on_disk(&path, id.as_bytes(), "new")
         .map_err(|why| format!("{}: {why}", path.display()))

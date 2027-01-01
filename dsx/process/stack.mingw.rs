@@ -63,6 +63,21 @@ impl Whose {
     }
 }
 
+/// How deep [`clear_ahead`] goes: further than the functions of [`wipe`] and of the wait in it.
+const AHEAD: usize = 16 << 10;
+
+/// Overwrites what calls that are over left on the next pages of this thread's stack. The functions that
+/// are called next have their places there, and [`wipe`] does not reach into those that wait in it: they
+/// need not have written to all of theirs.
+#[inline(never)]
+pub fn clear_ahead() {
+    let mut ahead = std::mem::MaybeUninit::<[u8; AHEAD]>::uninit();
+    // SAFETY: it is this function's own, and that long.
+    unsafe { ahead.as_mut_ptr().write_bytes(0, 1) };
+    // Whoever has the place next is nobody the compiler sees.
+    std::hint::black_box(&mut ahead);
+}
+
 /// Overwrites what no function has now of this thread's stack and of `others`', each of a thread that is
 /// there, with zeros, and gives the host back those pages. What a call that is over left there is
 /// nowhere then. Another thread is made for it, as for [`give_back`].

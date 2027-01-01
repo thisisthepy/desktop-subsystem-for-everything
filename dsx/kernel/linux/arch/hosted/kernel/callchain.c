@@ -16,7 +16,7 @@
 unsigned long hosted_perf_ip(struct pt_regs *regs)
 {
 	if (regs == current_pt_regs())
-		hosted_regs_whole(current);
+		hosted_regs_general();
 	return instruction_pointer(regs);
 }
 
@@ -39,7 +39,7 @@ void perf_callchain_user(struct perf_callchain_entry_ctx *entry, struct pt_regs 
 	unsigned long at;
 
 	if (regs == current_pt_regs())
-		hosted_regs_whole(current);
+		hosted_regs_general();
 	if (perf_callchain_store(entry, instruction_pointer(regs)) || !current->mm)
 		return;
 	for (at = frame_pointer(regs); at && IS_ALIGNED(at, sizeof(at)); at = record.caller) {

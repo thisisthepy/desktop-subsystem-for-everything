@@ -1,10 +1,11 @@
 # Builds DSW's setup for Windows on x64, dsw-setup-<version>-x64.exe in subsystems\dsw\target\installer:
 #
-#   setup.ps1 -Version 0.1.0 -Driver <dswdisk.sys> [-Certificate <thumbprint>] [-Timestamp <url>]
+#   setup.ps1 -Version 0.1.0 -Drivers <folder> [-Certificate <thumbprint>] [-Timestamp <url>]
 #
 # -Version is a release's (0.1.0) or a development build's (0.1.0-dev.7).
-# -Driver is the driver of the guest's disk, which guest/disk/build.ps1 makes with Windows' driver kit. The
-# kernel's program has it inside, and only the guest ever loads it: this computer trusts nothing new for it.
+# -Drivers has the drivers of the guest, which guest/<part>/build.ps1 makes with Windows' driver kit: that of its disk
+# (dswdisk.sys), of its screen (dswscreen.sys), and of its keyboard, mouse, touch and pen (dswinput.sys). They are signed
+# for a test. The programs have them inside, and only the guest ever loads them: this computer trusts nothing new for it.
 # -Certificate signs every program and package, as dsx\setup\package.mingw\package.ps1 says.
 #
 # Nothing of the guest's own system is in it, and no file of its symbols: those are read on the user's
@@ -13,7 +14,7 @@
 # It needs Rust, the .NET SDK, uv or Python, and WiX 5 (dotnet tool install wix --version 5.0.2).
 param(
     [Parameter(Mandatory)][string]$Version,
-    [Parameter(Mandatory)][string]$Driver,
+    [Parameter(Mandatory)][string]$Drivers,
     [string]$Certificate,
     [string]$Timestamp
 )
@@ -23,7 +24,15 @@ $dsw = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..')).Path
 $root = (Resolve-Path (Join-Path $dsw '..\..')).Path
 . "$root\dsx\setup\package.mingw\package.ps1"
 $null = Get-PackageVersion $Version
-if (-not (Test-Path $Driver -PathType Leaf)) { throw "there is no driver $Driver, and a guest without it has no disk" }
+$parts = [ordered]@{
+    DSW_DISK_DRIVER = 'dswdisk.sys'
+    DSW_SCREEN_DRIVER = 'dswscreen.sys'
+    DSW_INPUT_DRIVER = 'dswinput.sys'
+}
+foreach ($name in $parts.Values) {
+    # Without one of them the programs are built all the same, for a guest that lacks what it does.
+    if (-not (Test-Path (Join-Path $Drivers $name) -PathType Leaf)) { throw "there is no driver $name in $Drivers" }
+}
 
 $out = Join-Path $dsw 'target\installer'
 $stage = Join-Path $out 'stage'
@@ -31,11 +40,13 @@ Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $stage | Out-Null
 
 $env:DSW_VERSION = $Version
-$env:DSW_DISK_DRIVER = (Resolve-Path $Driver).Path
+foreach ($part in $parts.GetEnumerator()) {
+    Set-Item "Env:$($part.Key)" (Resolve-Path (Join-Path $Drivers $part.Value)).Path
+}
 try {
     & "$PSScriptRoot\build.ps1" -Out $stage
 } finally {
-    Remove-Item Env:DSW_VERSION, Env:DSW_DISK_DRIVER
+    Remove-Item (@('DSW_VERSION') + $parts.Keys | ForEach-Object { "Env:$_" })
 }
 
 $notices = @("$root\subsystems\dsl\host\packaging\licenses\notices.py", "$stage\licenses", '--of', 'dsw', '--version', $Version,

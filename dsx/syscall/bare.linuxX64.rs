@@ -15,11 +15,13 @@ use dsx_memory::Pool;
 use std::io::{Error, ErrorKind, Result};
 use std::marker::PhantomData;
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::sync::{Arc, Weak};
 
 const ENABLE_CAP: u64 = 0x4068_AEA3;
 const CHECK_EXTENSION: u64 = crate::compartment::CHECK_EXTENSION;
 const CAP_SPLIT_IRQCHIP: u32 = 121;
 const CAP_USER_SPACE_MSR: u32 = 188;
+const SIGNAL_MSI: u64 = 0x4020_AEA5;
 /// Registers that KVM does not know, and values it does not take.
 const MSR_UNKNOWN_OR_INVALID: u64 = 3;
 
@@ -40,6 +42,17 @@ struct Capability {
     pad: [u8; 64],
 }
 const _: () = assert!(size_of::<Capability>() == 104);
+
+/// An interrupt as a device tells of it: by a write of `data` to an address of the processors' controllers.
+#[repr(C)]
+struct Message {
+    address: u64,
+    data: u32,
+    flags: u32,
+    device: u32,
+    pad: [u8; 12],
+}
+const _: () = assert!(size_of::<Message>() == 32);
 
 /// The read that is to be answered.
 enum Asked {
@@ -71,14 +84,38 @@ impl Stopper {
     }
 }
 
+/// The machine, for as long as there is one.
+#[derive(Clone)]
+pub struct Raiser(Weak<OwnedFd>);
+
+impl Raiser {
+    pub fn raise(&self, vector: u8) -> Result<()> {
+        let Some(vm) = self.0.upgrade() else {
+            return Ok(());
+        };
+        // A fixed one, at an edge, for the processor whose controller has the number 0.
+        let message = Message {
+            address: crate::bare::LOCAL_APIC,
+            data: vector.into(),
+            flags: 0,
+            device: 0,
+            pad: [0; 12],
+        };
+        // SAFETY: the request takes the structure, and any thread may make it.
+        unsafe { asked(vm.as_raw_fd(), SIGNAL_MSI, &raw const message as u64) }.map(drop)
+    }
+}
+
 pub struct Bare<'a> {
     // The page goes first: it is the processor's, and that is the machine's.
     page: Page,
     page_len: usize,
     vcpu: OwnedFd,
-    _vm: OwnedFd,
+    vm: Arc<OwnedFd>,
     asked: Asked,
     counts: Counts,
+    registers: Option<(u64, crate::bare::Registers<'a>)>,
+    memory: u64,
     _memory: PhantomData<&'a Pool>,
 }
 
@@ -147,9 +184,11 @@ impl<'a> Bare<'a> {
             page,
             page_len,
             vcpu,
-            _vm: vm,
+            vm: Arc::new(vm),
             asked: Asked::Nothing,
             counts: Counts::default(),
+            registers: None,
+            memory: pool.len(),
             _memory: PhantomData,
         })
     }
@@ -161,6 +200,41 @@ impl<'a> Bare<'a> {
             ErrorKind::Unsupported,
             "a run of the host's KVM is not stopped from another thread",
         ))
+    }
+
+    pub fn memory(&self) -> u64 {
+        self.memory
+    }
+
+    pub fn answers(&mut self, page: u64, registers: crate::bare::Registers<'a>) -> Result<()> {
+        self.registers = Some((page, registers));
+        Ok(())
+    }
+
+    /// Answers for a device's registers when that is what the code left for. KVM does the rest of the instruction as the
+    /// code goes on.
+    fn registers(&mut self) -> bool {
+        let page = self.page;
+        let at = u64::from_le_bytes(page.bytes(REASON));
+        let Some((device, registers)) = &mut self.registers else {
+            return false;
+        };
+        let Some(place) = at.checked_sub(*device).filter(|at| *at < dsx_memory::PAGE) else {
+            return false;
+        };
+        let is_write = page.bytes::<1>(REASON + 20) != [0];
+        if is_write {
+            let value = u32::from_le_bytes(page.bytes(REASON + 8));
+            registers(place, Some(value));
+        } else {
+            let value = u64::from(registers(place, None));
+            page.write(REASON + 8, &value.to_le_bytes());
+        }
+        true
+    }
+
+    pub fn raiser(&self) -> Raiser {
+        Raiser(Arc::downgrade(&self.vm))
     }
 
     /// Nothing is watched here.
@@ -213,12 +287,24 @@ impl<'a> Bare<'a> {
     }
 
     pub fn run(&mut self) -> Result<Left> {
+        loop {
+            if let Some(left) = self.run_once()? {
+                return Ok(left);
+            }
+        }
+    }
+
+    /// `None` when the code left for something that was seen to here.
+    fn run_once(&mut self) -> Result<Option<Left>> {
         self.asked = Asked::Nothing;
         // SAFETY: the request takes nothing.
         match unsafe { asked(self.vcpu.as_raw_fd(), crate::compartment::RUN, 0) } {
             Ok(_) => {}
-            Err(why) if why.kind() == ErrorKind::Interrupted => return Ok(Left::Interrupted),
-            Err(why) => return Ok(Left::Broken(format!("the host's KVM ended the run: {why}"))),
+            Err(why) if why.kind() == ErrorKind::Interrupted => return Ok(Some(Left::Interrupted)),
+            Err(why) => {
+                let why = format!("the host's KVM ended the run: {why}");
+                return Ok(Some(Left::Broken(why)));
+            }
         }
         let page = self.page;
         let reason = page.exit_reason();
@@ -228,7 +314,10 @@ impl<'a> Bare<'a> {
             EXIT_RDMSR | EXIT_WRMSR => self.counts.registers += 1,
             _ => {}
         }
-        Ok(match reason {
+        if reason == EXIT_MMIO && self.registers() {
+            return Ok(None);
+        }
+        Ok(Some(match reason {
             EXIT_HLT => Left::Halted,
             EXIT_IO => {
                 let [is_write, len, port, port_high] = page.bytes::<4>(REASON);
@@ -237,14 +326,15 @@ impl<'a> Bare<'a> {
                 let at = u64::from_le_bytes(page.bytes(REASON + 8)) as usize;
                 let whole = usize::from(len) * count as usize;
                 if len > 4 || at.checked_add(whole).is_none_or(|end| end > self.page_len) {
-                    return Ok(Left::Broken(format!("a port of {len} bytes at {at}")));
+                    let why = format!("a port of {len} bytes at {at}");
+                    return Ok(Some(Left::Broken(why)));
                 }
                 if is_write == 0 {
                     // One that was never answered reads zeros. Of several at once the first is told, and
                     // all are answered with it.
                     page.fill(at, whole);
                     self.asked = Asked::Port(at, whole);
-                    return Ok(Left::PortRead { port, len });
+                    return Ok(Some(Left::PortRead { port, len }));
                 }
                 let mut value = [0; 4];
                 page.read(at, &mut value[..len.into()]);
@@ -279,7 +369,7 @@ impl<'a> Bare<'a> {
                 u32::from_le_bytes(page.bytes(REASON))
             )),
             other => Left::Broken(format!("the host's KVM says {other}")),
-        })
+        }))
     }
 
     pub fn give(&mut self, value: u64) -> Result<()> {

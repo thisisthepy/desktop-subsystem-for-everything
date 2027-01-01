@@ -9,12 +9,13 @@ use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
-use dsl_windows_protocol::types::envelope::Body;
-use dsl_windows_protocol::types::{
+use dsx_files::folder_stream::{Packer, Unpacker};
+use dsx_guest_windows::types::envelope::Body;
+use dsx_guest_windows::types::{
     clip_read::What, drag_step::Step, ClipData, ClipFile, ClipKind, ClipOffer, ClipRead,
     DragAction, DragStep,
 };
-use dsl_windows_protocol::CLIP_PIECE;
+use dsx_guest_windows::CLIP_PIECE;
 use smithay::input::pointer::{GrabStartData, MotionEvent};
 use smithay::input::touch::{GrabStartData as TouchStart, MotionEvent as TouchMotion, UpEvent};
 use smithay::input::Seat;
@@ -104,9 +105,54 @@ struct Fetching {
     kind: ClipKind,
     offer: u32,
     /// Those still to come, by their place in the offer, and where they go.
-    left: VecDeque<(u32, PathBuf)>,
-    now: Option<File>,
+    left: VecDeque<Wanted>,
+    now: Option<Coming>,
     offset: u64,
+}
+
+/// A file or a folder that is to be copied.
+struct Wanted {
+    index: u32,
+    to: PathBuf,
+    is_folder: bool,
+}
+
+/// One that is copied now.
+enum Coming {
+    File(File),
+    Folder(Unpacker),
+}
+
+impl Coming {
+    fn begin(wanted: &Wanted) -> io::Result<Coming> {
+        if let Some(folder) = wanted.to.parent() {
+            std::fs::create_dir_all(folder)?;
+        }
+        if wanted.is_folder {
+            // One that an app pasted before is made anew.
+            match std::fs::remove_dir_all(&wanted.to) {
+                Err(why) if why.kind() != io::ErrorKind::NotFound => Err(why),
+                _ => Unpacker::new(&wanted.to).map(Coming::Folder),
+            }
+        } else {
+            File::create(&wanted.to).map(Coming::File)
+        }
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        match self {
+            Coming::File(file) => file.write_all(bytes),
+            Coming::Folder(folder) => folder.write_all(bytes),
+        }
+    }
+
+    /// Nothing more comes of it.
+    fn finish(self) -> io::Result<()> {
+        match self {
+            Coming::File(_) => Ok(()),
+            Coming::Folder(folder) => folder.finish(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -117,6 +163,8 @@ pub struct Clips {
     host: HashMap<ClipKind, ClipOffer>,
     next_read: u32,
     reading: HashMap<u32, Reading>,
+    /// The folders the host reads.
+    packing: HashMap<u32, Packer>,
     writing: HashMap<u32, Writing>,
     fetching: HashMap<u32, Fetching>,
     /// A drag of the host's is over the apps.
@@ -192,6 +240,17 @@ fn drag_action(action: DndAction) -> DragAction {
     }
 }
 
+/// Where the host has the file at `path`, when it is one of the host's; empty for one of this guest's
+/// own.
+fn host_place(path: &Path, mounts: &str) -> String {
+    // By its own path: a link may lead to a folder of the host's.
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    let place = path.to_str().map(|path| dsl_run::place(path, mounts));
+    place
+        .filter(|place| !place.starts_with('/'))
+        .unwrap_or_default()
+}
+
 /// Where the host's files are kept that an app pasted and that have no path in this guest.
 fn fetched() -> PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR")
@@ -205,6 +264,7 @@ impl State {
     pub fn clips_restarted(&mut self) {
         self.clips.writing.clear();
         self.clips.fetching.clear();
+        self.clips.packing.clear();
         for (_, reading) in self.clips.reading.drain() {
             if let Some(token) = reading.waiting {
                 self.handle.remove(token);
@@ -293,6 +353,11 @@ impl State {
         let Some(offered) = self.clips.offered.get(&kind) else {
             return;
         };
+        let mounts = if offered.files.is_empty() {
+            String::new()
+        } else {
+            std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default()
+        };
         let files = offered
             .files
             .iter()
@@ -304,7 +369,9 @@ impl State {
                         .map(|name| name.to_string_lossy().into_owned())
                         .unwrap_or_default(),
                     size: about.as_ref().map_or(0, std::fs::Metadata::len),
-                    size_known: about.is_some_and(|about| about.is_file()),
+                    size_known: about.as_ref().is_some_and(std::fs::Metadata::is_file),
+                    folder: about.is_some_and(|about| about.is_dir()),
+                    place: host_place(path, &mounts),
                     // The host reaches the guest's files by the same path in its share.
                     path: path.to_string_lossy().into_owned(),
                 }
@@ -383,11 +450,16 @@ impl State {
             if let Some(token) = (self.clips.reading.remove(&request)).and_then(|one| one.waiting) {
                 self.handle.remove(token);
             }
+            self.clips.packing.remove(&request);
             return;
         }
         let length = read.length.min(CLIP_PIECE) as usize;
         if read.offset > 0 && self.clips.reading.contains_key(&request) {
             self.read_more(request, length);
+            return;
+        }
+        if read.offset > 0 && self.clips.packing.contains_key(&request) {
+            self.pack_more(request, length);
             return;
         }
         let Some(offered) = self
@@ -403,6 +475,16 @@ impl State {
                 let Some(path) = offered.files.get(index as usize) else {
                     return refuse(self, "no such file".to_owned());
                 };
+                if path.is_dir() {
+                    match Packer::new(path) {
+                        Ok(packer) => {
+                            self.clips.packing.insert(request, packer);
+                            self.pack_more(request, length);
+                        }
+                        Err(error) => refuse(self, error.to_string()),
+                    }
+                    return;
+                }
                 let mut data = vec![0u8; length];
                 match File::open(path).and_then(|file| file.read_at(&mut data, read.offset)) {
                     Ok(read) => {
@@ -440,6 +522,25 @@ impl State {
             }
             None => refuse(self, "nothing was asked for".to_owned()),
         }
+    }
+
+    /// Sends the host the next piece of a folder.
+    fn pack_more(&mut self, request: u32, wanted: usize) {
+        let Some(packer) = self.clips.packing.get_mut(&request) else {
+            return;
+        };
+        let mut data = Vec::new();
+        let read = packer.take(wanted.max(1) as u64).read_to_end(&mut data);
+        let end = data.is_empty() || read.is_err();
+        if end {
+            self.clips.packing.remove(&request);
+        }
+        self.tell(Body::ClipData(ClipData {
+            request_id: request,
+            data: data.into(),
+            end,
+            error: read.err().map(|why| why.to_string()).unwrap_or_default(),
+        }));
     }
 
     /// Sends the host the next piece, now or once the app wrote one.
@@ -591,7 +692,11 @@ impl State {
                 .iter()
                 .enumerate()
                 .filter(|(_, file)| file.path.is_empty())
-                .map(|(index, file)| (index as u32, folder.join(safe_name(&file.name))))
+                .map(|(index, file)| Wanted {
+                    index: index as u32,
+                    to: folder.join(safe_name(&file.name)),
+                    is_folder: file.folder,
+                })
                 .collect();
             self.clips.fetching.insert(
                 request,
@@ -683,14 +788,10 @@ impl State {
         let Some(fetching) = self.clips.fetching.get_mut(&request) else {
             return;
         };
-        if let Some((index, path)) = fetching.left.front() {
+        if let Some(wanted) = fetching.left.front() {
             if fetching.now.is_none() {
-                let made = path
-                    .parent()
-                    .map_or(Ok(()), std::fs::create_dir_all)
-                    .and_then(|()| File::create(path));
-                match made {
-                    Ok(file) => fetching.now = Some(file),
+                match Coming::begin(wanted) {
+                    Ok(coming) => fetching.now = Some(coming),
                     Err(error) => {
                         eprintln!("dsl-compositor: a file is not pasted: {error}");
                         self.clips.fetching.remove(&request);
@@ -702,7 +803,7 @@ impl State {
                 request_id: request,
                 kind: fetching.kind as i32,
                 offer_id: fetching.offer,
-                what: Some(What::File(*index)),
+                what: Some(What::File(wanted.index)),
                 offset: fetching.offset,
                 length: CLIP_PIECE,
             };
@@ -765,10 +866,14 @@ impl State {
             writing.ended = data.end || !data.error.is_empty() || writing.left.is_empty();
             self.write_more(request);
         } else if let Some(fetching) = self.clips.fetching.get_mut(&request) {
-            let written = match &mut fetching.now {
-                Some(file) => file.write_all(&data.data),
+            let ends = data.end || data.data.is_empty();
+            let mut written = match &mut fetching.now {
+                Some(coming) => coming.write(&data.data),
                 None => Ok(()),
             };
+            if ends && data.error.is_empty() && written.is_ok() {
+                written = fetching.now.take().map_or(Ok(()), Coming::finish);
+            }
             fetching.offset += data.data.len() as u64;
             if let Err(error) = &written {
                 eprintln!("dsl-compositor: a file is not pasted: {error}");
@@ -778,8 +883,7 @@ impl State {
                 self.clips.fetching.remove(&request);
                 return;
             }
-            if data.end || data.data.is_empty() {
-                fetching.now = None;
+            if ends {
                 fetching.offset = 0;
                 fetching.left.pop_front();
             }
@@ -1139,12 +1243,11 @@ impl State {
         }
     }
 
-    fn under_drag(
-        &self,
-        over: &dsl_windows_protocol::types::DragOver,
-    ) -> Option<super::input::Under> {
+    fn under_drag(&self, over: &dsx_guest_windows::types::DragOver) -> Option<super::input::Under> {
         self.windows.get(&over.window_id)?;
-        Some(self.under(over.window_id, f64::from(over.x), f64::from(over.y)))
+        let at = (over.window_id, f64::from(over.x), f64::from(over.y));
+        let (id, x, y) = self.window_under(at, false);
+        Some(self.under(id, x, y))
     }
 
     fn drag_nowhere(&mut self) {

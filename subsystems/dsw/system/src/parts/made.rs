@@ -276,7 +276,7 @@ impl Made {
     /// comes or goes.
     pub fn state(&self) -> io::Result<String> {
         /// Raised when the same files are to give other settings.
-        const FORM: u32 = 20;
+        const FORM: u32 = 22;
         let mut state = format!("{FORM} {} {}", self.release.build, self.edition);
         for told in [Told::Parts, Told::Packages] {
             let changed = fs::metadata(self.installed.folder(told))?.modified()?;
@@ -553,6 +553,16 @@ mod tests {
             .chain(crate::parts::EDITIONS.split('/'))
             .collect();
         store.editions = system.at(&editions).unwrap();
+        let of_edition = crate::parts::edition::file(crate::kept::EDITION);
+        let of_edition: Vec<&str> = ["Windows"]
+            .into_iter()
+            .chain(of_edition.split('/'))
+            .collect();
+        if let Some(file) = system.at(&of_edition).unwrap() {
+            store
+                .of_editions
+                .insert(crate::kept::EDITION.to_owned(), file);
+        }
         store
     }
 

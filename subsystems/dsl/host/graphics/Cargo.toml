@@ -1,0 +1,22 @@
+[package]
+name = "dsl-gfx"
+version = "0.1.0"
+description = "DSL's graphics renderer: draws what the distributions' apps draw with the GPU"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[features]
+# Links gfxstream's renderer, which dsx/hal/graphics/renderer/build.ps1 makes, from the folder
+# DSX_GFX_BACKEND_DIR names. Without it the program starts, and says that it has none.
+gfxstream = ["dsx-gfx-sys/link"]
+
+[target.'cfg(windows)'.dependencies]
+dsx-gfx-sys = { path = "../../../../dsx/hal/graphics/renderer/sys" }
+dsx-process = { path = "../../../../dsx/process" }
+dsx-renderer = { path = "../../../../dsx/hal/graphics/program" }
+
+[build-dependencies]
+dsl-exe-resources = { path = "../packaging/windows/resources" }

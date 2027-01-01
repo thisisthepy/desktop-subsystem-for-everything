@@ -1,11 +1,12 @@
 # DSW's Rust workspace. The guest is a Windows of its own on its own kernel. `kernel/nt` starts that kernel
 # as it is in its files, `host/kernel` is the kernel's process, and `system` says whose files they are. `volume` makes a disk of them. `host/core` decides what is done with
 # the guest's apps, and `host/platform/windows` keeps and shows them on a Windows host. `guest/probe` is
-# what the tests run in the guest. The small kernel (`kernel/small`) and the questions to a Mac
+# what the tests run in the guest, and `guest/link` how a program there talks with the host. The small kernel (`kernel/small`) and the questions to a Mac
 # (`kernel/mac`) are workspaces of their own.
 [workspace]
 resolver = "2"
 members = [
+    "guest/link",
     "guest/probe",
     "host/core",
     "host/kernel",

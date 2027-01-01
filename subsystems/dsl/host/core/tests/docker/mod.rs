@@ -111,8 +111,14 @@ impl Shell {
         let done = self.feed(&["timeout", &limit, "sh"], &script);
         let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_owned();
         match done.status.code() {
-            Some(0) => Ok(text(&done.stdout)),
-            Some(124) => Err(format!("it did not end in {seconds} s")),
+            Some(0) => {
+                self.opens_beside();
+                Ok(text(&done.stdout))
+            }
+            Some(124) => {
+                self.say_where_processors_are();
+                Err(format!("it did not end in {seconds} s"))
+            }
             _ => {
                 let said = text(&done.stderr);
                 let last: Vec<&str> = said.lines().rev().take(4).collect();
@@ -1253,8 +1259,11 @@ docker run --name left --volume kept:/kept comes-along \
         )?;
         let file = shell.state.join("docker.tar");
         let file = file.to_str().ok_or("the state's folder has no name")?;
-        for words in [["export", &shell.id, file], ["import", "copied", file]] {
-            if !tarballs::dsl(&shell, &words).status.success() {
+        for words in [
+            &["export", &shell.id, file, "--stop"][..],
+            &["import", "copied", file],
+        ] {
+            if !tarballs::dsl(&shell, words).status.success() {
                 return Err(format!("dsl {words:?} failed"));
             }
         }

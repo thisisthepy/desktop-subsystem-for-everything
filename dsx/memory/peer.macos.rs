@@ -29,6 +29,11 @@ use std::collections::HashMap;
 use std::io::{Error, ErrorKind, Result};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
+/// macOS packs what nobody touches by itself, and has no public call that asks for it.
+pub(crate) fn put_own_away(_goes_on: &dyn Fn() -> bool) -> Result<(u64, bool)> {
+    Err(ErrorKind::Unsupported.into())
+}
+
 const KERN_SUCCESS: i32 = 0;
 const MACH_PORT_RIGHT_RECEIVE: u32 = 1;
 const MACH_MSG_TYPE_MOVE_SEND: u32 = 17;

@@ -1,0 +1,14 @@
+<Project>
+  <!--
+    What the settings apps of every subsystem know apart from their screens. The app's own library
+    without WPF imports this file and compiles the sources in. The languages and the Korean words
+    are the setup window's as well: one file each, in the core's setup.
+  -->
+  <ItemGroup>
+    <Compile Include="$(MSBuildThisFileDirectory)core\*.cs" Link="Shared\%(Filename)%(Extension)" />
+    <Compile Include="$(MSBuildThisFileDirectory)..\..\setup\window.mingw\UiLanguage.cs" Link="Shared\UiLanguage.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)..\..\setup\window.mingw\KoreanWords.cs" Link="Shared\KoreanWords.cs" />
+    <Using Include="Dsx.Setup.UiLanguage" Alias="UiLanguage" />
+    <Using Include="Dsx.Setup.KoreanWords" Alias="KoreanWords" />
+  </ItemGroup>
+</Project>

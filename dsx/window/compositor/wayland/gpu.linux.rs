@@ -40,7 +40,7 @@ use crate::compositor::dmabuf_read::{read_linear, DmabufReader, Imported, Rows};
 use crate::compositor::drawn_title_bar::rows_band_sample;
 use crate::compositor::frame_display::{holds_no_secure_layer, task_display};
 use crate::compositor::task_frames::{
-    app_rows, band_probe_rows, check_app_image, Frame, GpuFrame, GpuImage, GpuPlane,
+    app_rows, band_probe_rows, check_app_image, fourcc, Frame, GpuFrame, GpuImage, GpuPlane,
     DRM_FORMAT_MOD_LINEAR,
 };
 use crate::program_names::names;
@@ -372,6 +372,11 @@ impl State {
         self.dmabuf.is_some() && self.viewporter.is_some() && self.subcompositor.is_some()
     }
 
+    /// Whether the desktop can show images of the apps' own, cropped, with a title bar above.
+    pub fn takes_app_frames(&self) -> bool {
+        self.viewporter.is_some() && self.subcompositor.is_some()
+    }
+
     /// The renderer exported a GPU image of a display: it becomes a buffer of the desktop.
     pub fn add_gpu_image(&mut self, image: GpuImage, fd: OwnedFd) {
         if let (Some(x11), Ok(copy)) = (&mut self.x11, fd.try_clone()) {
@@ -413,6 +418,42 @@ impl State {
             gone: false,
         };
         self.keep_image(image, fd, buffer, held);
+        Ok(())
+    }
+
+    /// [`State::add_app_image`], for an image that the processor drew: `memory` is a file with its rows,
+    /// blue first and with alpha, which the desktop reads there.
+    pub fn add_app_memory(&mut self, image: GpuImage, memory: OwnedFd) -> Result<(), String> {
+        // SAFETY: a plain call on a descriptor of this process's.
+        let length = unsafe { libc::lseek(memory.as_raw_fd(), 0, libc::SEEK_END) };
+        let length = i32::try_from(length)
+            .ok()
+            .filter(|length| *length > 0)
+            .ok_or("its memory has no size a desktop takes")?;
+        check_app_image(&image, &[], Some(length as u64), |format, layout| {
+            (format, layout) == (fourcc(b"AR24"), DRM_FORMAT_MOD_LINEAR)
+        })?;
+        if image.stride / 4 < image.width {
+            return Err("its rows are shorter than it is wide".into());
+        }
+        let pool = self.shm.create_pool(memory.as_fd(), length, &self.qh, ());
+        // Each number is below the length, which is one of these.
+        let buffer = pool.create_buffer(
+            image.offset as i32,
+            image.width as i32,
+            image.height as i32,
+            image.stride as i32,
+            Format::Argb8888,
+            &self.qh,
+            AppBuffer(image.display_id, image.slot),
+        );
+        // The buffer keeps the memory.
+        pool.destroy();
+        let held = Held::App {
+            shown: false,
+            gone: false,
+        };
+        self.keep_image(image, memory, buffer, held);
         Ok(())
     }
 

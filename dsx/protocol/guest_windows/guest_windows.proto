@@ -1,0 +1,594 @@
+// The connection between a guest whose system has windows of its own and the subsystem's window
+// manager on the host: which windows the guest's apps have, what the user does in them, and what
+// crosses between the clipboards. In the guest it is whoever knows the windows: DSL's compositor,
+// and DSW's agent. A guest that shows each app as a task (Android) has the control protocol alone. Pixels never travel here. What an app draws with the CPU on a Windows host is
+// memory the window manager reads where it is: the guest lends it the pages of each buffer
+// (LentBuffer), and a MemoryFrame says which of them make the window. Where the host's renderer
+// draws for the guest, frames go through the graphics stream, one display for each window, as on
+// every subsystem. On a Linux host the apps draw on the GPU themselves, and their buffers go to
+// the host's Wayland as they are, through a link of their own.
+//
+// Lent pages reach the window manager in an order that no connection keeps, so the guest lends one
+// buffer at a time: LentBuffer, then the pages by the kernel (HOSTED_LINK_LEND with the key of
+// MemoryLoans), and the next only after the answer, LentBufferTaken. A frame may name buffers that
+// are still to come; it is shown once the host has them all.
+//
+// The buffers' link carries BufferMessages, each after its length (four bytes, the lowest first): the
+// compositor's Hello, then a WindowImage with the buffer itself, once for each image, and a
+// WindowFrame for each frame after it. Nothing goes back on it.
+//
+// Each frame is one Envelope. The messages that say the same thing for any guest are the
+// control protocol's own (control.proto): a window here is a task there, named by the same
+// int32, and its display is TaskFrames'.
+//
+// The first message is the guest's Hello and the second the host's answer. Everything
+// after it goes both ways without an order between the two directions.
+syntax = "proto3";
+
+package dsx.windows.v1;
+
+import "control.proto";
+
+enum ProtocolVersion {
+  PROTOCOL_VERSION_UNSPECIFIED = 0;
+  PROTOCOL_VERSION_CURRENT = 1;
+}
+
+message Envelope {
+  oneof body {
+    Hello hello = 1;
+    HelloAccepted hello_accepted = 2;
+    HelloRejected hello_rejected = 3;
+
+    // Guest to host.
+    WindowUpdated window_updated = 10;
+    dsa.control.v1.TaskRemoved window_removed = 11;
+    dsa.control.v1.TaskFrames window_frames = 12;
+    WindowCall window_call = 13;
+    WindowCursor window_cursor = 14;
+    AppDescribed app_described = 15;
+    dsa.control.v1.ImeCursor ime_cursor = 16;
+    dsa.control.v1.ImeEditor ime_editor = 17;
+    dsa.control.v1.PointerCapture pointer_capture = 18;
+    LentBuffer lent_buffer = 19;
+    LentBufferGone lent_buffer_gone = 20;
+    MemoryFrame memory_frame = 21;
+    WindowOrder window_order = 22;
+
+    // Host to guest.
+    WindowConfigure window_configure = 30;
+    dsa.control.v1.CloseTask close_window = 31;
+    dsa.control.v1.PointerEvent pointer = 32;
+    dsa.control.v1.CapturedPointer captured_pointer = 33;
+    KeyPressed key = 34;
+    KeyboardLayout keyboard_layout = 35;
+    dsa.control.v1.ImeComposition ime_composition = 36;
+    dsa.control.v1.ImeCommit ime_commit = 37;
+    dsa.control.v1.ImeDeleteSurrounding ime_delete_surrounding = 38;
+    dsa.control.v1.DisplayVsync display_vsync = 39;
+    Monitors monitors = 40;
+    dsa.control.v1.RequestTaskFrame request_frame = 41;
+    BufferReleased buffer_released = 42;
+    BufferFormats buffer_formats = 43;
+    MemoryLoans memory_loans = 44;
+    LentBufferTaken lent_buffer_taken = 45;
+    MemoryFrameTaken memory_frame_taken = 46;
+
+    // Both ways: the clipboard and drags.
+    ClipOffer clip_offer = 60;
+    ClipRead clip_read = 61;
+    ClipData clip_data = 62;
+    DragStep drag_step = 63;
+  }
+}
+
+// Host to guest, on a Linux host: the host's Wayland no longer reads a buffer it was given, so
+// the app may draw into it again.
+message BufferReleased {
+  // The display of the window it was shown in.
+  uint32 display_id = 1;
+  // The image, as the buffer link named it.
+  uint32 image = 2;
+}
+
+// Host to guest, on a Linux host, before its first window: what buffers the host's Wayland shows.
+// The apps are offered these, so that theirs are shown as they are.
+message BufferFormats {
+  repeated BufferFormat formats = 1;
+}
+
+message BufferFormat {
+  // The DRM format and its modifier.
+  uint32 fourcc = 1;
+  uint64 modifier = 2;
+}
+
+// What the buffer link carries.
+message BufferMessage {
+  oneof body {
+    Hello hello = 1;
+    WindowImage image = 2;
+    WindowFrame frame = 3;
+  }
+}
+
+// An image the frames of a window are in. Its memory's descriptor comes with it. One without
+// planes says that the image of this name is gone.
+message WindowImage {
+  uint32 display_id = 1;
+  uint32 image = 2;
+  uint32 width = 3;
+  uint32 height = 4;
+  uint32 fourcc = 5;
+  uint64 modifier = 6;
+  // Where each plane is in the memory.
+  repeated BufferPlane planes = 7;
+}
+
+message BufferPlane {
+  uint32 offset = 1;
+  uint32 stride = 2;
+}
+
+// A window's next frame: the top left `width` by `height` pixels of an image.
+message WindowFrame {
+  uint32 display_id = 1;
+  uint32 image = 2;
+  uint32 width = 3;
+  uint32 height = 4;
+  // Where it differs from the frame before; unset for everywhere.
+  dsa.control.v1.Rect damage = 5;
+}
+
+message Hello {
+  uint32 protocol_version = 1;
+  // SHA-256 of this definition and of the control definition it uses.
+  bytes schema_hash = 2;
+  // The program and its version, for messages.
+  string build = 3;
+  // The guest whose apps have the windows, by the name that its subsystem has for it (a
+  // distribution's in DSL); empty from the host, and where a subsystem has one guest.
+  string guest = 4;
+}
+
+message HelloAccepted {
+  Hello host = 1;
+}
+
+enum RejectReason {
+  REJECT_REASON_UNSPECIFIED = 0;
+  REJECT_REASON_MALFORMED_HELLO = 1;
+  REJECT_REASON_PROTOCOL_VERSION_MISMATCH = 2;
+  REJECT_REASON_SCHEMA_HASH_MISMATCH = 3;
+}
+
+message HelloRejected {
+  RejectReason reason = 1;
+  string detail = 2;
+}
+
+// A window appeared, or something about it changed. It carries the whole window.
+message WindowUpdated {
+  // The window as the control protocol describes a task: its ID, bounds, app (the app ID as
+  // the package name), title (label), focus, density and size limits.
+  dsa.control.v1.TaskUpdated window = 1;
+  // Whether the app draws its own title bar and buttons (client side decorations), so the
+  // host's window draws none.
+  bool app_draws_frame = 2;
+  // Where the app's own maximize button is in the window, when it is known, so the host's
+  // snap layouts open over it.
+  dsa.control.v1.Rect maximize_button = 3;
+  // The window belongs to this one (a dialog's parent); 0 for none.
+  int32 parent_id = 4;
+  // Set for a popup (a menu, a tooltip, a completion list): it stays at this place of its
+  // parent's window, moves with it, and has no title bar and no taskbar button.
+  Popup popup = 5;
+  // The program it is of, by the number that programs of its distribution know it by; 0 when that is
+  // not known.
+  uint32 process_id = 6;
+}
+
+message Popup {
+  // The top left corner of the popup's picture from that of its parent's, in the parent's pixels.
+  // The picture has the shadow its app draws around it.
+  int32 left = 1;
+  int32 top = 2;
+  // Whether it takes pointer input.
+  bool touchable = 3;
+  // How the app wants it placed, for a host that places it (Monitors.host_places_popups): beside
+  // this part of the parent, on this side of the part, growing this way, moved by the offset.
+  // Without `beside` it stays at `left`, `top`.
+  dsa.control.v1.Rect beside = 4;
+  Edge anchor = 5;
+  Edge gravity = 6;
+  int32 offset_x = 7;
+  int32 offset_y = 8;
+  // What the host may do to keep it on the monitor, as xdg_positioner numbers it: 1 and 2 slide
+  // it across and down, 4 and 8 turn it to the other side.
+  uint32 adjust = 9;
+  // The part of its picture that is the popup, in the picture's pixels, for a host that places it:
+  // that part is beside the parent and stays on the monitor. Around it is the shadow its app draws.
+  // Without it the whole picture is the popup.
+  dsa.control.v1.Rect body = 10;
+}
+
+enum Edge {
+  EDGE_UNSPECIFIED = 0;
+  EDGE_TOP = 1;
+  EDGE_BOTTOM = 2;
+  EDGE_LEFT = 3;
+  EDGE_TOP_LEFT = 4;
+  EDGE_BOTTOM_LEFT = 5;
+  EDGE_RIGHT = 6;
+  EDGE_TOP_RIGHT = 7;
+  EDGE_BOTTOM_RIGHT = 8;
+}
+
+// Guest to host, from a guest whose system keeps its windows one above another and tells of it
+// (Windows): those that it told of, from the front to the back. Sent when that changed, also when no
+// window became the active one. A Wayland guest has no such order and sends none.
+message WindowOrder {
+  repeated int32 window_ids = 1;
+}
+
+// What an app asks of its window. The host's window system carries it out, as if the user
+// had done it with the host's own title bar.
+message WindowCall {
+  int32 window_id = 1;
+  oneof call {
+    // The user drags the window from inside it, with the button that is down.
+    bool move = 2;
+    // The user drags this edge of the window from inside it.
+    Edge resize = 3;
+    // Maximize (true) or restore.
+    bool maximize = 4;
+    // Fill the monitor (true) or leave it.
+    bool full_screen = 5;
+    bool minimize = 6;
+    // Open the window's system menu here.
+    MenuPlace menu = 7;
+    // Bring the window to the front.
+    bool activate = 8;
+  }
+}
+
+message MenuPlace {
+  int32 x = 1;
+  int32 y = 2;
+}
+
+// The pointer's look over a window. The names are the Wayland cursor shape protocol's.
+enum CursorShape {
+  CURSOR_SHAPE_UNSPECIFIED = 0;
+  CURSOR_SHAPE_DEFAULT = 1;
+  CURSOR_SHAPE_CONTEXT_MENU = 2;
+  CURSOR_SHAPE_HELP = 3;
+  CURSOR_SHAPE_POINTER = 4;
+  CURSOR_SHAPE_PROGRESS = 5;
+  CURSOR_SHAPE_WAIT = 6;
+  CURSOR_SHAPE_CELL = 7;
+  CURSOR_SHAPE_CROSSHAIR = 8;
+  CURSOR_SHAPE_TEXT = 9;
+  CURSOR_SHAPE_VERTICAL_TEXT = 10;
+  CURSOR_SHAPE_ALIAS = 11;
+  CURSOR_SHAPE_COPY = 12;
+  CURSOR_SHAPE_MOVE = 13;
+  CURSOR_SHAPE_NO_DROP = 14;
+  CURSOR_SHAPE_NOT_ALLOWED = 15;
+  CURSOR_SHAPE_GRAB = 16;
+  CURSOR_SHAPE_GRABBING = 17;
+  CURSOR_SHAPE_E_RESIZE = 18;
+  CURSOR_SHAPE_N_RESIZE = 19;
+  CURSOR_SHAPE_NE_RESIZE = 20;
+  CURSOR_SHAPE_NW_RESIZE = 21;
+  CURSOR_SHAPE_S_RESIZE = 22;
+  CURSOR_SHAPE_SE_RESIZE = 23;
+  CURSOR_SHAPE_SW_RESIZE = 24;
+  CURSOR_SHAPE_W_RESIZE = 25;
+  CURSOR_SHAPE_EW_RESIZE = 26;
+  CURSOR_SHAPE_NS_RESIZE = 27;
+  CURSOR_SHAPE_NESW_RESIZE = 28;
+  CURSOR_SHAPE_NWSE_RESIZE = 29;
+  CURSOR_SHAPE_COL_RESIZE = 30;
+  CURSOR_SHAPE_ROW_RESIZE = 31;
+  CURSOR_SHAPE_ALL_SCROLL = 32;
+  CURSOR_SHAPE_ZOOM_IN = 33;
+  CURSOR_SHAPE_ZOOM_OUT = 34;
+  // No pointer is drawn over the window.
+  CURSOR_SHAPE_HIDDEN = 35;
+  // The app's own picture, in `image`.
+  CURSOR_SHAPE_IMAGE = 36;
+}
+
+message WindowCursor {
+  int32 window_id = 1;
+  CursorShape shape = 2;
+  CursorImage image = 3;
+}
+
+message CursorImage {
+  uint32 width = 1;
+  uint32 height = 2;
+  int32 hot_x = 3;
+  int32 hot_y = 4;
+  // Premultiplied RGBA, width * height * 4 bytes.
+  bytes rgba = 5;
+}
+
+// The name and icon of an app, before its first window opens or when they change.
+message AppDescribed {
+  string app_id = 1;
+  string name = 2;
+  bytes icon_png = 3;
+}
+
+// What the host's window is now, which the app is told in its next configure. The host answers
+// a window's first WindowUpdated with one, before the app draws its first frame.
+message WindowConfigure {
+  int32 window_id = 1;
+  // The client area, in pixels; 0 by 0 leaves the size to the app.
+  uint32 width = 2;
+  uint32 height = 3;
+  bool maximized = 4;
+  bool full_screen = 5;
+  // The window is snapped to a part of the work area.
+  bool tiled = 6;
+  // The window is the active one.
+  bool activated = 7;
+  // The user drags an edge of the window now.
+  bool resizing = 8;
+  // The window is minimized: the app gets no frame callbacks.
+  bool suspended = 9;
+  // The pixels of a window at a scale of 100%, times 120, as wp_fractional_scale counts.
+  uint32 scale_120 = 10;
+  // Where the client area's top left corner is on the host's desktop, in its pixels. It is
+  // sent when a move ends, not while the window moves: menus are placed by it, and an X11
+  // app is told it.
+  // For a popup a host placed itself (Monitors.host_places_popups), it is from the parent's.
+  int32 left = 11;
+  int32 top = 12;
+  // What the window's frames are known by, on every host. The host hands them out, because every
+  // distribution's compositor draws through the one renderer. Never 0.
+  uint32 display_id = 13;
+  // Something else changed: the size stays what it is, or what it becomes as the app follows a
+  // configure before this one. The host does not know which of the two it is, and a size it
+  // names again would take back one the app chose since.
+  bool keeps_size = 14;
+  // The renderer's own number for the window's display, where the frames that the GPU drew go
+  // through a renderer beside those that are read from the apps' memory (MemoryLoans). It has
+  // only so many of them, so a number is another window's once this one is gone. 0 for a window
+  // that has none.
+  uint32 renderer_display = 15;
+}
+
+// A key of the host's keyboard. `code` is the key's place on the keyboard, as Linux numbers it
+// (evdev), so the guest's own keymap, made from the host's layout, types what the key shows.
+message KeyPressed {
+  int32 window_id = 1;
+  uint32 code = 2;
+  bool down = 3;
+  // The locks on now, so the guest's keyboard never disagrees with the host's lights.
+  bool caps_lock = 4;
+  bool num_lock = 5;
+}
+
+// The host's keyboard layout, sent before the first key and whenever the user changes it.
+message KeyboardLayout {
+  // What each key types on the host.
+  repeated LayoutKey keys = 1;
+  // The repeat of a held key: the delay before it and the keys a second; 0 for none.
+  uint32 repeat_delay_ms = 2;
+  uint32 repeat_rate = 3;
+  // The layout's name on the host, for people.
+  string name = 4;
+}
+
+message LayoutKey {
+  // The key's place, as KeyPressed.code.
+  uint32 code = 1;
+  // What it types alone, with Shift, with AltGr and with both, as Unicode; 0 for nothing.
+  repeated uint32 levels = 2;
+  // Which of the levels are dead keys (bit n for level n).
+  uint32 dead = 3;
+  // Whether Caps Lock acts as Shift on it.
+  bool caps = 4;
+}
+
+message Monitors {
+  repeated Monitor monitors = 1;
+  // The host's window system tells nobody where a window is (Wayland): it keeps the popups on
+  // the monitor itself, and says where it put each one.
+  bool host_places_popups = 2;
+}
+
+message Monitor {
+  string name = 1;
+  // On the host's desktop, in its pixels.
+  dsa.control.v1.Rect area = 2;
+  dsa.control.v1.Rect work_area = 3;
+  // As WindowConfigure.scale_120.
+  uint32 scale_120 = 4;
+  // In thousandths of a hertz.
+  uint32 refresh_mhz = 5;
+  bool main = 6;
+}
+
+// What an offer is on: the clipboard, the primary selection (the middle button's paste, inside
+// the guest and on a Linux host) or a drag.
+enum ClipKind {
+  CLIP_KIND_UNSPECIFIED = 0;
+  CLIP_KIND_CLIPBOARD = 1;
+  CLIP_KIND_PRIMARY = 2;
+  CLIP_KIND_DRAG = 3;
+}
+
+// The sender holds something the other side may read: its formats, without the data. A new
+// offer takes the place of the one before of its kind; one with no format takes it away.
+message ClipOffer {
+  ClipKind kind = 1;
+  // Names the offer in reads, counted up by the sender.
+  uint32 offer_id = 2;
+  // MIME types, best first: text/plain;charset=utf-8, text/html, image/png, text/uri-list and
+  // the app's own.
+  repeated string mime_types = 3;
+  // The files a text/uri-list offer holds, read one by one by their index.
+  repeated ClipFile files = 4;
+  // What the app shows beside the pointer while it drags.
+  CursorImage icon = 5;
+}
+
+message ClipFile {
+  string name = 1;
+  uint64 size = 2;
+  bool size_known = 3;
+  // Where the reader finds the file itself, when both sides see it (a shared folder); empty
+  // when its content must be read.
+  string path = 4;
+  // It is a folder: what is read of it is a stream of all that is in it (dsx_files::folder_stream).
+  bool folder = 5;
+  // Of a guest's file that is one of the host's: where, by the name the guest's kernel mounts the
+  // host's folder by (drives:c/a.txt), which the host makes its own path of.
+  string place = 6;
+}
+
+// The receiver of an offer reads one format of it, or one of its files, a piece at a time: it
+// asks for the next piece once it has used the one before, so a large clip never piles up. A
+// `length` of 0 says that it reads no more.
+message ClipRead {
+  uint32 request_id = 1;
+  ClipKind kind = 2;
+  uint32 offer_id = 3;
+  oneof what {
+    string mime_type = 4;
+    uint32 file = 5;
+  }
+  uint64 offset = 6;
+  uint32 length = 7;
+}
+
+message ClipData {
+  uint32 request_id = 1;
+  bytes data = 2;
+  // No more follows after `data`.
+  bool end = 3;
+  // Why there is nothing to read; empty when there is.
+  string error = 4;
+}
+
+enum DragAction {
+  DRAG_ACTION_UNSPECIFIED = 0;
+  DRAG_ACTION_NONE = 1;
+  DRAG_ACTION_COPY = 2;
+  DRAG_ACTION_MOVE = 3;
+  DRAG_ACTION_ASK = 4;
+}
+
+// A drag over a window, after its ClipOffer of the kind CLIP_KIND_DRAG. The host's own drag takes
+// over from the pointer as soon as an app offers one, and comes back here as steps over the
+// windows, those of the app that began it included. Such an app's guest is told its own number of
+// the offer, and carries out a drop in its windows itself.
+message DragStep {
+  uint32 offer_id = 1;
+  oneof step {
+    // The drag is over this window here (host to guest).
+    DragOver over = 2;
+    // It left every window of the guest (host to guest), or was cancelled.
+    bool left = 3;
+    // The user let go over the last window (host to guest).
+    bool dropped = 4;
+    // What a drop would do here (guest to host).
+    DragAction accepts = 5;
+    // The drag is over, and this happened (either way, from the side that received it).
+    DragAction finished = 6;
+  }
+}
+
+message DragOver {
+  int32 window_id = 1;
+  float x = 2;
+  float y = 3;
+  // What the source allows, bit n for DragAction n.
+  uint32 actions = 4;
+}
+
+// Host to guest, before its first window, where the window manager reads what the apps draw with
+// the CPU in their own memory. It listens for the pages already.
+message MemoryLoans {
+  // The key each buffer is lent with.
+  uint64 key_high = 1;
+  uint64 key_low = 2;
+}
+
+// Guest to host: the pages of an app's buffer are lent next.
+message LentBuffer {
+  // Names the buffer in frames. Never 0, and not used again while the connection lasts.
+  uint32 image = 1;
+  // The pages, as the kernel lends them.
+  uint64 address = 2;
+  uint64 length = 3;
+  // Where the buffer's first pixel is in them, and the bytes from one row to the next.
+  uint64 offset = 4;
+  uint32 stride = 5;
+  uint32 width = 6;
+  uint32 height = 7;
+  // A DRM format of 16 or 32 bits a pixel.
+  uint32 fourcc = 8;
+}
+
+// Host to guest: the pages of this buffer arrived, or the window manager does without them.
+message LentBufferTaken {
+  uint32 image = 1;
+}
+
+// Guest to host: the app's buffer is no more. The host lets go of its pages once no frame that
+// waits is made of it.
+message LentBufferGone {
+  uint32 image = 1;
+  // The pages were not lent, so none arrive for the LentBuffer that said they would.
+  bool never_lent = 2;
+}
+
+// Guest to host: a window's next frame, its surfaces laid over each other from the back.
+message MemoryFrame {
+  uint32 display_id = 1;
+  // Counted up by the guest for each display.
+  uint64 frame = 2;
+  uint32 width = 3;
+  uint32 height = 4;
+  repeated MemoryLayer layers = 5;
+  // Where it differs from the frame before; unset for everywhere.
+  dsa.control.v1.Rect changed = 6;
+}
+
+message MemoryLayer {
+  // The buffer; 0 for a surface of one color.
+  uint32 image = 1;
+  // With no buffer: the color, as premultiplied red, green, blue and alpha, the first in the
+  // lowest byte.
+  uint32 color = 2;
+  // The part of the buffer shown, in its pixels.
+  float left = 3;
+  float top = 4;
+  float right = 5;
+  float bottom = 6;
+  // Where it goes in the frame.
+  dsa.control.v1.Rect place = 7;
+  // Nothing below it shows through.
+  bool opaque = 8;
+  // How the buffer is turned, as gfxstream's composer numbers it: 0 not at all, 1 flipped across,
+  // 2 flipped down, 3 by a half, 4 by a quarter, 5 and 6 flipped and by a quarter, 7 by three
+  // quarters.
+  uint32 turn = 9;
+  // Tells the surface apart from the window's others, from frame to frame.
+  uint32 surface = 10;
+  // Where the buffer differs from the one the surface had in the frame before, in its pixels;
+  // unset for nowhere.
+  dsa.control.v1.Rect changed = 11;
+}
+
+// Host to guest: the pixels of this frame, and of those before it, were read, or are not needed
+// any more. The app may draw into their buffers again.
+message MemoryFrameTaken {
+  uint32 display_id = 1;
+  uint64 frame = 2;
+}

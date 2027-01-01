@@ -58,17 +58,31 @@ fn language(locale: &str) -> Option<&'static str> {
 }
 
 /// The texts of one language.
-pub struct Texts(BTreeMap<String, String>);
+pub struct Texts {
+    language: String,
+    table: BTreeMap<String, String>,
+}
 
 impl Texts {
     pub fn new(tag: &str) -> Texts {
         let mut texts = table("en");
         texts.extend(table(tag));
-        Texts(texts)
+        Texts {
+            language: tag.to_owned(),
+            table: texts,
+        }
+    }
+
+    /// The tag of the language they are in.
+    pub fn language(&self) -> &str {
+        &self.language
     }
 
     pub fn get(&self, key: &str) -> String {
-        self.0.get(key).cloned().unwrap_or_else(|| key.to_owned())
+        self.table
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| key.to_owned())
     }
 
     /// The text with `{0}` replaced by the first of `values`, `{1}` by the second.

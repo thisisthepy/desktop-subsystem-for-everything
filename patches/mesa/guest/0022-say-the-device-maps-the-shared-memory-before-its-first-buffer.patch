@@ -1,0 +1,17 @@
+diff --git a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+--- a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
++++ b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+@@ -6338,6 +6338,13 @@ VkResult ResourceTracker::on_vkCreateBuffer(void* context, VkResult, VkDevice de
+     VkResult res;
+     VkMemoryRequirements memReqs;
+ 
++    // Before the host makes the buffer: on a device that maps the graphics memory the host
++    // shares, the host makes each buffer either able to take a grant or kept from the memory
++    // types a grant may be, and a buffer made before the device said so would be neither. An
++    // app makes its first buffer before its first allocation, which used to be where the
++    // device said it.
++    if (!usingDirectMapping()) askSharedMemory(enc, device);
++
+     if (supportsCreateResourcesWithRequirements()) {
+         res = enc->vkCreateBufferWithRequirementsGOOGLE(device, &localCreateInfo, pAllocator,
+                                                         pBuffer, &memReqs, true /* do lock */);

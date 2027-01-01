@@ -2,7 +2,8 @@
 //! the other goes on, and settings of its own for each.
 //!
 //! Beside what the other tests need, `DSL_TEST_SECOND` is the id of a second distribution, whose
-//! image is downloaded from its publisher as for a user.
+//! image is downloaded from its publisher as for a user. `DSL_TEST_DESKTOP` is the id of a desktop
+//! with files of its own, which is downloaded too.
 
 use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
@@ -12,6 +13,9 @@ use serde_json::Value;
 use super::*;
 
 const LIMIT: Duration = Duration::from_secs(60);
+const PASSWORD: &str = "only-for-this-test-1\r";
+/// How a distribution's first opening asks for its user.
+const ASKS: &str = "New username";
 
 /// DSL with two distributions.
 struct Two {
@@ -26,7 +30,7 @@ impl Two {
     fn new() -> Two {
         let shell = super::shell("two");
         let second = std::env::var("DSL_TEST_SECOND").expect("DSL_TEST_SECOND is not set");
-        let others = guests(&shell);
+        let others = guests(&shell, false);
         let two = Two {
             shell,
             second,
@@ -50,6 +54,13 @@ impl Two {
             .unwrap();
         Shell::show(&format!("dsl {words:?}"), &done);
         done
+    }
+
+    /// `dsl <words>` in a terminal.
+    fn window(&self, words: &[&str]) -> terminal::Terminal {
+        let dsl = format!("dsl{}", std::env::consts::EXE_SUFFIX);
+        let words = [&["--state", self.shell.state.to_str().unwrap()], words].concat();
+        terminal::Terminal::start(&self.shell.programs.join(dsl), &words, (30, 100))
     }
 
     /// What `dsl <words>` says, which has to succeed.
@@ -90,7 +101,22 @@ impl Two {
 
     /// The programs of the guest's that run on the host: its kernel's, and one for each process.
     fn guests(&self) -> usize {
-        guests(&self.shell).difference(&self.others).count()
+        guests(&self.shell, false).difference(&self.others).count()
+    }
+
+    /// Only the kernels of them.
+    fn kernels(&self) -> usize {
+        guests(&self.shell, true).difference(&self.others).count()
+    }
+
+    /// Returns once `is` holds of the guests' processes, and else says which there are.
+    fn until(&self, what: &str, is: impl Fn(&Two) -> bool) {
+        assert!(comes(|| is(self)), "{what}:\n{}", processes());
+    }
+
+    fn has_kernels(&self, count: usize, what: &str) {
+        let kernels = self.kernels();
+        assert_eq!(kernels, count, "{what}:\n{}", processes());
     }
 
     /// Writes `text` to the file `path` of `id` as its root.
@@ -132,10 +158,34 @@ impl Two {
     }
 }
 
-/// The processes on the host of all guests that DSL's programs of the test run, by their numbers.
-fn guests(#[cfg_attr(windows, allow(unused_variables))] shell: &Shell) -> BTreeSet<String> {
+/// The processes on the host of all guests that DSL's programs of the test run, by their numbers. Of
+/// each guest that is its kernel's alone with `kernels`.
+///
+/// `dsl-kernel` is also the program that starts the kernel's process in the container (`--inside`), and on
+/// Linux the container's first process. Neither runs a kernel.
+fn guests(
+    #[cfg_attr(windows, allow(unused_variables))] shell: &Shell,
+    kernels: bool,
+) -> BTreeSet<String> {
     #[cfg(windows)]
     {
+        if kernels {
+            // Of the lists that Windows has of processes this one has what each was started with. One that
+            // does not say it counts.
+            const KERNELS: &str = "$ErrorActionPreference = 'Stop'; Get-CimInstance Win32_Process | \
+                 Where-Object { $_.Name -eq 'dsl-kernel.exe' -and $_.CommandLine -notlike '* --inside *' } | \
+                 ForEach-Object { $_.ProcessId }";
+            let said = Command::new("powershell")
+                .args(["-NoProfile", "-Command", KERNELS])
+                // A newer PowerShell above this program leaves its own modules in it, which this one
+                // cannot load.
+                .env_remove("PSModulePath")
+                .output()
+                .unwrap();
+            assert!(said.status.success(), "{said:?}");
+            let said = String::from_utf8_lossy(&said.stdout).into_owned();
+            return said.split_whitespace().map(str::to_owned).collect();
+        }
         let said = Command::new("tasklist")
             .args(["/FO", "CSV", "/NH"])
             .output();
@@ -150,12 +200,48 @@ fn guests(#[cfg_attr(windows, allow(unused_variables))] shell: &Shell) -> BTreeS
         let is = |process: &Path| {
             let image = std::fs::read_link(process.join("exe")).unwrap_or_default();
             let name = image.file_name().unwrap_or_default().to_string_lossy();
+            let started_with = std::fs::read(process.join("cmdline")).unwrap_or_default();
+            let mut words = started_with.split(|byte| *byte == 0);
+            let is_beside = words.any(|word| word == b"--inside" || word == b"dsx-container-first");
             image.starts_with(&shell.programs)
-                && (name.starts_with("dsl-kernel") || name.starts_with("dsl-process"))
+                && match kernels {
+                    true => name.starts_with("dsl-kernel") && !is_beside,
+                    false => name.starts_with("dsl-kernel") || name.starts_with("dsl-process"),
+                }
         };
         let all = std::fs::read_dir("/proc").unwrap().flatten();
         let all = all.map(|process| process.path()).filter(|it| is(it));
         all.map(|process| process.display().to_string()).collect()
+    }
+}
+
+/// Every process on the host of DSL's kernels and guests, for whoever reads a failure: its name, its number,
+/// its parent's, its state and what it was started with. One that ended and that nobody waited for has the
+/// state `Z` on Linux.
+fn processes() -> String {
+    #[cfg(windows)]
+    let mut listed = {
+        const LIST: &str =
+            "Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'dsl-*' } | \
+             ForEach-Object { '{0} {1} parent {2} threads {3}: {4}' -f \
+             $_.Name, $_.ProcessId, $_.ParentProcessId, $_.ThreadCount, $_.CommandLine }";
+        let mut list = Command::new("powershell");
+        list.args(["-NoProfile", "-Command", LIST]);
+        list.env_remove("PSModulePath");
+        list
+    };
+    #[cfg(not(windows))]
+    let mut listed = {
+        let mut list = Command::new("sh");
+        list.args([
+            "-c",
+            "ps -eo comm,pid,ppid,stat,wchan:20,args -ww | grep -E '^COMMAND|ds[lx]-'",
+        ]);
+        list
+    };
+    match listed.output() {
+        Ok(said) => String::from_utf8_lossy(&said.stdout).into_owned(),
+        Err(why) => format!("the processes are not known: {why}"),
     }
 }
 
@@ -171,13 +257,21 @@ fn answers(port: u16) -> bool {
     reached.read_to_string(&mut said).is_ok() && said == "inside"
 }
 
-/// Returns once `is` holds, which nothing tells the host's programs of.
-fn until(what: &str, is: impl Fn() -> bool) {
+/// Whether `is` holds within [`LIMIT`], which nothing tells the host's programs of.
+fn comes(is: impl Fn() -> bool) -> bool {
     let end = Instant::now() + LIMIT;
     while !is() {
-        assert!(Instant::now() < end, "{what}");
+        if Instant::now() > end {
+            return false;
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
+    true
+}
+
+/// Returns once `is` holds.
+fn until(what: &str, is: impl Fn() -> bool) {
+    assert!(comes(is), "{what}");
 }
 
 #[test]
@@ -219,20 +313,13 @@ fn l_fr10_the_named_one_opens_and_else_the_default(two: &Two, first: &str, secon
 }
 
 fn l_fr11_each_has_a_default_user_of_its_own(two: &Two, first: &str, second: &str) {
-    const PASSWORD: &str = "only-for-this-test-1\r";
-    const ASKS: &str = "New username";
     let kept = two.shell.state.join("kept-of-the-user");
     std::fs::create_dir(&kept).unwrap();
     share(&two.shell.programs, &two.shell.state, second, &kept);
     // A command has nobody to ask, and settles nothing.
     assert_eq!(two.say(second, "id -un"), "root");
     assert_eq!(two.how(second)["default_user"], Value::Null);
-    let state = two.shell.state.to_str().unwrap().to_owned();
-    let dsl = format!("dsl{}", std::env::consts::EXE_SUFFIX);
-    let window = |words: &[&str]| {
-        let words = [&["--state", &state], words].concat();
-        terminal::Terminal::start(&two.shell.programs.join(&dsl), &words, (30, 100))
-    };
+    let window = |words: &[&str]| two.window(words);
     let opens = ["shell", "-d", second, "--cd", "~"];
 
     // Given up at the password: no shell, and nobody was made.
@@ -323,6 +410,9 @@ fn l_fr13_one_ends_and_the_other_goes_on(two: &Two, first: &str, second: &str) {
     two.serve(first, FIRST);
     until("a server is not reached", || answers(FIRST));
     two.must(&["stop", second]);
+    two.until("the kernel of one that is off goes on", |two| {
+        two.kernels() == 1
+    });
     let alone = two.guests();
     for id in [first, second] {
         two.must(&["start", id]);
@@ -336,6 +426,7 @@ fn l_fr13_one_ends_and_the_other_goes_on(two: &Two, first: &str, second: &str) {
     two.serve(second, SECOND);
     until("a server is not reached", || answers(SECOND));
     assert!(two.guests() > alone, "the second one has no process");
+    two.has_kernels(2, "each distribution has a kernel of its own");
 
     let keep = "kept=$(date +%s) && echo $kept > /home/ana/kept && sync /home/ana/kept";
     let words = ["shell", "-d", second, "-u", "root", "--", "sh"];
@@ -358,9 +449,10 @@ fn l_fr13_one_ends_and_the_other_goes_on(two: &Two, first: &str, second: &str) {
     );
     assert_eq!(how["problem"], "");
     until("a server goes on in one that is off", || !answers(SECOND));
-    until("the processes of one that is off go on", || {
+    two.until("the processes of one that is off go on", |two| {
         two.guests() <= alone
     });
+    two.has_kernels(1, "the kernels that run");
     assert_eq!(two.how(first)["state"], "running");
     assert!(answers(FIRST), "the other one's server ended too");
     assert_eq!(two.say(first, "echo on"), "on");
@@ -388,7 +480,8 @@ fn l_fr19_each_has_settings_of_its_own(two: &Two, first: &str, second: &str) {
     two.must(&["share", second, "drives", "off"]);
     two.must(&["option", first, "host-name", "chosen"]);
     let own = two.say(second, "hostname");
-    assert_eq!(own, second.replace('.', "-"));
+    let host = dsx_hal::host_name::now();
+    assert_eq!(own, host.unwrap_or_else(|| second.replace('.', "-")));
     // Which file systems may be written to, for when what was written now is not there later.
     let words = ["shell", "-d", second, "-u", "root", "--"];
     two.dsl(&[&words[..], &["cat", "/proc/self/mountinfo"]].concat());
@@ -448,7 +541,7 @@ fn l_fr14_l_fr15_one_is_copied_moved_and_removed_while_the_other_goes_on(
     let wanted = kept(second);
     let file = two.shell.state.join("second.tar");
     let file_text = file.to_str().unwrap();
-    two.must(&["export", second, file_text]);
+    two.must(&["export", second, file_text, "--stop"]);
     goes_on();
     // It ended for that, and starts again as before.
     assert_eq!(kept(second), wanted);
@@ -480,7 +573,7 @@ fn l_fr14_l_fr15_one_is_copied_moved_and_removed_while_the_other_goes_on(
 fn l_fr13_all_end_and_a_question_starts_nothing(two: &Two) {
     assert_eq!(two.status()["state"], "running");
     two.must(&["stop", "--all"]);
-    until("a process of the guest's is left", || two.guests() == 0);
+    two.until("a process of the guest's is left", |two| two.guests() == 0);
     for _ in 0..2 {
         let status = two.status();
         assert_eq!(status["state"], "stopped");
@@ -496,4 +589,238 @@ fn l_fr13_all_end_and_a_question_starts_nothing(two: &Two) {
         let service = starting::Service::connect(&two.shell.state);
         assert!(matches!(service, Ok(None)), "a question started DSL");
     }
+}
+
+#[test]
+#[ignore = "needs DSL's kernel, a distribution's image and a desktop's"]
+fn x_fr39_desktops_share_their_distributions_kernel_and_go_without_a_trace() {
+    let shell = super::shell("desktops");
+    let desktop = std::env::var("DSL_TEST_DESKTOP").expect("DSL_TEST_DESKTOP is not set");
+    let others = guests(&shell, false);
+    let first = shell.id.clone();
+    let system = format!("{first}+{desktop}");
+    let two = Two {
+        shell,
+        second: system.clone(),
+        others,
+    };
+    let first = first.as_str();
+    two.must(&["start", first]);
+    two.write(first, "/root/kept", "before");
+    two.must(&["desktop", first, "add", &desktop]);
+    let kept = |id: &str| two.dsl(&["shell", "-d", id, "-u", "root", "--", "cat", "/root/kept"]);
+    // One that cannot be taken back while the kernel runs, one of the network's, and one for crashes.
+    let settings = || {
+        let of = "/proc/sys/kernel/yama/ptrace_scope /proc/sys/net/ipv4/icmp_echo_ignore_all \
+                  /proc/sys/kernel/core_pattern /proc/sys/vm/swappiness";
+        two.say(first, &format!("cat {of}"))
+    };
+    let before = settings();
+    // What the distribution has alone, after it was asked all that it is asked again below.
+    let alone = two.guests();
+
+    // Both are on, each with files of its own, on one kernel.
+    two.must(&["start", &system]);
+    assert!(two.guests() > alone, "the desktop has no process");
+    two.has_kernels(1, "a desktop has a kernel of its own");
+    assert_eq!(kept(first).stdout, b"before");
+    assert!(!kept(&system).status.success(), "they have the same files");
+    // Its image leaves the kernel as it was, and nobody is in it who needs no password.
+    assert_eq!(settings(), before);
+    let users = two.must(&[
+        "shell",
+        "-d",
+        &system,
+        "-u",
+        "root",
+        "--",
+        "cat",
+        "/etc/shadow",
+    ]);
+    let is_open = |line: &str| line.split(':').nth(1) == Some("");
+    assert!(!users.lines().any(is_open), "a user has no password");
+    // Whoever opens it first is asked who they are, and needs their password for root's work.
+    let mut opened = two.window(&["shell", "-d", &system, "--cd", "~"]);
+    opened.until(ASKS, LIMIT);
+    opened.type_in("ana\r");
+    for _ in 0..2 {
+        opened.until("password:", LIMIT);
+        opened.type_in(PASSWORD);
+    }
+    // The password is asked for in a terminal of its own, which has every key until it closes. The user's
+    // shell is there once it shows where to type.
+    opened.until("password updated", LIMIT);
+    opened.until("$ ", LIMIT);
+    opened.type_in("sudo sh -c 'echo now-$(id -un)-$((40 + 3))'; exit\r");
+    // Its question, and not a word that is said before it: what is typed until then is thrown away.
+    opened.until("[sudo", LIMIT);
+    opened.until("assword", LIMIT);
+    opened.type_in(PASSWORD);
+    opened.until("now-root-43", LIMIT);
+    assert_eq!(opened.end(), 0, "the first shell");
+    assert_eq!(two.say(&system, "id -un"), "ana");
+    two.fails(&["shell", "-d", &system, "--", "sudo", "-n", "true"]);
+
+    // One that is off has no process, and what it is added to goes on.
+    two.must(&["stop", &system]);
+    two.until("the processes of one that is off go on", |two| {
+        two.guests() <= alone
+    });
+    two.has_kernels(1, "the kernels that run");
+    assert_eq!(kept(first).stdout, b"before");
+
+    // It takes all of its files with it, and nothing of the distribution's.
+    let place = layout::own_place(&two.shell.state, &system);
+    assert!(place.exists());
+    two.must(&["desktop", first, "remove", &desktop]);
+    assert!(!place.exists(), "its files are left");
+    two.fails(&["start", &system]);
+    assert_eq!(kept(first).stdout, b"before");
+
+    two.must(&["stop", first]);
+    two.until("the kernel goes on without a system", |two| {
+        two.guests() == 0
+    });
+}
+
+/// `DSL_TEST_DESKTOP` is one here that is packages of the distribution.
+#[test]
+#[ignore = "needs DSL's kernel and a distribution's image"]
+fn x_fr39_a_desktop_of_packages_comes_and_goes_among_the_same_files() {
+    let desktop = std::env::var("DSL_TEST_DESKTOP").expect("DSL_TEST_DESKTOP is not set");
+    let program = match desktop.as_str() {
+        "gnome" => "/usr/bin/gnome-shell",
+        "kde" => "/usr/bin/plasmashell",
+        other => panic!("{other} is no desktop of packages"),
+    };
+    let shell = super::shell("packages");
+    let others = guests(&shell, false);
+    let two = Two {
+        second: String::new(),
+        shell,
+        others,
+    };
+    let first = two.first();
+    two.write(first, "/root/kept", "before");
+    let is_there = ["shell", "-d", first, "--", "test", "-x", program];
+    two.fails(&is_there);
+    for (what, has) in [("add", true), ("remove", false)] {
+        two.must(&["desktop", first, what, &desktop]);
+        assert_eq!(two.dsl(&is_there).status.success(), has, "{what}");
+        assert_eq!(two.say(first, "cat /root/kept"), "before");
+        two.has_kernels(1, "the kernels that run");
+    }
+    two.must(&["stop", first]);
+    two.until("the kernel goes on without a system", |two| {
+        two.guests() == 0
+    });
+}
+
+/// `DSL_TEST_PUBLISHED` is the id of a distribution that DSL offers and whose publisher says how its first
+/// user is made. With `DSL_TEST_FILE`, a `.wsl` file, that is installed instead, under the name it says.
+#[test]
+#[ignore = "needs DSL's kernel, and downloads a distribution"]
+fn l_fr26_a_publishers_distribution_has_its_first_user_packages_and_services() {
+    let programs = given("DSL_TEST_PROGRAMS");
+    let id = std::env::var("DSL_TEST_PUBLISHED").expect("DSL_TEST_PUBLISHED is not set");
+    let state = given("DSL_TEST_STATE").join("published");
+    let _ = std::fs::remove_dir_all(&state);
+    let shell = Shell {
+        programs,
+        state,
+        id,
+        asks: stuck::Asks::default(),
+    };
+    let others = guests(&shell, false);
+    let mut two = Two {
+        second: String::new(),
+        shell,
+        others,
+    };
+    match std::env::var("DSL_TEST_FILE")
+        .ok()
+        .filter(|file| !file.is_empty())
+    {
+        None => drop(two.must(&["install", &two.shell.id])),
+        Some(file) => {
+            two.must(&["install", "--from-file", &file]);
+            let installed = std::fs::read_to_string(layout::installed(&two.shell.state)).unwrap();
+            two.shell.id = installed.trim().to_owned();
+        }
+    }
+    let id = two.first();
+    two.must(&["start", id]);
+    let release = two.say(id, "cat /etc/os-release");
+    println!("{release}");
+    let is = |name: &str| (release.lines()).any(|line| line == format!("ID={name}"));
+    // Until somebody is asked, all of it is root's.
+    assert_eq!(two.say(id, "id -un"), "root");
+    assert_eq!(two.how(id)["default_user"], Value::Null);
+
+    // The publisher's own words ask, in the first terminal.
+    let mut first = two.window(&["shell", "-d", id, "--cd", "~"]);
+    first.until("account", LIMIT);
+    // Debian says it in a line of its own before it asks, and Fedora says a line and asks with the word.
+    first.until(
+        if is("fedora") {
+            "user account: "
+        } else {
+            "username: "
+        },
+        LIMIT,
+    );
+    first.type_in("ana\r");
+    if !is("fedora") {
+        for _ in 0..2 {
+            first.until("password:", LIMIT);
+            first.type_in(PASSWORD);
+        }
+    }
+    first.until("$ ", LIMIT);
+    first.type_in("echo i-am-$(id -un)-$((40 + 2)); exit\r");
+    first.until("i-am-ana-42", LIMIT);
+    assert_eq!(first.end(), 0, "the first shell");
+    // Every later one is that user's, without a question.
+    let mut later = two.window(&["shell", "-d", id, "--cd", "~"]);
+    later.type_in("echo it-is-$(id -u)-$((40 + 2)); exit\r");
+    let before = later.until("it-is-1000-42", LIMIT);
+    assert!(!before.contains("account"), "{before}");
+    later.end();
+    assert_eq!(two.say(id, "id -un"), "ana");
+    assert_eq!(two.how(id)["default_user"], "ana");
+    let groups = two.say(id, "id -Gn");
+    let leads = |group: &str| matches!(group, "sudo" | "wheel");
+    assert!(groups.split(' ').any(leads), "{groups}");
+
+    // Its own package manager reaches the network, and what it installs runs.
+    let root = |line: &str| two.must(&["shell", "-d", id, "-u", "root", "--", "sh", "-c", line]);
+    root(
+        "if command -v dnf; then dnf -y install hello; else \
+         apt-get update && DEBIAN_FRONTEND=noninteractive apt-get -y install hello; fi",
+    );
+    assert!(two.say(id, "hello").contains("Hello"));
+
+    // A service that is turned on runs, and starts again with the distribution.
+    let service =
+        "[Service]\nExecStart=/bin/sleep infinity\n[Install]\nWantedBy=multi-user.target\n";
+    two.write(id, "/etc/systemd/system/dsl-test.service", service);
+    root("systemctl daemon-reload && systemctl enable --now dsl-test.service");
+    assert_eq!(root("systemctl is-active dsl-test.service"), "active");
+    println!(
+        "{}",
+        root("systemctl --failed --no-legend; ps -eo pid,user,comm")
+    );
+    two.must(&["stop", id]);
+    two.until("the processes of one that is off go on", |two| {
+        two.guests() == 0
+    });
+    assert_eq!(two.say(id, "id -un"), "ana");
+    until("the service does not start again", || {
+        let words = ["shell", "-d", id, "-u", "root", "--"];
+        let asks = ["systemctl", "is-active", "--quiet", "dsl-test.service"];
+        two.dsl(&[&words[..], &asks].concat()).status.success()
+    });
+    assert!(two.say(id, "hello").contains("Hello"));
+    two.must(&["remove", id]);
+    assert!(!layout::own_place(&two.shell.state, id).exists());
 }

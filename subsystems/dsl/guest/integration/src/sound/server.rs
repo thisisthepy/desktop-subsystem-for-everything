@@ -10,11 +10,13 @@ use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
 use std::io::{Read, Write};
 use std::net::Shutdown;
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
+use dsx_base::process_states::{Said, States};
 use dsx_protocol::control::AppAudioStream;
 use dsx_transport::{Closer, Connection, FrameSender};
 use pulseaudio::protocol as pulse;
@@ -72,6 +74,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 struct Out {
     queue: SyncSender<Vec<u8>>,
     socket: UnixStream,
+    /// The client's process, 0 when it is not known.
+    process: u32,
     version: Mutex<u16>,
 }
 
@@ -114,6 +118,66 @@ impl Out {
         if pulse::write_error(&mut message, request, &why).is_ok() {
             self.send(message);
         }
+    }
+}
+
+/// Programs that play the sound of others, mixed into one stream: whose it is they do not say here.
+/// Apps that speak PipeWire's own protocol come through such a one ([`crate::units`]).
+const MIXERS: [&str; 5] = [
+    "pipewire",
+    "pipewire-pulse",
+    "pulseaudio",
+    "jackd",
+    "jackdbus",
+];
+
+/// Whose the sound of a client is: its process, or 0 when it may be anybody's.
+fn whose(process: u32, name: Option<&str>) -> u32 {
+    match name.map(str::trim_end) {
+        Some(name) if !MIXERS.contains(&name) => process,
+        _ => 0,
+    }
+}
+
+/// Tells the kernel that a stream of a client plays, until what this gives is dropped: the host does not
+/// put an app that is heard behind other programs while the user sees no window of it.
+fn tell_heard(process: u32) -> Option<States> {
+    let name = std::fs::read_to_string(format!("/proc/{process}/comm")).ok();
+    let process = whose(process, name.as_deref());
+    let said = States::open().and_then(|states| {
+        let Some(states) = states else {
+            return Ok(None);
+        };
+        states.say(Said::Heard, process)?;
+        Ok(Some(states))
+    });
+    said.unwrap_or_else(|why| {
+        eprintln!("dsl-integration: the kernel does not hear whose sound plays: {why}");
+        None
+    })
+}
+
+/// The process at the other end of `socket`, 0 when the kernel does not say.
+fn process_of(socket: &UnixStream) -> u32 {
+    let mut about = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut length = size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: an open socket, and a structure with its length.
+    let told = unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut about).cast(),
+            &mut length,
+        )
+    };
+    match told {
+        0 => about.pid as u32,
+        _ => 0,
     }
 }
 
@@ -385,6 +449,7 @@ impl Server {
         spawn("client", move || write_all(writer, waiting));
         let out = Arc::new(Out {
             queue,
+            process: process_of(&ours),
             socket: ours,
             version: Mutex::new(OLDEST),
         });
@@ -1216,6 +1281,8 @@ impl Server {
         let out = &output.about.out;
         let channel = output.about.index;
         let mut line: Option<Line> = None;
+        // Said of nobody when the kernel does not listen.
+        let mut told: Option<Option<States>> = None;
         let mut resumed = true;
         let mut state = lock(&output.state);
         while !state.gone {
@@ -1234,6 +1301,7 @@ impl Server {
                 None if plays => None,
                 None => {
                     state.flush = false;
+                    told = None;
                     state = wait(&output.changed, state, None);
                     continue;
                 }
@@ -1263,6 +1331,7 @@ impl Server {
                 .is_none_or(|line| line.speakers != speakers || line.spec != spec)
             {
                 drop(state);
+                told.get_or_insert_with(|| tell_heard(out.process));
                 let heard = line.take().and_then(|line| line.heard);
                 line = Some(Line::open(
                     self.host.sound,
@@ -1753,5 +1822,25 @@ fn input_info(state: &State, input: &Input) -> pulse::SourceOutputInfo {
         volume_writable: true,
         format: stream_format::describe(&inner.spec),
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn x_fr17_the_sound_of_a_mixer_may_be_anybodys() {
+        assert_eq!(whose(7, Some("firefox\n")), 7);
+        assert_eq!(whose(7, Some("pipewire\n")), 0);
+        // The process is gone, or the kernel did not say which it is.
+        assert_eq!(whose(7, None), 0);
+        assert_eq!(whose(0, None), 0);
+    }
+
+    #[test]
+    fn x_fr17_the_process_behind_a_connection_is_known() {
+        let (ours, _theirs) = UnixStream::pair().unwrap();
+        assert_eq!(process_of(&ours), std::process::id());
     }
 }

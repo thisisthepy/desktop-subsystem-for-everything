@@ -129,7 +129,7 @@ fn nfr5_a_process_that_answers_something_else_is_ended() {
     let lies = vec![Request::Spawned, Request::Renewed];
     assert!(ends(lies, |control| assert!(!control.settle())));
     let lies = vec![Request::Applied];
-    assert!(ends(lies, |control| assert!(!control.ask(Reply::Proxy(0)))));
+    assert!(ends(lies, |control| assert!(!control.ask(Reply::Files(0)))));
     let honest = vec![Request::Spawned, Request::Applied, Request::Spawned];
     assert!(!ends(honest, |control| assert!(control.settle())));
 }
@@ -632,6 +632,18 @@ impl Process for FakeProcess {
         Ok(Arc::new(Channel::create(Channel::SPIN)?))
     }
 
+    fn waits_on(&self, _thread: &Arc<Channel>) -> bool {
+        false
+    }
+
+    fn waiting(&self) -> Option<(Arc<Channel>, u32)> {
+        None
+    }
+
+    fn makes_next(self: Arc<Self>) {}
+
+    fn none_waits(&self) {}
+
     fn halt(&self) {
         self.manner.halted.store(true, Ordering::SeqCst);
     }
@@ -1033,6 +1045,32 @@ fn nfr5_what_a_process_is_with_is_told_without_waiting_for_it() {
         drop(input);
         assert!(!settles.join().unwrap());
     });
+    assert!(watch.wait().is_ok());
+}
+
+/// The kernel is done with a process that somebody waits for, such as whoever gives memory back that the process
+/// has. The wait ends with that and not with the process, which the host may still take apart.
+#[test]
+fn x_nfr2_a_wait_for_a_process_that_is_over_ends_before_the_host_took_it_apart() {
+    let channel = Arc::new(Channel::create(Channel::SPIN).unwrap());
+    let mut child = other_process();
+    let input = child.stdin.take();
+    let watch = Watch::start(child, &[&channel], &Asked::default()).unwrap();
+    let controls = Controls::new(channel.clone(), watch.child().clone());
+    std::thread::scope(|scope| {
+        let settles = scope.spawn(|| controls.settle());
+        assert_eq!(channel.request(Request::Spawned), Some(Reply::Apply));
+        controls.over();
+        // The process is there still: only its input ends it.
+        assert!(!settles.join().unwrap());
+        assert!(!controls.is_there());
+        assert!(
+            controls.is_over(),
+            "who waited cannot tell that it may still run"
+        );
+        assert!(!controls.settle(), "it is asked for nothing more");
+    });
+    drop(input);
     assert!(watch.wait().is_ok());
 }
 

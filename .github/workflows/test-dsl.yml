@@ -2,19 +2,32 @@
 #
 #   kernel (x86_64, arm64, and arm64 for macOS) builds DSL's kernel, and checks that every option
 #     of dsl.config is in the configuration it was built with
-#   guest (x86_64, arm64) makes the guest's first files, installs Ubuntu Server 24.04 and compares
+#   labels (x86_64, arm64) builds that kernel with SELinux beside its AppArmor, and shows that each
+#     refuses what its own policy refuses while the other goes on
+#   guest (x86_64, arm64) makes the guest's first files, installs Ubuntu 24.04 and compares
 #     its disk with the publisher's image, and the disk of one that comes in pieces with the
 #     publisher's squashfs
-#   boot (Linux on x86_64 and arm64, Windows on x86_64) installs and starts that Ubuntu with dsl:
+#   driver (x86_64, arm64) builds the Vulkan driver of the guest, which draws on the host's GPU
+#   renderer (Windows on x64 and arm64) builds gfxstream's renderer, which dsl-gfx.exe has inside it
+#   x-server (x86_64, arm64) builds the X server for distributions that have none, and starts it
+#   hosts asks GitHub's Windows on ARM64 for a hypervisor, and says in its log what it answers
+#   boot (Linux on x86_64 and arm64, Windows on x86_64, and Windows on ARM64 once it has a
+#     hypervisor) installs and starts that Ubuntu with dsl:
 #     systemd comes up as the first process, only what an app needs runs, and it powers off by
 #     itself, twice; then
 #     `dsl shell` opens shells in it, `apt` reaches the network and installs packages, and the
 #     services the user turned on start again with it; Docker from Ubuntu's own packages runs
 #     containers; and a second Ubuntu runs beside it, which starts, ends and is set up by itself
+#     Its apps open windows on Windows' desktop, and on Linux on x86_64 on one without a screen that the
+#     test plays. A run with windows_of_both opens them in Ubuntu 26.04 too
+#     A run with only_windows is for a kernel that stands still: nothing else is built, no app
+#     draws, and a test that waits for such a kernel is looked at and ended at once
+#   desktops, for a run that is asked for some, has the boot job add each to that Ubuntu instead of
+#     all of this, on Linux and Windows on x86_64
 #
 # On Windows and macOS a distribution's processes run in compartments, which need the computer's
-# hypervisor. GitHub's ARM64 computers of both have none, so ARM64 is started on Linux alone,
-# where a process needs no compartment.
+# hypervisor. GitHub's ARM64 computers have none, so ARM64 is started on Linux, where a process
+# needs no compartment, and on Windows only when the question of the hosts job is answered yes.
 name: DSL test
 
 on:
@@ -25,11 +38,36 @@ on:
         type: boolean
         required: false
         default: false
+      only_labels:
+        description: "Only build the kernels, and test the one with SELinux beside AppArmor"
+        type: boolean
+        required: false
+        default: false
       only:
-        description: "Of the tests on a started Ubuntu, run those with this in their name"
+        description: "Of the tests on a started Ubuntu, run those with one of these words in their name"
         type: string
         required: false
         default: ""
+      only_windows:
+        description: "Only start Ubuntu on Windows x86_64, on a kernel that can say what it stands still in, without what draws apps"
+        type: boolean
+        required: false
+        default: false
+      processor:
+        description: "End at once where the computer that starts Ubuntu on Windows has no processor with this in its name, such as: AMD"
+        type: string
+        required: false
+        default: ""
+      desktops:
+        description: "Instead of all tests on a started Ubuntu, add these desktops to it, such as: zorin-18-core wildos-0.1"
+        type: string
+        required: false
+        default: ""
+      windows_of_both:
+        description: "Open the windows of apps of Ubuntu 26.04 too, and not of Ubuntu 24.04 alone"
+        type: boolean
+        required: false
+        default: false
   # Another workflow runs it as one of its jobs.
   workflow_call:
     inputs:
@@ -39,7 +77,7 @@ on:
         required: false
         default: false
       only:
-        description: "Of the tests on a started Ubuntu, run those with this in their name"
+        description: "Of the tests on a started Ubuntu, run those with one of these words in their name"
         type: string
         required: false
         default: ""
@@ -73,10 +111,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { name: x86_64, os: ubuntu-latest, arch: x86_64, host: "" }
-          - { name: arm64, os: ubuntu-24.04-arm, arch: arm64, host: "" }
-          - { name: "arm64, macOS", os: ubuntu-24.04-arm, arch: arm64, host: macos }
+        # Desktops are started on x86_64 alone, and so is Ubuntu in a run for Windows alone.
+        include: >-
+          ${{ fromJSON((inputs.desktops || inputs.only_windows) && '[{"name":"x86_64","os":"ubuntu-latest","arch":"x86_64","host":""}]'
+          || '[{"name":"x86_64","os":"ubuntu-latest","arch":"x86_64","host":""},
+          {"name":"arm64","os":"ubuntu-24.04-arm","arch":"arm64","host":""},
+          {"name":"arm64, macOS","os":"ubuntu-24.04-arm","arch":"arm64","host":"macos"}]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
@@ -84,6 +124,7 @@ jobs:
       DSX_KERNEL_HOST: ${{ matrix.host }}
       DSX_KERNEL_OUT: ${{ github.workspace }}/.scratch/kernel-core/out
       DSX_KERNEL_KEEP_GOING: ${{ inputs.keep_going && '1' || '' }}
+      DSL_KERNEL_LOOKS: ${{ inputs.only_windows && '1' || '' }}
       CCACHE_DIR: ${{ github.workspace }}/.scratch/kernel-core/ccache
       CCACHE_BASEDIR: ${{ github.workspace }}
       CCACHE_NOHASHDIR: "1"
@@ -188,14 +229,103 @@ jobs:
           path: .scratch/kernel-core/ccache
           key: ${{ steps.ccache.outputs.cache-primary-key }}
 
-  guest:
-    name: Make the guest's first files and install Ubuntu (${{ matrix.arch }})
+  # The kernel of a DSL that has Android as one of its desktops: Android's SELinux beside the AppArmor of
+  # the distributions. The policies here are the test's own.
+  labels:
+    name: Have SELinux and AppArmor at work together (${{ matrix.arch }})
+    needs: kernel
+    # The kernel for macOS that fails to build keeps this from nothing.
+    if: ${{ !cancelled() && !inputs.without_boot && !inputs.desktops && !inputs.only_windows }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, arch: x86_64, target: x86_64-unknown-linux-musl }
-          - { os: ubuntu-24.04-arm, arch: arm64, target: aarch64-unknown-linux-musl }
+          - { os: ubuntu-latest, arch: x86_64 }
+          - { os: ubuntu-24.04-arm, arch: arm64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      DSX_KERNEL_ARCH: ${{ matrix.arch }}
+      DSX_KERNEL_OUT: ${{ github.workspace }}/.scratch/kernel-core/out
+      DSX_KERNEL_KEEP_GOING: ${{ inputs.keep_going && '1' || '' }}
+      DSX_KERNEL_CONFIG: ${{ github.workspace }}/.scratch/labels.config
+      CCACHE_DIR: ${{ github.workspace }}/.scratch/kernel-core/ccache
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_NOHASHDIR: "1"
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: time_macros,include_file_mtime,include_file_ctime
+      CCACHE_COMPRESS: "1"
+      CCACHE_MAXSIZE: 500M
+      KBUILD_BUILD_TIMESTAMP: "2000-01-01 00:00:00 UTC"
+      KBUILD_BUILD_USER: dsx
+      KBUILD_BUILD_HOST: ci
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the tools
+        run: |
+          bash .github/scripts/ci/apt-update.sh -q
+          sudo apt-get install -y -q clang lld llvm flex bison bc libelf-dev pahole ccache checkpolicy apparmor cpio
+
+      - name: Take the kernel's source from the cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .scratch/kernel-core/src
+          key: core-kernel-source-${{ hashFiles('dsx/kernel/linux/revision', 'dsx/kernel/linux/revision') }}
+
+      # What the kernel job compiled a moment ago: many files are the same in both kernels.
+      - name: Take the compiler's cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .scratch/kernel-core/ccache
+          key: dsl-kernel-ccache-${{ matrix.arch }}-${{ hashFiles('dsx/kernel/linux/revision') }}-${{ hashFiles('dsx/kernel/linux/**', 'subsystems/dsl/kernel/**') }}
+          restore-keys: |
+            dsl-kernel-ccache-${{ matrix.arch }}-
+
+      - name: Fetch the source if it is not there, and put the compiler cache to use
+        run: bash .github/scripts/kernel/core-build.sh setup
+
+      - name: Configure the kernel
+        run: |
+          grep -v '^CONFIG_LSM=' subsystems/dsl/kernel/dsl.config | cat - dsx/kernel/linux/tests/labels/labels.config > "$DSX_KERNEL_CONFIG"
+          bash dsx/kernel/linux/build.sh config
+
+      - name: Compile and link the kernel
+        run: bash .github/scripts/kernel/core-build.sh build
+
+      - name: Take DSL's own kernel
+        uses: actions/download-artifact@v4
+        with:
+          name: dsl-kernel-${{ matrix.arch }}
+          path: .scratch/dsl-kernel
+
+      - name: Compare the kernels' sizes
+        run: llvm-size .scratch/dsl-kernel/vmlinux "$DSX_KERNEL_OUT/vmlinux"
+
+      - name: Build the kernel's program
+        working-directory: dsx
+        run: |
+          cargo build -q --release -p dsx-process --bin dsx-process-kernel
+          cargo rustc -q --release -p dsx-process --bin dsx-process-host -- -C target-feature=+crt-static
+
+      - name: Let the container make its user namespace
+        run: bash .github/scripts/apparmor/allow-container-tests.sh dsx/target
+
+      - name: Have each refuse while the other goes on
+        run: bash .github/scripts/kernel/labels.sh "$DSX_KERNEL_OUT/vmlinux" .scratch/dsl-kernel/vmlinux "$RUNNER_TEMP/labels" timeout 120 dsx/target/release/dsx-process-kernel
+
+  guest:
+    name: Make the guest's first files and install Ubuntu (${{ matrix.arch }})
+    if: ${{ !inputs.only_labels }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # By name: the compositor is linked with this computer's C library and brings its libxkbcommon,
+        # so they are those of the oldest distribution.
+        include: >-
+          ${{ fromJSON((inputs.desktops || inputs.only_windows) && '[{"os":"ubuntu-24.04","arch":"x86_64","target":"x86_64-unknown-linux-musl"}]'
+          || '[{"os":"ubuntu-24.04","arch":"x86_64","target":"x86_64-unknown-linux-musl"},
+          {"os":"ubuntu-24.04-arm","arch":"arm64","target":"aarch64-unknown-linux-musl"}]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -210,6 +340,10 @@ jobs:
       - name: Make the first files
         run: bash subsystems/dsl/guest/first-files.sh "$PWD/dsl-first-files.cpio" ${{ matrix.arch }}
 
+      # What apps and the host hear of the compositor, which the windows on Windows are made of too.
+      - name: Test the compositor
+        run: cd subsystems/dsl && cargo test -p dsl-compositor
+
       # The guest's first program runs before there is a C library or a linker for it.
       - name: Check the first files
         run: |
@@ -221,6 +355,7 @@ jobs:
           if grep -q INTERP "$RUNNER_TEMP/program"; then echo "dsl-init is not static"; exit 1; fi
           # What only a host with NVIDIA's driver uses is not in what every host has in memory.
           if [ -e "$RUNNER_TEMP/files/dsl/cuda" ]; then echo "the CUDA libraries are in the first files"; exit 1; fi
+          if [ -e "$RUNNER_TEMP/files/dsl/x11" ]; then echo "the X server is in the first files"; exit 1; fi
 
       # A Windows host with NVIDIA's driver shows the guest their folder.
       - name: Make the guest's CUDA libraries
@@ -229,7 +364,7 @@ jobs:
       - name: Check the guest's CUDA libraries
         run: |
           # The names programs load CUDA and NVML by.
-          for library in libcuda.so.1 libnvidia-ml.so.1; do
+          for library in libcuda.so.1 libnvidia-ml.so.1 libcudart.so.12 libcudart.so.13 libcublas.so.12 libcublas.so.13 libcublasLt.so.12 libcublasLt.so.13 libcudnn.so.9 libcufft.so.11 libcufft.so.12 libcusparse.so.12 libcusolver.so.11 libcusolver.so.12; do
             llvm-readelf -d "dsl-cuda-libraries/$library" | grep -F "[$library]"
           done
           # The versions the calls are linked by.
@@ -237,6 +372,42 @@ jobs:
           for call in cuInit cuMemAlloc_v2 cuLaunchKernel cuGetProcAddress_v2 cuGetExportTable; do
             grep -qw "$call" "$RUNNER_TEMP/calls" || { echo "libcuda.so.1 has no $call"; exit 1; }
           done
+          # Those of the runtime have its version, or a program says that they have none.
+          has() {
+            llvm-nm -D --defined-only "dsl-cuda-libraries/$1" > "$RUNNER_TEMP/calls"
+            for call in "${@:2}"; do
+              grep -q " $call@@$1$" "$RUNNER_TEMP/calls" || { echo "$1 has no $call"; exit 1; }
+            done
+            llvm-readelf -d "dsl-cuda-libraries/$1" | grep -F "[libcuda.so.1]"
+          }
+          has libcudart.so.12 cudaMalloc cudaLaunchKernel __cudaRegisterFatBinary
+          has libcublas.so.12 cublasCreate_v2 cublasSgemm_v2 cublasGemmStridedBatchedEx
+          has libcublasLt.so.12 cublasLtMatmul cublasLtMatmulDescCreate
+          has libcudnn.so.9 cudnnBackendExecute cudnnConvolutionForward cudnnGetVersion
+          has libcudart.so.13 cudaMalloc cudaStreamGetCaptureInfo __cudaGetKernel __cudaLaunchKernel
+          has libcublas.so.13 cublasCreate_v2 cublasSetSmCountTarget
+          has libcublasLt.so.13 cublasLtMatmul cublasLtGetVersion
+          has libcufft.so.11 cufftXtExec cufftXtMakePlanMany
+          has libcufft.so.12 cufftXtExec cufftXtMakePlanMany
+          has libcusparse.so.12 cusparseSpMM cusparseSpMV
+          has libcusolver.so.11 cusolverDnXsyevd cusolverDnSgetrf
+          has libcusolver.so.12 cusolverDnXgeev cusolverDnSgetrf
+          # A name that is another function now is there once, and the older one is not.
+          if llvm-nm -D --defined-only dsl-cuda-libraries/libcudart.so.12 | grep _in13; then exit 1; fi
+          # A loader opens this one before any other library, for every program: it needs nothing.
+          llvm-nm -D --undefined-only dsl-cuda-libraries/dsl-audit.so > "$RUNNER_TEMP/needs"
+          if [ -s "$RUNNER_TEMP/needs" ]; then echo "dsl-audit.so needs:"; cat "$RUNNER_TEMP/needs"; exit 1; fi
+          LD_AUDIT="$PWD/dsl-cuda-libraries/dsl-audit.so" /bin/true 2> "$RUNNER_TEMP/said"
+          if [ -s "$RUNNER_TEMP/said" ]; then cat "$RUNNER_TEMP/said"; exit 1; fi
+          # What a container has instead of a variable: a program without it is started again with it, by
+          # the same name, once, and with its arguments.
+          again="$PWD/dsl-cuda-libraries/dsl-again.so"
+          llvm-nm -D --undefined-only "$again" > "$RUNNER_TEMP/needs"
+          if [ -s "$RUNNER_TEMP/needs" ]; then echo "dsl-again.so needs:"; cat "$RUNNER_TEMP/needs"; exit 1; fi
+          cp /bin/bash "$RUNNER_TEMP/a-shell"
+          said=$(env -i A=b LD_PRELOAD="$again" "$RUNNER_TEMP/a-shell" -c \
+            'echo "$A $LD_AUDIT $0 $1 $(cat /proc/$$/comm)"' x "y z" 2> /dev/null)
+          test "$said" = "b /usr/lib/dsl-cuda/audit.so x y z a-shell" || { echo "it said: $said"; exit 1; }
 
       - name: Upload the guest's CUDA libraries
         uses: actions/upload-artifact@v4
@@ -353,21 +524,290 @@ jobs:
           retention-days: 1
           compression-level: 0
 
+  # A Windows host with a Vulkan shows the guest its folder. The programs of a distribution load it into
+  # their own processes, so it is built on the oldest one, by name: a newer runner has a newer C library.
+  driver:
+    name: Build the guest's graphics driver (${{ matrix.arch }})
+    if: ${{ !inputs.only_windows }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, arch: x86_64 }
+          - { os: ubuntu-24.04-arm, arch: arm64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Make the guest's graphics driver
+        run: |
+          bash .github/scripts/ci/apt-update.sh -q
+          sudo apt-get install -y -q llvm ninja-build pkg-config flex bison glslang-tools libwayland-dev libwayland-bin libxcb1-dev libx11-dev
+          bash subsystems/dsl/guest/graphics/driver.sh ${{ matrix.arch }} "$PWD/dsl-graphics-driver"
+
+      - name: Check the guest's graphics driver
+        run: |
+          # What the Vulkan loader asks a driver for.
+          llvm-nm -D --defined-only dsl-graphics-driver/libvulkan_dsl.so > "$RUNNER_TEMP/driver"
+          for call in vk_icdGetInstanceProcAddr vk_icdNegotiateLoaderICDInterfaceVersion; do
+            grep -qw "$call" "$RUNNER_TEMP/driver" || { echo "libvulkan_dsl.so has no $call"; exit 1; }
+          done
+
+      - name: Upload the guest's graphics driver
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsl-graphics-driver-${{ matrix.arch }}
+          path: dsl-graphics-driver
+          if-no-files-found: error
+          retention-days: 3
+
+  renderer:
+    name: Build the graphics renderer (Windows, ${{ matrix.arch }})
+    if: ${{ !inputs.only_windows }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, platform: x64 }
+          - { arch: arm64, platform: ARM64 }
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      CCACHE_DIR: ${{ github.workspace }}\.scratch\ccache
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_MAXSIZE: 1G
+    steps:
+      - uses: actions/checkout@v4
+
+      # CMake compiles through it, and a pinned renderer is seldom another.
+      - name: Install ccache
+        shell: pwsh
+        run: |
+          $version = '4.14.2'
+          $name = "ccache-$version-windows-x86_64"
+          Invoke-WebRequest -Uri "https://github.com/ccache/ccache/releases/download/v$version/$name.zip" -OutFile "$env:RUNNER_TEMP\ccache.zip"
+          Expand-Archive -Force "$env:RUNNER_TEMP\ccache.zip" -DestinationPath "$env:RUNNER_TEMP\ccache"
+          $ccache = (Get-ChildItem -Recurse -File "$env:RUNNER_TEMP\ccache" -Filter ccache.exe | Select-Object -First 1).FullName
+          if (-not $ccache) { throw "the ccache $version archive has no ccache.exe" }
+          $launcher = $ccache -replace '\\', '/'
+          "CMAKE_C_COMPILER_LAUNCHER=$launcher" >> $env:GITHUB_ENV
+          "CMAKE_CXX_COMPILER_LAUNCHER=$launcher" >> $env:GITHUB_ENV
+
+      - name: Take the compiler's cache
+        id: ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: .scratch/ccache
+          key: dsl-renderer-ccache-${{ matrix.arch }}-${{ hashFiles('dsx/hal/graphics/renderer/**', 'dsx/hal/graphics/include/**', 'patches/gfxstream/*.patch', 'patches/aemu/*.patch') }}
+          restore-keys: dsl-renderer-ccache-${{ matrix.arch }}-
+
+      - name: Build the renderer
+        shell: pwsh
+        run: |
+          & dsx/hal/graphics/renderer/fetch.ps1 -ScratchDir .scratch
+          & dsx/hal/graphics/renderer/build.ps1 -ScratchDir .scratch -OutDir .scratch/renderer -Platform ${{ matrix.platform }} -StaticRuntime -Tests
+
+      # The other processor's programs do not run here.
+      - name: Test the renderer without a guest
+        if: matrix.arch == 'x86_64'
+        shell: pwsh
+        run: |
+          foreach ($test in 'dsx_missing_function_test', 'dsx_app_pictures_test', 'dsx_shared_memory_test') {
+            & ".scratch/renderer/dist/test/$test.exe"
+            if ($LASTEXITCODE -ne 0) { throw "$test ended with $LASTEXITCODE" }
+          }
+
+      - name: Keep the compiler's cache
+        if: ${{ !cancelled() && steps.ccache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: .scratch/ccache
+          key: ${{ steps.ccache.outputs.cache-primary-key }}
+
+      - name: Upload the renderer
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsl-renderer-${{ matrix.arch }}
+          path: .scratch/renderer/dist/lib
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 3
+
+      # It asks a Vulkan driver, which this runner has none of.
+      - name: Upload what asks a driver how it copies frames
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsl-renderer-probe-${{ matrix.arch }}
+          path: .scratch/renderer/dist/test/dsx_window_copy_probe.exe
+          if-no-files-found: error
+          retention-days: 3
+
+  # A host that shows windows shows the guest its folder, for a distribution without one of its own. It is made
+  # in a container, so this computer's system is none of it.
+  x-server:
+    name: Build the guest's X server (${{ matrix.arch }})
+    if: ${{ !inputs.only_windows }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, arch: x86_64 }
+          - { os: ubuntu-24.04-arm, arch: arm64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Make the guest's X server
+        run: bash subsystems/dsl/guest/x11/server.sh ${{ matrix.arch }} "$PWD/dsl-x-server"
+
+      # In the place it has in a distribution, on this computer's kernel and a compositor without a
+      # screen. The server brings all it needs, so this computer's own is removed first.
+      - name: Start the guest's X server
+        run: |
+          bash .github/scripts/ci/apt-update.sh -q
+          sudo apt-get remove -y -q xwayland
+          sudo apt-get install -y -q weston x11-utils mesa-utils
+          sudo mkdir -p /run/dsl/parts/x11
+          sudo ln -s "$PWD/dsl-x-server" /run/dsl/parts/x11/x-server
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP/runs"
+          mkdir -m 700 "$XDG_RUNTIME_DIR"
+          mkfifo "$RUNNER_TEMP/ready"
+          weston --backend=headless --socket=test --log="$RUNNER_TEMP/weston.log" &
+          timeout 30 bash -c 'until [ -S "$XDG_RUNTIME_DIR/test" ]; do sleep 0.1; done'
+          WAYLAND_DISPLAY=test /run/dsl/parts/x11/x-server/Xwayland :7 -ac -displayfd 9 9> "$RUNNER_TEMP/ready" 2> "$RUNNER_TEMP/server.log" &
+          said() { cat "$RUNNER_TEMP/weston.log" "$RUNNER_TEMP/server.log"; }
+          read -r -t 30 display < "$RUNNER_TEMP/ready" || { said; exit 1; }
+          test "$display" = 7
+          xdpyinfo -display :7 > "$RUNNER_TEMP/display" || { said; exit 1; }
+          for extension in GLX MIT-SHM RANDR RENDER XKEYBOARD Composite; do
+            grep -qw "$extension" "$RUNNER_TEMP/display" || { said; echo "the server has no $extension"; exit 1; }
+          done
+          # Its keyboard is made by its own compiler of layouts, and a font of its own is there.
+          if grep -iE 'error compiling keymap|failed to (load|compile|activate)' "$RUNNER_TEMP/server.log"; then exit 1; fi
+          xlsfonts -display :7 fixed | grep -x fixed
+          # An app draws with OpenGL itself, and the server says the formats.
+          glxinfo -display :7 -B | tee "$RUNNER_TEMP/gl"
+          grep -F 'direct rendering: Yes' "$RUNNER_TEMP/gl" || { said; exit 1; }
+          said
+          kill %1
+
+      - name: Upload the guest's X server
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsl-x-server-${{ matrix.arch }}
+          path: dsl-x-server
+          if-no-files-found: error
+          retention-days: 3
+
+  # A distribution on Windows runs in compartments, which the computer's hypervisor makes. The
+  # computer is asked each run, so that Ubuntu is started on Windows on ARM64 as soon as a runner
+  # of it can, and the log shows why it was not until then.
+  hosts:
+    name: Ask Windows on ARM64 for a hypervisor
+    if: ${{ !inputs.without_boot && !inputs.desktops && !inputs.only_windows }}
+    runs-on: windows-11-arm
+    timeout-minutes: 20
+    outputs:
+      boot: ${{ steps.ask.outputs.boot }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # The ARM64 runner image does not always carry a Rust toolchain.
+      - name: Set up Rust for ARM64 Windows
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-pc-windows-msvc
+
+      - name: Keep the Rust build between runs
+        uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: dsx -> target
+          key: dsl-hosts
+          save-if: ${{ github.ref == 'refs/heads/develop' }}
+
+      - name: Build the question
+        working-directory: dsx
+        run: cargo build -p dsx-syscall --example hypervisor
+
+      - name: Ask, and say which computers Ubuntu is started on
+        id: ask
+        shell: pwsh
+        run: |
+          Get-CimInstance Win32_ComputerSystem | Format-List Manufacturer, Model, HypervisorPresent
+          Get-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform | Format-List FeatureName, State
+          & ./dsx/target/debug/examples/hypervisor.exe
+          $answer = $LASTEXITCODE
+          # 1 is its "no". Anything else is a fault of the question, which must not pass for a no.
+          if ($answer -ne 0 -and $answer -ne 1) { throw "the question ended with $answer" }
+          $hosts = @(
+            @{ os = 'windows-latest'; arch = 'x86_64' }
+            @{ os = 'ubuntu-latest'; arch = 'x86_64' }
+            @{ os = 'ubuntu-24.04-arm'; arch = 'arm64' }
+          )
+          if ($answer -eq 0) {
+            $hosts += @{ os = 'windows-11-arm'; arch = 'arm64' }
+          } else {
+            Write-Output '::notice title=Ubuntu was not started on Windows on ARM64::This runner has no hypervisor for programs, so no compartment can be made on it.'
+          }
+          "boot=$(ConvertTo-Json -Compress @{ include = $hosts })" >> $env:GITHUB_OUTPUT
+          exit 0
+
+  desktops:
+    name: Say where each desktop is added
+    if: ${{ inputs.desktops && !inputs.without_boot }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      boot: ${{ steps.say.outputs.boot }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # One that DSL does not have is told here, and not after the kernel was built. `room` is the most
+      # bytes that its image and its disk take.
+      - name: Say where each desktop is added
+        id: say
+        env:
+          DESKTOPS: ${{ inputs.desktops }}
+        run: |
+          read -ra all <<< "$DESKTOPS"
+          hosts=()
+          while read -r desktop; do
+            case "$desktop" in
+              gnome | kde) room=6000000000 ;;
+              *) room="$(awk -v id="$desktop" '$1 == id && $2 == "x86_64" && $3 == "iso" { printf "%.0f", $5 + $6 }' subsystems/dsl/distros/pins)" ;;
+            esac
+            if [ -z "$room" ]; then echo "::error::DSL has no desktop called '$desktop' for x86_64"; exit 1; fi
+            for os in ubuntu-latest windows-latest; do
+              hosts+=("{\"os\":\"$os\",\"arch\":\"x86_64\",\"desktop\":\"$desktop\",\"room\":\"$room\"}")
+            done
+          done < <(printf '%s\n' "${all[@]}" | sort -u)
+          boot="{\"include\":[$(IFS=,; echo "${hosts[*]}")]}"
+          echo "$boot"
+          echo "boot=$boot" >> "$GITHUB_OUTPUT"
+
   boot:
-    name: Start Ubuntu Server 24.04 on the DSL kernel (${{ matrix.os }}, ${{ matrix.arch }})
-    needs: [kernel, guest]
+    name: >-
+      ${{ matrix.desktop && format('Add {0} to Ubuntu 24.04', matrix.desktop) || 'Start Ubuntu 24.04' }}
+      on the DSL kernel (${{ matrix.os }}, ${{ matrix.arch }})
+    needs: [kernel, guest, driver, renderer, x-server, hosts, desktops]
     # The kernels for other processors are not needed here: one that fails to build keeps this
     # from nothing. A run started by hand has no such input, which counts as false, so the input
     # says what is left out.
-    if: ${{ !cancelled() && !inputs.without_boot }}
+    if: ${{ !cancelled() && !inputs.without_boot && !inputs.only_labels && (!inputs.desktops || needs.desktops.result == 'success') }}
     strategy:
       fail-fast: false
-      # One line for each host and processor.
-      matrix:
-        include:
-          - { os: windows-latest, arch: x86_64 }
-          - { os: ubuntu-latest, arch: x86_64 }
-          - { os: ubuntu-24.04-arm, arch: arm64 }
+      # One line for each host and processor, as the hosts job said them. Its own failure does not
+      # keep the others from being started.
+      matrix: >-
+        ${{ fromJSON(needs.desktops.outputs.boot || needs.hosts.outputs.boot
+        || inputs.only_windows && '{"include":[{"os":"windows-latest","arch":"x86_64"}]}'
+        || '{"include":[{"os":"windows-latest","arch":"x86_64"},
+        {"os":"ubuntu-latest","arch":"x86_64"},{"os":"ubuntu-24.04-arm","arch":"arm64"}]}') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 80
     defaults:
@@ -378,8 +818,21 @@ jobs:
       - name: Say which processor this computer has
         if: runner.os == 'Windows'
         shell: pwsh
-        run: (Get-CimInstance Win32_Processor).Name
+        env:
+          WANTED: ${{ inputs.processor }}
+        run: |
+          $name = (Get-CimInstance Win32_Processor | Select-Object -First 1).Name
+          Write-Output $name
+          # GitHub gives one or the other. The job may be run again by itself, with what the others built.
+          if ($env:WANTED -and -not $name.Contains($env:WANTED)) { throw "this computer has '$name', and '$env:WANTED' was asked for" }
       - uses: actions/checkout@v4
+
+      # The ARM64 runner image does not always carry a Rust toolchain.
+      - name: Set up Rust for ARM64 Windows
+        if: matrix.os == 'windows-11-arm'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-pc-windows-msvc
 
       - name: Keep the Rust build between runs
         uses: Swatinem/rust-cache@v2.9.3
@@ -409,6 +862,102 @@ jobs:
           name: dsl-cuda-libraries-${{ matrix.arch }}
           path: .scratch/dsl-boot/programs/cuda
 
+      # The test of apps that draw with the GPU says when one of these is not there. The others go on.
+      - name: Download the guest's graphics driver
+        if: runner.os == 'Windows' && !inputs.only_windows
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: dsl-graphics-driver-${{ matrix.arch }}
+          path: .scratch/dsl-boot/programs/graphics
+
+      - name: Download the graphics renderer
+        if: runner.os == 'Windows' && !inputs.only_windows
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: dsl-renderer-${{ matrix.arch }}
+          path: .scratch/dsl-boot/renderer
+
+      # The runner has a Vulkan loader and no GPU, so what draws is Mesa's Dozen, Vulkan on Direct3D 12, on
+      # the processor. Not its lavapipe, which on Windows shares no memory with another device, as every
+      # GPU's driver does: an app's picture would never be the window's. The programs here are elevated,
+      # and the loader then takes drivers from the registry and not from the environment. The renderer
+      # takes the driver the environment names, once it finds it registered.
+      - name: Register a Vulkan driver that draws with the processor
+        if: runner.os == 'Windows' && !inputs.only_windows
+        # Only the test of apps that draw with the GPU needs it.
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          # A program that fails ends the step at its line, with its name and its exit code.
+          $PSNativeCommandUseErrorActionPreference = $true
+          if (-not (Test-Path "$env:SystemRoot\System32\vulkan-1.dll")) { throw 'this runner has no Vulkan loader' }
+          $arch = '${{ matrix.arch == 'arm64' && 'arm64' || 'x64' }}'
+          $name = "mesa-dzn-$arch-26.2.5"
+          Invoke-WebRequest -Uri "https://github.com/mmozeiko/build-mesa/releases/download/26.2.5/$name.7z" -OutFile "$env:RUNNER_TEMP\dzn.7z"
+          $folder = (New-Item -ItemType Directory -Force .scratch/dzn).FullName
+          # In quotes: PowerShell takes an -o with a dot after it for two words.
+          & "$env:ProgramFiles\7-Zip\7z.exe" x "$env:RUNNER_TEMP\dzn.7z" "-o$folder" -y
+          if (-not (Test-Path "$folder\vulkan_dzn.dll")) { throw "there is no vulkan_dzn.dll in $name.7z: $((Get-ChildItem $folder).Name -join ', ')" }
+          # It does not start without the validator of shaders, which the runner's Windows SDK has.
+          $kits = "${env:ProgramFiles(x86)}\Windows Kits\10"
+          $dxil = Get-ChildItem -Recurse "$kits\Redist\D3D\$arch", "$kits\bin" -Filter dxil.dll -ErrorAction SilentlyContinue |
+            Where-Object FullName -match "\\$arch\\" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $dxil) { throw "no $arch dxil.dll in the runner's Windows SDK" }
+          Copy-Item $dxil.FullName $folder -Force
+          Copy-Item $dxil.FullName "$env:SystemRoot\System32\dxil.dll" -Force
+          $manifest = "$folder\dsl_dzn_icd.json"
+          @{ file_format_version = '1.0.1'; ICD = @{ api_version = '1.2.0'; library_path = "$folder\vulkan_dzn.dll" } } |
+            ConvertTo-Json | Set-Content -Path $manifest -Encoding utf8
+          $key = 'HKLM:\SOFTWARE\Khronos\Vulkan\Drivers'
+          New-Item -Path $key -Force | Out-Null
+          New-ItemProperty -Path $key -Name $manifest -Value 0 -PropertyType DWord -Force | Out-Null
+          "VK_DRIVER_FILES=$manifest" >> $env:GITHUB_ENV
+          "VK_ICD_FILENAMES=$manifest" >> $env:GITHUB_ENV
+
+      - name: Download what asks the driver how it copies frames
+        if: runner.os == 'Windows' && !inputs.only_windows
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: dsl-renderer-probe-${{ matrix.arch }}
+          path: .scratch/probe
+
+      # It says which ways of copying a frame into a window's texture this driver survives, and why it
+      # does not survive the others. The answers are for whoever reads them: no test depends on them.
+      # Windows' own tools for graphics have Direct3D 12's messages; without them only those are missing.
+      - name: Ask the driver how it copies frames into windows
+        if: runner.os == 'Windows' && !inputs.only_windows
+        continue-on-error: true
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          try { Add-WindowsCapability -Online -Name 'Tools.Graphics.DirectX~~~~0.0.1.0' -ErrorAction Stop | Out-Null }
+          catch { Write-Host "Direct3D 12's messages cannot be had: $_" }
+          & .scratch/probe/dsx_window_copy_probe.exe
+
+      # Here alone: what a program had in memory may be the user's own on anybody's computer.
+      - name: Have Windows keep what a renderer that crashes had in memory
+        if: runner.os == 'Windows' && !inputs.only_windows
+        shell: pwsh
+        run: |
+          $key = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\dsl-gfx.exe'
+          $folder = (New-Item -ItemType Directory -Force .scratch/dsl-boot/crashes).FullName
+          New-Item -Path $key -Force | Out-Null
+          New-ItemProperty -Path $key -Name DumpFolder -Value $folder -PropertyType ExpandString -Force | Out-Null
+          New-ItemProperty -Path $key -Name DumpType -Value 1 -PropertyType DWord -Force | Out-Null
+          New-ItemProperty -Path $key -Name DumpCount -Value 5 -PropertyType DWord -Force | Out-Null
+
+      # The test of X11 apps says when it is not there. The others go on.
+      - name: Download the guest's X server
+        if: (runner.os == 'Windows' || matrix.os == 'ubuntu-latest') && !inputs.only_windows
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: dsl-x-server-${{ matrix.arch }}
+          path: .scratch/dsl-boot/programs/x-server
+
       - name: Download the list of Ubuntu's pieces
         uses: actions/download-artifact@v4
         with:
@@ -427,8 +976,10 @@ jobs:
       # that does not answer is in. That counts what it does, so what such a run measures has the
       # cost of the counting in it.
       - name: Put DSL's programs together
+        timeout-minutes: 30
         env:
-          ONLY: ${{ inputs.only }}
+          ONLY: ${{ matrix.desktop && 'two::x_fr39_' || inputs.only }}
+          ONLY_WINDOWS: ${{ inputs.only_windows }}
         run: |
           programs="$PWD/.scratch/dsl-boot/programs"
           mv .scratch/dsl-boot/kernel/vmlinux "$programs/vmlinux"
@@ -436,20 +987,34 @@ jobs:
           if [ "$RUNNER_OS" = Windows ]; then end=.exe; else static=(-- -C target-feature=+crt-static); fi
           if [ "$RUNNER_OS" = Linux ]; then (cd dsx && cargo build --release -p dsx-process --bin dsx-process-guard); fi
           if [ "$RUNNER_OS" = Linux ] && [ -n "$ONLY" ]; then says=(--features dsx-process/settle-dump); fi
+          # Where the kernel's code called the host from is kept for each processor in such a build of the core.
+          if [ "$ONLY_WINDOWS" = true ]; then says=(--features dsx-process/callers); fi
           (cd subsystems/dsl
            cargo build --release -p dsl-host-core -p dsl-host-cuda --bins
            cargo build --release -p dsl-host-kernel --bin dsl-kernel "${says[@]}"
            cargo rustc --release -p dsl-host-kernel --bin dsl-process "${says[@]}" "${static[@]}")
           cp "subsystems/dsl/target/release/dsl-kernel$end" "subsystems/dsl/target/release/dsl-process$end" "$programs"
           if [ "$RUNNER_OS" = Linux ]; then cp dsx/target/release/dsx-process-guard "$programs"; fi
-          cp "subsystems/dsl/target/release/dsl$end" "subsystems/dsl/target/release/dsl-hostd$end" "$programs"
+          cp subsystems/dsl/target/release/{"dsl$end","dsl-hostd$end","dsl-open$end"} "$programs"
           cp "subsystems/dsl/target/release/dsl-cuda$end" "$programs"
           if [ "$RUNNER_OS" = Windows ]; then
-            cp subsystems/dsl/target/release/{dsl-open,dsl-wm,dsl-app-window}.exe "$programs"
+            cp subsystems/dsl/target/release/{dsl-wm,dsl-app-window}.exe "$programs"
             # The names of the functions, which a debugger looks for beside the programs.
             cp subsystems/dsl/target/release/{dsl_kernel,dsl_process}.pdb "$programs"
           fi
           ls -l "$programs"
+
+      # Apart from the others, which run without it.
+      - name: Build the graphics renderer's program
+        if: runner.os == 'Windows' && !inputs.only_windows
+        continue-on-error: true
+        run: |
+          # It has Visual C++'s runtime inside it, as every program of an installed DSL.
+          export DSX_GFX_BACKEND_DIR="$(cygpath -w "$PWD/.scratch/dsl-boot/renderer")"
+          export RUSTFLAGS="-C target-feature=+crt-static"
+          (cd subsystems/dsl && cargo build --release -p dsl-gfx --features gfxstream --target-dir target/renderer)
+          cp subsystems/dsl/target/renderer/release/dsl-gfx.exe .scratch/dsl-boot/programs
+          cp subsystems/dsl/target/renderer/release/dsl_gfx.pdb .scratch/dsl-boot/programs
 
       - name: Let the container make its user namespace
         if: runner.os == 'Linux'
@@ -469,6 +1034,7 @@ jobs:
           XDG_RUNTIME_DIR="/run/user/$(id -u)" systemctl --user is-system-running || true
 
       - name: Build the test
+        timeout-minutes: 20
         working-directory: subsystems/dsl
         run: cargo test -p dsl-host-core --test boot --no-run
 
@@ -486,9 +1052,14 @@ jobs:
       # DSL's state is in a folder with a short name, as a user's is: the name of a socket on
       # Linux is at most 107 bytes. One that is still running after ten minutes, or after the
       # seconds the step names, is stopped, and on Windows says first where each of its threads is.
+      # Whatever failed before this leaves out all that comes after it: a test that fails keeps no other from
+      # running, but none runs on a computer that is not ready, or that has another processor than was asked for.
       - name: Say how a test on Ubuntu runs
+        id: ready
         env:
-          ONLY: ${{ inputs.only }}
+          ONLY: ${{ matrix.desktop && 'two::x_fr39_' || inputs.only }}
+          DESKTOP: ${{ matrix.desktop }}
+          ONLY_WINDOWS: ${{ inputs.only_windows }}
         run: |
           root="$GITHUB_WORKSPACE" state="$HOME/dsl-test"
           if [ "$RUNNER_OS" = Windows ]; then
@@ -499,8 +1070,13 @@ jobs:
             echo "DSL_TEST_IMAGE=$root/.scratch/dsl-boot/image/image"
             echo "DSL_TEST_DISTRIBUTION=$DISTRIBUTION"
             echo "DSL_TEST_SECOND=$SECOND"
+            echo "DSL_TEST_DESKTOP=$DESKTOP"
             echo "DSL_TEST_STATE=$state"
             echo "DSL_TEST_ONLY=$ONLY"
+            if [ "$ONLY_WINDOWS" = true ]; then
+              echo "STANDS_STILL=$root/.scratch/dsl-boot/stands-still"
+              echo "DUMPS=$root/.scratch/dsl-boot/stood"
+            fi
           } >> "$GITHUB_ENV"
           cat > .scratch/dsl-boot/told.sh <<'END'
           # Runs a test, whose name is the last word. When it fails on Linux, says what the host's
@@ -523,113 +1099,220 @@ jobs:
           exit "$code"
           END
           cat > .scratch/dsl-boot/test.sh <<'END'
-          if [[ "$1" != *"$DSL_TEST_ONLY"* ]]; then echo "not asked for"; exit; fi
+          # One of the words, or none was given.
+          asked=$([ -n "${DSL_TEST_ONLY// /}" ] || echo yes)
+          for word in $DSL_TEST_ONLY; do if [[ "$1" == *"$word"* ]]; then asked=yes; fi; done
+          if [ -z "$asked" ]; then echo "not asked for"; exit; fi
+          rm -f "${STANDS_STILL:-}"
           limit="${2:-600}"
           timed=(timeout "$limit")
           export KERNEL_PROGRAMS="$DSL_TEST_PROGRAMS"
           if [ "$RUNNER_OS" = Windows ]; then timed=(bash ../../.github/scripts/kernel/timed.sh "$limit"); fi
           bash "${0%/*}/told.sh" "${timed[@]}" cargo test -p dsl-host-core --test boot -- --ignored --exact --nocapture "$1"
+          code=$?
+          if [ "$code" = 124 ] && [ -n "${STANDS_STILL:-}" ]; then
+            # What was cut off left them, and the next test starts its own.
+            for name in dsl-kernel dsl-process dsl-hostd dsl; do taskkill //F //IM "$name.exe" > /dev/null 2>&1; done
+          fi
+          exit "$code"
           END
 
       - name: Start Ubuntu twice
         working-directory: subsystems/dsl
+        timeout-minutes: 35
         run: bash ../../.scratch/dsl-boot/test.sh l_fr3_l_nfr1_a_distribution_comes_up_and_runs_only_what_an_app_needs
 
       - name: Open shells in Ubuntu
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: subsystems/dsl
+        timeout-minutes: 35
         run: bash ../../.scratch/dsl-boot/test.sh l_fr6_a_shell_opens_in_the_distribution_and_starts_dsl_when_it_does_not_run
 
       - name: Open a shell in the current folder
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: subsystems/dsl
+        timeout-minutes: 35
         run: bash ../../.scratch/dsl-boot/test.sh lfr12_a_shell_opens_in_the_hosts_current_folder_or_the_one_named
 
       # It sets the computer's time zone, and back as it ends.
       - name: Have Ubuntu in the computer's time zone
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: subsystems/dsl
+        timeout-minutes: 35
         run: bash ../../.scratch/dsl-boot/test.sh zones::l_fr1_a_distribution_is_in_the_hosts_time_zone_and_follows_it
 
       - name: Find what Ubuntu writes among the host's files
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: subsystems/dsl
+        timeout-minutes: 35
         run: bash ../../.scratch/dsl-boot/test.sh user_files::l_fr15_x_fr6_what_the_user_writes_is_in_files_of_the_host_and_its_room_comes_back
 
-      - name: Open an Ubuntu that has the disk of DSL's first builds
-        if: ${{ !cancelled() }}
+      - name: Save files of a shared folder on the host
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: subsystems/dsl
+        timeout-minutes: 15
+        run: bash ../../.scratch/dsl-boot/test.sh shares::x_fr21_a_file_that_the_host_saves_keeps_its_mode_and_gives_nobody_more_rights
+
+      - name: Reach Ubuntu by the host's own SSH, as editors do
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        working-directory: subsystems/dsl
+        timeout-minutes: 15
+        run: bash ../../.scratch/dsl-boot/test.sh editors::l_fr23_the_hosts_ssh_reaches_the_distribution_and_leaves_no_server
+
+      - name: Open an Ubuntu that has the disk of DSL's first builds
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        working-directory: subsystems/dsl
+        timeout-minutes: 35
         run: bash ../../.scratch/dsl-boot/test.sh user_files::l_fr15_a_distribution_with_the_old_disk_opens_with_all_its_files
 
       - name: Encrypt a disk in a file with Ubuntu's own tools
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: subsystems/dsl
+        timeout-minutes: 35
         run: bash ../../.scratch/dsl-boot/test.sh user_files::l_fr15_the_users_own_tools_encrypt_a_disk_in_a_file
 
-      - name: Export Ubuntu and import it under another name
-        if: ${{ !cancelled() }}
+      - name: Write a disk image in Ubuntu and look at it afterwards
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: subsystems/dsl
+        timeout-minutes: 35
+        run: bash ../../.scratch/dsl-boot/test.sh disks::l_fr16_a_disk_image_is_written_in_a_distribution_and_whole_afterwards
+
+      - name: Mount the partitions of a disk in Ubuntu
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        working-directory: subsystems/dsl
+        timeout-minutes: 35
+        run: bash ../../.scratch/dsl-boot/test.sh disks::l_fr16_partitions_of_a_disk_are_mounted_by_their_number
+
+      - name: Make links in a folder of the host
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        working-directory: subsystems/dsl
+        timeout-minutes: 25
+        run: bash ../../.scratch/dsl-boot/test.sh links::x_fr21_the_tools_of_developers_make_their_links_in_a_folder_of_the_host 1200
+
+      - name: Have the modes that WSL wrote beside files of the host
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' && runner.os == 'Windows' }}
+        working-directory: subsystems/dsl
+        timeout-minutes: 15
+        run: bash ../../.scratch/dsl-boot/test.sh links::x_fr21_a_mode_that_wsl_wrote_is_the_files_until_the_guest_says_another
+
+      - name: Export Ubuntu and import it under another name
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        working-directory: subsystems/dsl
+        timeout-minutes: 35
         run: bash ../../.scratch/dsl-boot/test.sh tarballs::l_fr14_an_exported_distribution_is_the_same_under_another_name
 
       - name: Make a distribution of a file that the user has
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: subsystems/dsl
+        timeout-minutes: 35
         run: bash ../../.scratch/dsl-boot/test.sh tarballs::l_fr14_a_distribution_is_made_of_a_file_that_the_user_has
 
       - name: Move Ubuntu to another folder and limit its size
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: subsystems/dsl
+        timeout-minutes: 35
         run: bash ../../.scratch/dsl-boot/test.sh tarballs::l_fr15_a_distribution_is_the_same_in_another_folder_and_keeps_to_its_limit
 
       - name: Reach the network from Ubuntu
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: subsystems/dsl
+        timeout-minutes: 35
         run: bash ../../.scratch/dsl-boot/test.sh x_fr7_l_fr6_a_distribution_reaches_the_network_and_its_names
 
       - name: Reach a server in Ubuntu at the host's localhost
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: subsystems/dsl
+        timeout-minutes: 35
         run: bash ../../.scratch/dsl-boot/test.sh x_fr7_a_server_in_a_distribution_is_reached_at_the_hosts_localhost
 
       - name: Turn a port of Ubuntu off and move it
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: subsystems/dsl
+        timeout-minutes: 35
         run: bash ../../.scratch/dsl-boot/test.sh l_fr20_a_distributions_port_is_listed_turned_off_and_moved
 
       - name: Install packages in Ubuntu
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: subsystems/dsl
+        timeout-minutes: 35
         run: bash ../../.scratch/dsl-boot/test.sh l_fr3_l_fr6_apt_installs_packages_and_their_programs_and_services_run
 
       - name: Open a Wayland app and an X11 app of Ubuntu
-        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' && (runner.os == 'Windows' || matrix.os == 'ubuntu-latest') }}
         working-directory: subsystems/dsl
+        timeout-minutes: 35
         run: bash ../../.scratch/dsl-boot/test.sh windows::l_fr4_a_wayland_app_and_an_x11_app_each_open_one_window
 
-      - name: Start the services the user turned on in Ubuntu
-        if: ${{ !cancelled() }}
+      - name: Open apps of Ubuntu that draw with Vulkan and OpenGL
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' && runner.os == 'Windows' }}
         working-directory: subsystems/dsl
+        # The renderer and the window manager each say what a frame has at a few points, so a window
+        # without its picture shows where it was lost.
+        env:
+          DSX_SAY_PICTURES: "1"
+        run: bash ../../.scratch/dsl-boot/test.sh windows::l_fr4_x_fr8_a_vulkan_app_and_opengl_apps_each_open_one_window_with_their_picture 900
+
+      - name: Open apps from a shell of Ubuntu
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' && (runner.os == 'Windows' || matrix.os == 'ubuntu-latest') }}
+        working-directory: subsystems/dsl
+        timeout-minutes: 35
+        run: bash ../../.scratch/dsl-boot/test.sh windows::l_fr4_l_fr6_an_app_that_a_shell_starts_opens_its_window
+
+      - name: Open X11 apps in Ubuntu without an X server
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' && (runner.os == 'Windows' || matrix.os == 'ubuntu-latest') }}
+        working-directory: subsystems/dsl
+        timeout-minutes: 35
+        run: bash ../../.scratch/dsl-boot/test.sh windows::l_fr4_an_x11_app_opens_in_a_distribution_without_an_x_server
+
+      # The same tests on the image of the other release, whose GTK, Mutter, portals and systemd are newer.
+      - name: Open the windows of the second Ubuntu's apps
+        if: >-
+          ${{ !cancelled() && steps.ready.outcome == 'success' && inputs.windows_of_both && !matrix.desktop
+          && (runner.os == 'Windows' || matrix.os == 'ubuntu-latest') }}
+        working-directory: subsystems/dsl
+        timeout-minutes: 60
+        run: |
+          read -r sum url < <(awk -v id="$SECOND" -v arch=${{ matrix.arch }} '$1 == id && $2 == arch { print $4, $7 }' distros/pins)
+          image="$DSL_TEST_IMAGE.second"
+          curl -fL --retry 3 -o "$image" "$url"
+          echo "$sum  $image" | sha256sum -c
+          export DSL_TEST_IMAGE="$image" DSL_TEST_DISTRIBUTION="$SECOND"
+          failed=
+          for test in a_wayland_app_and_an_x11_app_each_open_one_window l_fr6_an_app_that_a_shell_starts_opens_its_window \
+            an_x11_app_opens_in_a_distribution_without_an_x_server; do
+            bash ../../.scratch/dsl-boot/test.sh "windows::l_fr4_$test" || failed=1
+          done
+          rm -f "$image"
+          [ -z "$failed" ]
+
+      - name: Start the services the user turned on in Ubuntu
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        working-directory: subsystems/dsl
+        timeout-minutes: 35
         run: bash ../../.scratch/dsl-boot/test.sh l_fr3_only_the_services_the_user_turned_on_start_and_nothing_waits_for_them
 
       - name: Run programs of Windows from Ubuntu
-        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' && runner.os == 'Windows' }}
         working-directory: subsystems/dsl
+        timeout-minutes: 35
         run: bash ../../.scratch/dsl-boot/test.sh windows_programs::l_fr18_a_program_of_windows_runs_from_the_shell
 
       - name: Give programs of Windows the terminal of Ubuntu's shell
-        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' && runner.os == 'Windows' }}
         working-directory: subsystems/dsl
+        timeout-minutes: 35
         run: bash ../../.scratch/dsl-boot/test.sh windows_programs::l_fr18_a_program_of_windows_has_the_shells_terminal
 
       - name: Run Docker in Ubuntu
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: subsystems/dsl
+        timeout-minutes: 65
         run: bash ../../.scratch/dsl-boot/test.sh docker::l_fr21_docker_from_the_distributions_packages_works_as_in_wsl 2400
 
       # What the same computer needs for it without DSL, beside what the test above measured.
       - name: Time a container of the runner's own Docker
         if: >-
-          ${{ !cancelled() && runner.os == 'Linux' && contains(
+          ${{ !cancelled() && steps.ready.outcome == 'success' && runner.os == 'Linux' && !matrix.desktop && contains(
           'docker::l_fr21_docker_from_the_distributions_packages_works_as_in_wsl', inputs.only) }}
         continue-on-error: true
         run: |
@@ -644,29 +1327,33 @@ jobs:
       # From the publisher's server, as for a user: once to find what a first start reads, once with
       # the whole image and once in pieces.
       - name: Use an Ubuntu that comes in pieces
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: subsystems/dsl
+        timeout-minutes: 65
         run: bash ../../.scratch/dsl-boot/test.sh pieces::x_fr36_a_distribution_in_pieces_is_first_used_no_later_than_a_whole_one 2400
 
       # It needs the list as the step before leaves it.
       - name: Keep what the user installs in an Ubuntu that comes in pieces
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: subsystems/dsl
+        timeout-minutes: 45
         run: bash ../../.scratch/dsl-boot/test.sh pieces::x_fr38_what_the_user_installs_is_kept_with_what_it_needs 1200
 
       - name: Remove and add features of an Ubuntu that comes in pieces
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: subsystems/dsl
+        timeout-minutes: 45
         run: bash ../../.scratch/dsl-boot/test.sh pieces::x_fr38_features_go_and_come_while_the_distribution_runs 1200
 
       - name: Run what ran before without the publisher's server
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: subsystems/dsl
+        timeout-minutes: 45
         run: bash ../../.scratch/dsl-boot/test.sh pieces::x_fr37_without_a_connection_runs_what_ran_before_and_what_the_user_added 1200
 
       # With what a first start reads in it, as a release has it.
       - name: Keep the list of Ubuntu's pieces
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' && !matrix.desktop }}
         uses: actions/upload-artifact@v4
         with:
           name: dsl-pieces-recorded-${{ matrix.os }}
@@ -676,14 +1363,45 @@ jobs:
 
       # It downloads the second one from its publisher, as for a user.
       - name: Run two distributions side by side
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: subsystems/dsl
+        timeout-minutes: 55
         run: bash ../../.scratch/dsl-boot/test.sh two::l_fr10_l_fr11_l_fr13_l_fr19_two_distributions_each_go_their_own_way 1800
+
+      # Its image is downloaded by DSL, as for a user, and goes with this computer: no cache has room for it.
+      # Beside it are Ubuntu, a copy of its image and what the test writes.
+      - name: Look whether there is room for the desktop
+        if: ${{ matrix.desktop }}
+        env:
+          ROOM: ${{ matrix.room }}
+        run: |
+          mkdir -p "$DSL_TEST_STATE"
+          needed=$((ROOM + 4000000000))
+          free() { echo $(($(df -k --output=avail "$DSL_TEST_STATE" | tail -n 1) * 1024)); }
+          echo "needed: $needed, free: $(free)"
+          if [ "$(free)" -lt "$needed" ] && [ "$RUNNER_OS" = Linux ]; then
+            # What the runner has for other projects.
+            sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+            echo "free now: $(free)"
+          fi
+          [ "$(free)" -ge "$needed" ] || { echo "::error::there is no room for this desktop"; exit 1; }
+
+      - name: Add a desktop that has files of its own
+        if: ${{ matrix.desktop && matrix.desktop != 'gnome' && matrix.desktop != 'kde' }}
+        working-directory: subsystems/dsl
+        timeout-minutes: 75
+        run: bash ../../.scratch/dsl-boot/test.sh two::x_fr39_desktops_share_their_distributions_kernel_and_go_without_a_trace 3000
+
+      - name: Add a desktop that is packages of Ubuntu
+        if: ${{ matrix.desktop == 'gnome' || matrix.desktop == 'kde' }}
+        working-directory: subsystems/dsl
+        timeout-minutes: 75
+        run: bash ../../.scratch/dsl-boot/test.sh two::x_fr39_a_desktop_of_packages_comes_and_goes_among_the_same_files 3000
 
       # The kernel places a program at random, so the start above may not meet a clash with the
       # host's pages. This one meets it every time.
       - name: Run a program in place of another
-        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' && runner.os == 'Linux' && !matrix.desktop }}
         working-directory: dsx
         run: |
           export DSX_TEST_KERNEL_IMAGE="$GITHUB_WORKSPACE/.scratch/dsl-boot/programs/vmlinux"
@@ -692,13 +1410,28 @@ jobs:
             timeout 300 cargo test -p dsx-process --test exec_linux -- --ignored --exact --nocapture \
             x_fr4_a_program_runs_in_place_of_another_wherever_the_kernel_puts_it
 
+      - name: Say where the graphics renderer crashed
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' && runner.os == 'Windows' && !inputs.only_windows }}
+        shell: pwsh
+        run: |
+          $arch = '${{ matrix.arch == 'arm64' && 'arm64' || 'x64' }}'
+          $debugger = "${env:ProgramFiles(x86)}\Windows Kits\10\Debuggers\$arch\cdb.exe"
+          $symbols = "$PWD\.scratch\dsl-boot\programs;srv*"
+          foreach ($dump in Get-ChildItem .scratch/dsl-boot/crashes -Filter *.dmp) {
+            "== $($dump.Name)"
+            & $debugger -z $dump.FullName -y $symbols -c '.lines; .ecxr; k 40; .echo == the other threads; ~*k 12; q'
+          }
+          exit 0
+
       # What a program says of where it ended is read with the program itself.
       - name: Keep DSL's programs of a failed run
-        if: ${{ failure() }}
+        if: ${{ failure() && steps.ready.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
-          name: dsl-programs-${{ matrix.os }}
+          name: dsl-programs-${{ matrix.os }}${{ matrix.desktop && format('-{0}', matrix.desktop) }}
           path: |
             .scratch/dsl-boot/programs/dsl*
             .scratch/dsl-boot/programs/dsx-*
+            .scratch/dsl-boot/crashes
+            .scratch/dsl-boot/stood
           retention-days: 7

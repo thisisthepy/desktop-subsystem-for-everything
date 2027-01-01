@@ -6,7 +6,8 @@
  *
  * The guest's own word is oom_score_adj. Android's activity manager writes it for each process
  * whenever its state changes, so nothing is added to the guest, and it is told once for each change
- * of what it means here.
+ * of what it means here. In a guest that writes it for other reasons it counts for nothing, and the
+ * programs that show the windows and play the sound say what they know (mm/state_said.c).
  *
  * A process that one in front waits for is in front too, for as long (mm/calls.c).
  *
@@ -32,7 +33,11 @@
 #include <asm/state.h>
 #include <asm/walks.h>
 
-/* Android's values (ProcessList.java): what the user notices is at most PERCEPTIBLE_APP_ADJ. */
+/*
+ * Android's values (ProcessList.java): the app that the user works with has FOREGROUND_APP_ADJ, which is 0,
+ * and so has every process of a guest that gives none a value. What else they notice is at most
+ * PERCEPTIBLE_APP_ADJ: a window beside that app's, a sound, and services that those use.
+ */
 #define NOTICED_MOST	200
 /* CACHED_APP_MIN_ADJ: processes that do nothing and are kept to start fast. */
 #define CACHED_LEAST	900
@@ -82,15 +87,29 @@ static bool is_at_hand(struct mm_struct *mm)
 	return found;
 }
 
-static unsigned long state_of(const struct task_struct *task, struct mm_struct *mm)
+/* What oom_score_adj says. */
+static unsigned long rated(const struct task_struct *task, struct mm_struct *mm)
 {
 	short adj = READ_ONCE(task->signal->oom_score_adj);
 
 	if (adj < 0)
 		return is_at_hand(mm) ? HOSTED_STATE_FRONT : HOSTED_STATE_UNSEEN;
-	if (adj <= NOTICED_MOST)
+	if (!adj)
 		return HOSTED_STATE_FRONT;
+	if (adj <= NOTICED_MOST)
+		return HOSTED_STATE_NOTICED;
 	return adj < CACHED_LEAST ? HOSTED_STATE_BACKGROUND : HOSTED_STATE_CACHED;
+}
+
+static unsigned long state_of(const struct task_struct *task, struct mm_struct *mm)
+{
+	unsigned long state = HOSTED_STATE_FRONT;
+
+	if (IS_ENABLED(CONFIG_HOSTED_PROCESS_STATES))
+		state = rated(task, mm);
+	if (hosted_in_front(state) && READ_ONCE(mm->context.away))
+		return HOSTED_STATE_AWAY;
+	return state;
 }
 
 /*
@@ -164,6 +183,8 @@ static void score_changed(void *data, struct task_struct *task)
 
 static int __init hosted_states_start(void)
 {
+	if (!IS_ENABLED(CONFIG_HOSTED_PROCESS_STATES))
+		return 0;
 	return register_trace_oom_score_adj_update(score_changed, NULL);
 }
 early_initcall(hosted_states_start);

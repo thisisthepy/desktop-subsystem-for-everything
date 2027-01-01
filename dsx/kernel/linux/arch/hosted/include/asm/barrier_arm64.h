@@ -19,6 +19,24 @@
 /* Taking a value (acquire) and handing one over (release) are loads and stores of their own. */
 #include <asm/barrier_values.h>
 
+/*
+ * All ones for a place inside an array of `size`, and 0 for one outside, by no branch. What the processor
+ * does with it waits until that is known, and is not a guess of it (csdb).
+ */
+#define array_index_mask_nospec array_index_mask_nospec
+static inline unsigned long array_index_mask_nospec(unsigned long index, unsigned long size)
+{
+	unsigned long mask;
+
+	asm volatile("cmp %1, %2\n\t"
+		     "sbc %0, xzr, xzr\n\t"
+		     "hint #20"					/* csdb */
+		     : "=r" (mask)
+		     : "r" (index), "r" (size)
+		     : "cc", "memory");
+	return mask;
+}
+
 #include <asm-generic/barrier.h>
 
 #endif

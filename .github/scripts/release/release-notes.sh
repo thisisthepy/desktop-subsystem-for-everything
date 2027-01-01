@@ -4,10 +4,11 @@
 #   release-notes.sh section <version> <changelog>
 #       prints what the changelog says of <version>. It fails when the changelog has no such
 #       section, an empty one, or one without the day of the release: that is still a draft.
-#   release-notes.sh notes <version> <changelog> <folder>
+#   release-notes.sh notes <version> <changelog> <folder> [--updates]
 #       prints the whole notes: that section, what each file in <folder> (assets.sh) is for, what
 #       is not signed, how a newer version is installed, and where the sources are. Only the files
-#       that are in <folder> are named.
+#       that are in <folder> are named. --updates says that the release has lists of releases, from
+#       which its DSL updates itself.
 set -euo pipefail
 
 die() {
@@ -15,11 +16,16 @@ die() {
     exit 1
 }
 
-usage="usage: release-notes.sh section <version> <changelog> | notes <version> <changelog> <folder>"
+usage="usage: release-notes.sh section <version> <changelog> | notes <version> <changelog> <folder> [--updates]"
 command="${1:-}"
 version="${2:-}"
 changelog="${3:-}"
 folder="${4:-}"
+updates=""
+if [[ "$command:$#" == notes:5 && "${5:-}" == --updates ]]; then
+    updates=true
+    set -- "${@:1:4}"
+fi
 case "$command:$#" in
     section:3 | notes:4) ;;
     *) die "$usage" ;;
@@ -79,7 +85,7 @@ Each subsystem is installed by itself, and they can be on one computer together.
 | --- | --- |
 $rows
 
-Then \`dsl install\` downloads Ubuntu Server from its publisher, and \`dsl shell\` opens it.
+Then \`dsl install\` downloads Ubuntu from its publisher, and \`dsl shell\` opens it.
 END
 if [[ -n "$dsw_rows" ]]; then
     cat <<END
@@ -117,9 +123,21 @@ cat <<END
 **These files are not signed.** Your system says that it does not know their publisher. Compare a
 file's SHA-256 with SHA256SUMS.txt before you open it.
 
+END
+if [[ -n "$updates" ]]; then
+    cat <<END
+**DSL updates itself.** \`dsl update\` and the settings app find a newer version, check that the
+project signed the list that names it, and install it: your distributions stay. DSW and DSG have no
+such command. Install a later version of them from its release.
+END
+else
+    cat <<END
 **This version does not update itself.** \`dsl update\` and the settings app say that this build
 names no list of releases, and DSW and DSG have no such command. Install a later version from its
 release: your distributions stay.
+END
+fi
+cat <<END
 
 ## Sources
 

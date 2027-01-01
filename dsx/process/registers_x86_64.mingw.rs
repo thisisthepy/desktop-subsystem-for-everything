@@ -40,6 +40,11 @@ pub(crate) fn goes_back(
     thread.goes_back(&registers, write)
 }
 
+/// Has the thread go on where it left the kernel's code to wait. `false` when it did not leave so.
+pub(crate) fn goes_on(thread: &mut Thread) -> bool {
+    thread.goes_on()
+}
+
 /// The parts the thread's extended state has, as the bits of XCR0.
 pub(crate) fn features(thread: &Thread) -> u64 {
     thread.features()

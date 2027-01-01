@@ -112,6 +112,40 @@ unsafe fn write_words(process: &Process, at: u64, words: [u64; LEFT_WORDS]) {
     }
 }
 
+/// The thread, whose word is at `at`, may have left only because the processor does not say how its counter goes
+/// with the host's. Or it left to wait in its processor's place: what this returns is the number of what it waits
+/// on then.
+///
+/// # Safety
+///
+/// As for [`write_words`].
+unsafe fn hears_of_clock(process: &Process, thread: &Thread, at: u64) -> Option<u64> {
+    let clock = process.pool.address(at + CLOCK_AT).cast::<AtomicU64>();
+    // SAFETY: the word is in one piece with those that the caller speaks of.
+    match unsafe { (*clock).swap(0, Ordering::Relaxed) } {
+        0 => None,
+        MISSES => {
+            thread.misses_clock();
+            None
+        }
+        waits => Some(waits - WAITS),
+    }
+}
+
+/// What the kernel's code writes there: that the clock is not known, or from this number on what the thread waits
+/// on (`HOSTED_DOOR_WAITS` in `asm/carries.h`).
+const MISSES: u64 = 1;
+const WAITS: u64 = 2;
+
+/// Gives the host back what the kernel's code took from the program without the thread leaving for it. It leaves
+/// now, for something else and maybe to wait for long: nothing that went is held by a process that does nothing.
+fn gives_back(process: &Process, channel: &Channel) -> Result<(), Failure> {
+    match process.owes_pages() {
+        true => process.applies(channel),
+        false => Ok(()),
+    }
+}
+
 /// Why a thread that left its compartment asks the kernel for something, or does not.
 pub(super) enum Next {
     /// It left its own code.
@@ -120,6 +154,10 @@ pub(super) enum Next {
     Piece(u64),
     /// The kernel's process goes on with what it was at ([`dsx_syscall::Request::Outside`]).
     Outside,
+    /// As that, but nothing is to be done before somebody rings, and the thread goes on itself when what it
+    /// waits on, an event of this process's, is rung first ([`Channel::request_near`]).
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    Waits(usize),
     /// It goes on where it is.
     RunsOn,
 }
@@ -135,8 +173,7 @@ pub(super) struct Inside {
     wanted: Option<(u64, Option<(u64, u64)>)>,
     /// The piece it reached for last and was to find there. When it does not, it asks for it.
     found: Option<u64>,
-    /// The end of the thread's registers on its kernel stack, for what call it left in.
-    #[cfg(feature = "settle-dump")]
+    /// The end of the thread's registers on its kernel stack.
     stack: u64,
 }
 
@@ -203,11 +240,21 @@ impl Inside {
         thread.open(door)?;
         *self = Self {
             door: Some((kernel[0], door.state)),
-            #[cfg(feature = "settle-dump")]
             stack: door.stack,
             ..Self::default()
         };
         Ok(host::this_thread())
+    }
+
+    /// The bytes of the kernel's memory where its code kept the program's registers for this thread: on
+    /// the thread's kernel stack, and what it wrote as it left. None without a way in.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub(super) fn keeps_registers(&self) -> Vec<u64> {
+        let Some((base, state)) = self.door else {
+            return Vec::new();
+        };
+        let registers = self.stack - door::REGISTERS_LEN;
+        vec![state - base, registers - base, self.stack - 1 - base]
     }
 
     /// Before `thread` runs. The kernel's code there hears of its touches, unless the host had no memory
@@ -264,6 +311,15 @@ impl Inside {
             Exit::Touched => {
                 spent::touched(channel, Touch::Heard);
                 spent::touched(channel, Touch::There);
+                process.applies(channel)?;
+                Ok(Next::RunsOn)
+            }
+            // The kernel's code took something of the program's memory away and goes on only once no thread of
+            // the process has it. This one is out of the compartment, so it waits for the others itself, and
+            // the kernel's process has no part in it.
+            Exit::Rings {
+                number: door::RINGS_CHANGES,
+            } => {
                 process.applies(channel)?;
                 Ok(Next::RunsOn)
             }
@@ -332,6 +388,26 @@ impl Inside {
                 self.leave(process, channel, thread, Leaves::Fault, fault)
             }
             Exit::KernelStopped => self.leave(process, channel, thread, Leaves::Stopped, (0, 0)),
+            // It wrote all of that itself.
+            Exit::Outside => {
+                gives_back(process, channel)?;
+                let (base, state) =
+                    (self.door).ok_or("a thread left the kernel's code with no way in")?;
+                // No change takes the words away meanwhile.
+                let _memory = spent::stood(|| process.still());
+                if process.pool.has_given(state - base) {
+                    spent::leaves(channel, Leaves::Itself, self.call(process, base));
+                    // SAFETY: the lock is held, and the process has the piece.
+                    if let Some(number) = unsafe { hears_of_clock(process, thread, state - base) } {
+                        // One that this process was given no event for waits as any other does.
+                        let event = usize::try_from(number).ok();
+                        if let Some(&event) = event.and_then(|it| process.rings.get(it)) {
+                            return Ok(Next::Waits(event));
+                        }
+                    }
+                }
+                Ok(Next::Outside)
+            }
             exit => Ok(Next::Left(exit)),
         }
     }
@@ -421,6 +497,7 @@ impl Inside {
             )
             .into());
         };
+        gives_back(process, channel)?;
         let at = state - base;
         // It is attached, unless a change took it away since the thread entered.
         let _memory = spent::stood(|| process.still());
@@ -433,10 +510,7 @@ impl Inside {
         // SAFETY: the kernel keeps the words and those around them for this thread, side by side in
         // one piece of its memory, which this process has while the lock is held.
         unsafe {
-            let clock = process.pool.address(at + CLOCK_AT).cast::<AtomicU64>();
-            if (*clock).swap(0, Ordering::Relaxed) != 0 {
-                thread.misses_clock();
-            }
+            hears_of_clock(process, thread, at);
             write_words(process, at, words);
             // Whoever sees that it left finds the words.
             (*process.pool.address(at).cast::<AtomicU32>()).store(OUTSIDE, Ordering::Release);

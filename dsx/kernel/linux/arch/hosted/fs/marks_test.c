@@ -28,7 +28,7 @@ void __wrap_dax_break_layout_final(struct inode *inode);
 
 static int __init marks_test(void)
 {
-	struct file *file = shmem_kernel_file_setup("hosted_marks", PAGE_SIZE, 0);
+	struct file *file = shmem_kernel_file_setup("hosted_file_marks", PAGE_SIZE, 0);
 	struct page *page = alloc_page(GFP_KERNEL);
 	struct address_space *mapping;
 	bool put, stayed = false;
@@ -36,7 +36,7 @@ static int __init marks_test(void)
 	void *entry;
 
 	if (IS_ERR(file) || !page) {
-		pr_info("hosted_marks: FAILED: there was no memory for the file\n");
+		pr_info("hosted_file_marks: FAILED: there was no memory for the file\n");
 		goto out;
 	}
 	folio = page_folio(page);
@@ -50,7 +50,7 @@ static int __init marks_test(void)
 	folio->mapping = NULL;
 	folio->index = 0;
 	xa_erase_irq(&mapping->i_pages, 0);
-	pr_info("hosted_marks: %s: the file %s, and the page that its entry is no word of %s\n",
+	pr_info("hosted_file_marks: %s: the file %s, and the page that its entry is no word of %s\n",
 		stayed ? "PASSED" : "FAILED", put ? "had the entry" : "had no entry",
 		stayed ? "stayed as it was" : "was changed as the file went");
 out:

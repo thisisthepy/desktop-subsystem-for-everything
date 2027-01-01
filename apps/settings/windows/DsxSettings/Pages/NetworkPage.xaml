@@ -1,0 +1,63 @@
+<l:InstancePage
+    x:Class="Dsx.Settings.Pages.NetworkPage"
+    ScrollViewer.CanContentScroll="False"
+    l:SmoothScroll.IsEnabled="True"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+    xmlns:l="clr-namespace:Dsx.Settings">
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+        <Grid Style="{StaticResource PageHeader}">
+            <TextBlock Text="{l:Text Page_Network}" Style="{StaticResource PageTitle}" />
+        </Grid>
+        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+            <StackPanel Style="{StaticResource PageContent}">
+                <TextBlock Text="{l:Text Ports_Title}" Style="{StaticResource SectionHeader}" Margin="1,0,0,2" />
+                <TextBlock Text="{l:Text Ports_Text}" Style="{StaticResource PageIntro}" />
+                <!-- An empty-list message is a row of the list, like the cards it stands in for. -->
+                <ui:CardControl AutomationProperties.Name="{l:Text Ports_Empty}"
+                                Visibility="{Binding HasNoPorts, Converter={StaticResource Visible}}">
+                    <ui:CardControl.Header>
+                        <TextBlock Text="{l:Text Ports_Empty}" Style="{StaticResource CardDescription}" />
+                    </ui:CardControl.Header>
+                </ui:CardControl>
+                <l:RowList ItemsSource="{Binding Ports, Mode=OneWay}">
+                    <l:RowList.ItemTemplate>
+                        <DataTemplate>
+                            <ui:CardControl Icon="{ui:SymbolIcon Globe24}">
+                                <ui:CardControl.Header>
+                                    <StackPanel>
+                                        <TextBlock l:Words.Text="{Binding Title, Mode=OneWay}" Style="{StaticResource CardTitle}" />
+                                        <TextBlock l:Words.Text="{Binding ProgramText, Mode=OneWay}" Style="{StaticResource CardDescription}" />
+                                        <TextBlock l:Words.Text="{Binding TakenText, Mode=OneWay}" Style="{StaticResource CardDescription}"
+                                                   Foreground="{DynamicResource SystemFillColorCautionBrush}" Margin="0,4,0,0"
+                                                   Visibility="{Binding IsTaken, Converter={StaticResource Visible}}" />
+                                    </StackPanel>
+                                </ui:CardControl.Header>
+                                <StackPanel Style="{StaticResource CardControls}">
+                                    <TextBlock Text="{l:Text Port_Host}" Style="{StaticResource CardDescription}"
+                                               MaxWidth="120" VerticalAlignment="Center" Margin="0,0,8,0" />
+                                    <ui:TextBox Width="76" MaxLength="5" ClearButtonEnabled="False" Text="{Binding HostPort, Mode=OneWay}"
+                                                IsEnabled="{Binding CanChange, Mode=OneWay}"
+                                                LostKeyboardFocus="OnHostPortLeft" KeyDown="OnHostPortKey"
+                                                AutomationProperties.Name="{Binding HostPortName}" />
+                                    <l:SettingSwitch Margin="16,0,0,0" IsChecked="{Binding IsOpen, Mode=OneWay}"
+                                                     IsEnabled="{Binding CanChange, Mode=OneWay}" Click="OnPortSwitched"
+                                                     AutomationProperties.Name="{Binding Title}" />
+                                </StackPanel>
+                            </ui:CardControl>
+                        </DataTemplate>
+                    </l:RowList.ItemTemplate>
+                </l:RowList>
+
+                <TextBlock Text="{l:Text Network_Title}" Style="{StaticResource SectionHeader}" />
+                <TextBlock Text="{l:Text Options_Text}" Style="{StaticResource PageIntro}" />
+                <l:OptionList Rows="{Binding NetworkOptions, Mode=OneWay}" />
+            </StackPanel>
+        </ScrollViewer>
+    </Grid>
+</l:InstancePage>

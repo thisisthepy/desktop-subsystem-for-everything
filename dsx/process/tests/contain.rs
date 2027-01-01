@@ -87,7 +87,7 @@ fn fr52_a_guest_process_in_the_container_runs_code_and_is_refused_the_users_file
         eprintln!("inside: {line}");
         if let Some(processes) = line.strip_prefix(PROCESSES) {
             let of = |pid: &str| capabilities(pid.parse().unwrap());
-            counted = processes.split_once(' ').map(|(it, its)| (of(it), of(its)));
+            counted = Some(processes.split(' ').map(of).collect::<Vec<u32>>());
             // It goes on once its input ends.
             answers = None;
         }
@@ -106,8 +106,13 @@ fn fr52_a_guest_process_in_the_container_runs_code_and_is_refused_the_users_file
     removed.unwrap();
     // The guest process has the leave for its compartment and its connections, and the one that
     // started it has more.
-    let (kernel, guest) = counted.expect("the run inside said its processes");
+    let counted = counted.expect("the run inside said its processes");
+    let [kernel, guest, asks] = counted[..] else {
+        panic!("three processes are said, not {counted:?}");
+    };
     assert_eq!(guest, 4);
+    // The connections alone.
+    assert_eq!(asks, 3);
     assert!(kernel > guest, "{kernel}");
     assert_eq!(written.unwrap(), b"new", "what was written inside");
     assert!(gone, "what was removed inside");
@@ -190,12 +195,18 @@ fn inside() {
     pool.commit(0, 3 * PAGE).unwrap();
     pool.write(text, &code).unwrap();
     let guest = Guest::start(Path::new(HOST), &pool, 0, 2, [0; 9], &Asked::default()).unwrap();
-    // The run outside looks at both, and ends this one's input then.
+    // Who asks for names for it has a token of its own.
+    let asked = finds_names(&guest);
+    let [asks] = guest.answers().runs()[..] else {
+        panic!("one program asks for names");
+    };
+    // The run outside looks at all three, and ends this one's input then.
     let (own, its) = (std::process::id(), guest.host_id());
     let mut said = std::io::stdout();
-    writeln!(said, "\n{PROCESSES}{own} {its}").unwrap();
+    writeln!(said, "\n{PROCESSES}{own} {its} {asks}").unwrap();
     said.flush().unwrap();
     std::io::stdin().read_to_end(&mut Vec::new()).unwrap();
+    drop(asked);
     let channel = guest.channel.clone();
     assert!(matches!(channel.next(), Some(Request::Start { .. })));
     assert!(guest.changes.push(Change::Map {
@@ -212,21 +223,24 @@ fn inside() {
         Some(Request::Syscall(call)) => assert_eq!(call.number, GETPID),
         other => panic!("the code's system call was expected, not {other:?}"),
     }
-    finds_names(&guest);
 }
 
-/// The process asks the host's resolver, with what little its token has: Windows itself answers for
-/// `localhost`, and asks a server for the other name, if this computer finds it now.
-fn finds_names(guest: &Guest) {
-    finds(guest, "localhost");
+/// Another run of the process's program asks the host's resolver, with what little its token has: Windows
+/// itself answers for `localhost`, and asks a server for the other name, if this computer finds it now.
+/// It runs as long as what this returns is there.
+fn finds_names(guest: &Guest) -> File {
     if std::env::var_os(NAMED).is_some() {
         finds(guest, SERVERS);
     }
+    finds(guest, "localhost")
 }
 
-fn finds(guest: &Guest, name: &str) {
+fn finds(guest: &Guest, name: &str) -> File {
     use dsx_names::wire::{self, Name, Rcode, Rdata, TYPE_A};
-    let mut pipe = File::from(guest.names(true).unwrap());
+    use std::os::windows::io::FromRawHandle;
+    let pipe = guest.answers().names(true).unwrap();
+    // SAFETY: a handle of this process's that nobody else here has.
+    let mut pipe = unsafe { File::from_raw_handle(pipe.reads as _) };
     let name = Name::from_dotted(name).unwrap();
     let query = wire::encode(&wire::query(7, &name, TYPE_A));
     let length = u16::try_from(query.len()).unwrap().to_be_bytes();
@@ -239,6 +253,7 @@ fn finds(guest: &Guest, name: &str) {
     assert_eq!(answer.rcode, Rcode::NoError, "{answer:?}");
     let address = |one: &Rdata| matches!(one, Rdata::Raw(it) if it.len() == 4);
     assert!(answer.answers.iter().any(|one| address(&one.data)));
+    pipe
 }
 
 /// Kernels that start and end at the same time change who may use the folder of their programs

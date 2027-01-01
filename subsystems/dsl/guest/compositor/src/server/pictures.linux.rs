@@ -1,6 +1,7 @@
 //! Where the pictures of windows are kept and laid over each other: by the host's renderer,
 //! which this program reaches over a stream, by the GPU itself, where the host lets the guest's
-//! own drivers have it, or by the host's window manager, where it reads the apps' own memory.
+//! own drivers have it, by this program where such a host has no GPU, or by the host's window
+//! manager, where it reads the apps' own memory.
 
 use std::collections::HashMap;
 use std::io;
@@ -10,8 +11,7 @@ use smithay::backend::allocator::{Buffer as _, Format, Fourcc, Modifier};
 use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 
-use super::link::Graphics;
-use crate::gfx::{compose_request, image_format, ComposeLayer, Composed, Rect, FORMATS, GL_RGBA};
+use crate::gfx::{image_format, ComposeLayer, Composed, Rect, FORMATS};
 
 /// Writes the rows of a picture's part where it is told.
 pub type Rows<'a> = dyn FnMut(&mut dyn FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> + 'a;
@@ -22,6 +22,9 @@ pub trait Screen {
     fn formats(&self) -> Vec<Format>;
     /// The GPU the apps draw with, when they are to be told (its device number).
     fn device(&self) -> Option<libc::dev_t>;
+    /// The number the renderer has for a window's display, where it draws beside what the host reads
+    /// itself.
+    fn numbered(&mut self, _display: u32, _own: u32) {}
     /// Makes an image for pixels of the format `drm`, or to lay others over each other in.
     fn create(&mut self, size: (u32, u32), drm: Option<u32>) -> io::Result<u32>;
     /// Whether an app's GPU buffer can be shown. What it says no to is the app's mistake, not
@@ -35,7 +38,7 @@ pub trait Screen {
     }
     /// The host says what buffers it shows.
     fn host_shows(&mut self, _formats: &[Format]) {}
-    /// The image an app's CPU buffer is, where the host reads the app's own memory; `None`
+    /// The image an app's CPU buffer is, where what draws reads the app's own memory; `None`
     /// where the buffer's pixels are copied into images.
     fn reads(&mut self, buffer: &WlBuffer) -> Option<u32>;
     /// The app destroyed a buffer.
@@ -74,89 +77,21 @@ pub trait Screen {
     }
 }
 
-/// The host's renderer.
-impl Screen for Graphics {
-    fn formats(&self) -> Vec<Format> {
-        // The guest's Vulkan driver makes the buffers as the host's images and lays nothing out
-        // itself.
-        FORMATS
-            .iter()
-            .filter_map(|format| Fourcc::try_from(*format).ok())
-            .flat_map(|code| {
-                [Modifier::Linear, Modifier::Invalid].map(|modifier| Format { code, modifier })
-            })
-            .collect()
-    }
+/// The formats of the buffers the renderer shows. The guest's Vulkan driver makes them as the host's
+/// images and lays nothing out itself.
+pub fn renderer_formats() -> Vec<Format> {
+    FORMATS
+        .iter()
+        .filter_map(|format| Fourcc::try_from(*format).ok())
+        .flat_map(|code| {
+            [Modifier::Linear, Modifier::Invalid].map(|modifier| Format { code, modifier })
+        })
+        .collect()
+}
 
-    fn device(&self) -> Option<libc::dev_t> {
-        None
-    }
-
-    fn create(&mut self, size: (u32, u32), drm: Option<u32>) -> io::Result<u32> {
-        let format = drm.and_then(image_format).unwrap_or(GL_RGBA);
-        self.renderer.create_image(size.0, size.1, format)
-    }
-
-    fn takes(&mut self, buffer: &Dmabuf) -> bool {
-        buffer.num_planes() == 1 && image_format(buffer.format().code as u32).is_some()
-    }
-
-    fn open(&mut self, image: u32, buffer: &Dmabuf) -> io::Result<()> {
-        let size = buffer.size();
-        let format = image_format(buffer.format().code as u32).unwrap_or(GL_RGBA);
-        self.renderer
-            .open_shared(image, (size.w.max(1) as u32, size.h.max(1) as u32), format)
-    }
-
-    fn reads(&mut self, _buffer: &WlBuffer) -> Option<u32> {
-        None
-    }
-
-    // The host's renderer reads nothing of the apps', so none of these is about it.
-    fn buffer_gone(&mut self, _buffer: &ObjectId) {}
-    fn lent(&mut self, _image: u32) {}
-    fn read(&mut self, _display: u32, _frame: u64) {}
-
-    fn close(&mut self, image: u32) -> io::Result<()> {
-        self.renderer.close_image(image)
-    }
-
-    fn update(&mut self, image: u32, rect: Rect, drm: u32, rows: &mut Rows) -> io::Result<()> {
-        self.renderer
-            .update_image(image, rect, drm, |put| rows(put))
-    }
-
-    fn compose(
-        &mut self,
-        target: u32,
-        layers: &[ComposeLayer],
-        changed: Rect,
-    ) -> io::Result<Composed> {
-        self.renderer
-            .compose(&compose_request(target, layers, Some(changed)))
-    }
-
-    fn size_display(&mut self, display: u32, size: (u32, u32), first: bool) -> io::Result<()> {
-        if first {
-            self.renderer.create_display(display, size)
-        } else {
-            self.renderer.size_display(display, size)
-        }
-    }
-
-    fn destroy_display(&mut self, display: u32) -> io::Result<()> {
-        self.renderer.destroy_display(display)
-    }
-
-    fn post(
-        &mut self,
-        display: u32,
-        image: u32,
-        _size: (u32, u32),
-        _changed: Option<Rect>,
-    ) -> io::Result<()> {
-        self.renderer.post(display, image)
-    }
+/// Whether `buffer` is of those.
+pub fn renderer_takes(buffer: &Dmabuf) -> bool {
+    buffer.num_planes() == 1 && image_format(buffer.format().code as u32).is_some()
 }
 
 /// The images that are open, whoever draws them.

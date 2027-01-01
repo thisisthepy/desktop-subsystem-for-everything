@@ -1,7 +1,7 @@
 //! A part of a file that a program of the host borrows.
 #![cfg(windows)]
 
-use dsx_files::lent_file::{BorrowedFile, LentFile};
+use dsx_files::lent_file::{BorrowedFile, LentFile, MappedFile};
 use std::fs::File;
 use std::os::windows::io::{AsHandle, FromRawHandle, OwnedHandle};
 use windows_sys::Win32::System::Threading::{GetCurrentProcessId, OpenProcess, PROCESS_DUP_HANDLE};
@@ -79,6 +79,31 @@ fn x_nfr7_a_borrower_reads_the_part_that_was_lent_and_no_more() {
     // SAFETY: the room lives longer than the loan.
     unsafe { borrowed.begin(0, 0, room.0.as_mut_ptr(), PAGES * PAGE) }.unwrap();
     drop(borrowed);
+    drop(file);
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn lfr8_a_borrower_has_the_part_as_memory_and_no_copy_of_it() {
+    let path = std::env::temp_dir().join(format!("dsx-mapped-file-{}", std::process::id()));
+    // More than one of the places a view may begin at.
+    let bytes: Vec<u8> = (0..200_077usize).map(|at| (at / 3) as u8).collect();
+    std::fs::write(&path, &bytes).unwrap();
+    let file = File::options().read(true).write(true).open(&path).unwrap();
+    for (from, len) in [(0, bytes.len()), (70_001, 100_000), (150_000, 50_077)] {
+        let (lent, own) =
+            LentFile::new(&file, 0x7f00_0000_1000, from as u64, len as u64, false).unwrap();
+        let mapped = MappedFile::new(&lent, this_process().as_handle()).unwrap();
+        // The borrower has it, whatever the lender does.
+        drop(own);
+        assert_eq!(mapped.len(), len as u64);
+        // SAFETY: as many bytes, which nobody writes meanwhile.
+        let there = unsafe { std::slice::from_raw_parts(mapped.as_ptr(), len) };
+        assert!(there == &bytes[from..from + len], "{from} {len}");
+    }
+    // More than the file has.
+    let (lent, _own) = LentFile::new(&file, 0x7f00_0000_1000, 0, 1 << 20, false).unwrap();
+    assert!(MappedFile::new(&lent, this_process().as_handle()).is_err());
     drop(file);
     std::fs::remove_file(&path).unwrap();
 }

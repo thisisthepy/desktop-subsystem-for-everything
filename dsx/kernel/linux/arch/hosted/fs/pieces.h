@@ -19,9 +19,11 @@ struct pieces {
 	struct mutex showing;
 	/* What the kernel's log calls the file. */
 	const char *name;
-	/* What the file holds comes to the host's disk a piece at a time, once it is asked for. */
+	/* The kernel can take a piece away again that nobody uses. */
+	bool go;
+	/* What the file holds comes to the host's disk a piece at a time, once it is asked for. Its pieces can go. */
 	bool come;
-	/* Its number among those that come, and the day of the marks of what was used (file_used). */
+	/* Its number among those that can go, and the day of the marks of what was used (file_used). */
 	u32 id;
 	u32 day;
 	/* The host was told of a use, and not that a program ended since. */
@@ -45,8 +47,10 @@ long pieces_access(struct pieces *pieces, pgoff_t page, void **address, unsigned
 int pieces_ready(struct pieces *pieces, u64 at, u64 length);
 
 /*
- * What the file holds comes a piece at a time from now on. An error when there is no memory for that.
+ * Pieces of the file that nobody uses can go from now on, and with pieces_come() what it holds also comes a piece at a
+ * time. Before anything of it is shown. An error when there is no memory for that.
  */
+int pieces_go_again(struct pieces *pieces);
 int pieces_come(struct pieces *pieces);
 
 /*

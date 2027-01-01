@@ -32,6 +32,8 @@ struct hosted_free {
 	unsigned long held;
 	unsigned long told;
 	unsigned long in_memory;
+	/* Of those held, how many the processors keep on lists of their own. */
+	unsigned long kept;
 };
 void hosted_free_count(struct hosted_free *free);
 
@@ -50,6 +52,10 @@ static inline void hosted_resident_say(void)
  */
 void hosted_stacks_give_back(bool again);
 unsigned long hosted_stacks_given(void);
+/* How many pages of threads' kernel stacks the host has in memory now. It is asked for each thread. */
+unsigned long hosted_stacks_there(void);
+/* How many pages the next hosted_stacks_give_back() gives of threads that slept for the first time since. */
+unsigned long hosted_stacks_new(void);
 /* How long the last walk over the threads took, and the longest call to the host for one of them. */
 unsigned long hosted_stacks_us(void);
 unsigned long hosted_stacks_longest_ns(void);
@@ -65,8 +71,20 @@ unsigned long hosted_away_closed(void);
 void hosted_small_give_back(unsigned int order);
 /* Has a pass over the small blocks follow, as nobody looks at the guest (mm/small.c). */
 void hosted_small_let_go(void);
-/* As that, at once: the kernel dropped pages because the host's memory is short (mm/shortage.c). */
-void hosted_small_shortage(void);
+/*
+ * As that, at once, as the host's memory is short: the kernel dropped `dropped` pages (mm/shortage.c). Nothing
+ * follows when it is less than `worth` pages with all else that a pass would give back.
+ */
+void hosted_small_shortage(unsigned long dropped, unsigned long worth);
+/* The least that is worth taking as the host's memory is short, in pages (mm/shortage.c). */
+#ifdef CONFIG_PAGE_REPORTING
+unsigned long hosted_shortage_worth(void);
+#else
+static inline unsigned long hosted_shortage_worth(void)
+{
+	return ULONG_MAX;
+}
+#endif
 #ifdef CONFIG_PAGE_REPORTING
 /* An address space is about to let go of its pages, and is gone. */
 void hosted_small_ending(struct mm_struct *mm);
@@ -106,8 +124,18 @@ static inline bool hosted_report_now(void)
 }
 #endif
 
+/* For the test of mm/report.c: whether there ever were two rounds of reports at once. */
+bool hosted_report_test_two(void);
+
 /* For the test of mm/shortage.c: what the host's word asked for is done when this returns. */
 void hosted_shortage_test_wait(void);
+/* For the same: how many shortages had a pass over the small blocks follow, and how many had none (mm/small.c). */
+void hosted_small_test_shortages(unsigned long *passes, unsigned long *left);
+/*
+ * Looks at every page that a program has mapped, and says in the log which entry of a table names a page that its own
+ * record says is not mapped there (mm/shortage_look.c, CONFIG_HOSTED_TEST_SHORTAGE). `when` is a few words for the log.
+ */
+void hosted_shortage_look(const char *when);
 /* For the test of mm/let_go.c: whether files go too. Returns whether they did before. */
 bool hosted_let_go_test_files(bool now);
 /* As that, for names and inodes alone. */

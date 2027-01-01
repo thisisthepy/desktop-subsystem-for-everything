@@ -4,7 +4,7 @@
 //! Two more host threads wait for the kernel's word while every guest thread may be busy
 //! with its code: one sleeps on the process's line of stops, since only this process can take
 //! a thread out of its compartment, and one on the process's control channel, to start the
-//! threads the kernel asks for, and those that answer names.
+//! threads the kernel asks for.
 
 #[path = "inside.rs"]
 mod inside;
@@ -19,21 +19,24 @@ use crate::priority::Ahead;
 use crate::registers;
 use crate::socket::for_kernel;
 use crate::Start;
-use crate::{held, names, proxy, stack};
+use crate::{held, names, stack};
 use dsx_base::{heap, wiped_heap};
 use dsx_kernel::spaces::WORD_LOAD;
 use dsx_memory::file::Held;
 use dsx_memory::{AddressSpace, Change, Changes, Pool, VIEW};
 use dsx_syscall::channel::no_way;
+use dsx_syscall::channel::Back;
 use dsx_syscall::stop as stops;
-use dsx_syscall::{Channel, Compartment, Exit, Reply, Request, Stops, Thread};
+use dsx_syscall::{Channel, Compartment, Exit, Reply, Request, Stops, Thread, ALL_WENT};
 use inside::{Inside, Next};
 use spent::{clock, Applying, Asked, Passed, Spent, Timed};
+use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::io::BufRead;
 use std::os::windows::io::{AsHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// A host thread runs a guest thread's code in the compartment and waits; what it needs of
@@ -55,9 +58,18 @@ const ENDED: i32 = 1;
 /// goes on for as long as it takes.
 const LONG: Duration = Duration::from_secs(30);
 
+/// How long nobody ran the process's code when it gives up a compartment with many processors that nobody uses,
+/// while some of its threads go on working. What a user sees move or hears has a thread run more often.
+const STILL: Duration = Duration::from_millis(100);
+
 /// The whole life of a guest process's host process, from the line the kernel's process
 /// started it with to the status it ends with.
+///
+/// Or that of who answers names for one ([`crate::answers`]), which has nothing of what follows here.
 pub fn main(input: impl BufRead) -> i32 {
+    if std::env::args_os().nth(1).as_deref() == Some(OsStr::new(crate::answers::ANSWERS)) {
+        return crate::answers::run(input);
+    }
     let now = Instant::now();
     // Keeps the initializer in the program: nothing else names it.
     std::hint::black_box(&CRT_STARTS);
@@ -310,6 +322,11 @@ struct Process {
     empties: bool,
     /// The stacks of the threads that stay when the program is another one, but for the program's own.
     stay: Mutex<Vec<stack::Whose>>,
+    /// Its threads that the kernel began after the first, until they ended, where another program may come.
+    began: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    /// The process's own first thread, and whether it ended as a thread of the guest's.
+    first: std::thread::ThreadId,
+    first_over: (Mutex<bool>, Condvar),
     /// The way of its threads out of the kernel's work, once it is to end.
     leaving: Leaving,
 }
@@ -579,6 +596,46 @@ impl Process {
         (self.queue.read().unwrap_or_else(|held| held.into_inner())).behind()
     }
 
+    /// Whether pages of the process's own that the program has no more are yet to go back to the host.
+    fn owes_pages(&self) -> bool {
+        !(self.queue.read().unwrap_or_else(|held| held.into_inner())).drops_applied()
+    }
+
+    /// Waits until every other thread that the kernel began is over, each of which it told to end: what
+    /// they had on their stacks and in their places is gone then, or can be wiped. Whether there were any.
+    fn alone(&self) -> bool {
+        let me = std::thread::current().id();
+        let first = me == self.first;
+        if !first {
+            let (over, told) = &self.first_over;
+            let mut over = over.lock().unwrap_or_else(|held| held.into_inner());
+            while !*over {
+                over = told.wait(over).unwrap_or_else(|held| held.into_inner());
+            }
+        }
+        let mut began = self.began.lock().unwrap_or_else(|held| held.into_inner());
+        let (mine, others): (Vec<_>, Vec<_>) =
+            (began.drain(..)).partition(|it| it.thread().id() == me);
+        *began = mine;
+        drop(began);
+        let any = !first || !others.is_empty();
+        for other in others {
+            // One that panicked is over too.
+            let _ = other.join();
+        }
+        any
+    }
+
+    /// The process's own first thread ended as one of the guest's, and stays for as long as the process.
+    fn first_ends(&self) -> std::io::Result<()> {
+        // Before it is said: whoever waits for that wipes its stack.
+        self.stays()?;
+        let (over, told) = &self.first_over;
+        *over.lock().unwrap_or_else(|held| held.into_inner()) = true;
+        told.notify_all();
+        Ok(())
+    }
+
     /// The calling thread stays for the next child's program ([`Process::empty`]).
     fn stays(&self) -> std::io::Result<()> {
         if self.empties {
@@ -588,37 +645,70 @@ impl Process {
         Ok(())
     }
 
-    /// Lets go of all that was the program's, whose only thread this was, but for what this thread's
+    /// Lets go of all that was the program's, whose last thread this was, but for what this thread's
     /// stack still has: its registers, its address space with its own memory in it, every piece of the
-    /// kernel's memory and the page tables. The kernel is done with the program and queues nothing more.
+    /// kernel's memory that may have something of the program's, those that hold a byte of `kept` too,
+    /// and the page tables. The kernel is done with the program and queues nothing more.
+    ///
+    /// Returns how many of the pieces that the kernel knows of went, which are named in the channel
+    /// ([`Request::Emptied`]).
     #[inline(never)]
-    fn empty(&self, thread: &mut Thread<'_>, channel: &Channel) -> Result<(), Failure> {
+    fn empty(
+        &self,
+        thread: &mut Thread<'_>,
+        channel: &Channel,
+        kept: &[u64],
+    ) -> Result<u64, Failure> {
         if !self.empties {
             return Err("the kernel asked a process to empty itself that is one program's".into());
         }
+        let others = self.alone();
         let _awake = self.compartment.awake()?;
         thread.begin_anew(registers::START, registers::START)?;
+        if others {
+            thread.blanks_others()?;
+        }
         let mut memory = self.memory.first();
         let none = Arc::new(Changes::none());
         self.next_queue(&none);
         let old = std::mem::replace(&mut memory.1, none);
+        let mut went = Vec::new();
         for change in old.take() {
             // What the kernel's code attached goes with all the rest.
             memory.0.note_left(&*self.compartment, &change);
-            // It was made for this process, which never came to take it.
-            if let Change::Give { handle, .. } = change {
-                // SAFETY: the kernel's process made the handle for this process alone, and only the
-                // change names it.
-                drop(unsafe { OwnedHandle::from_raw_handle(handle as _) });
+            match change {
+                // It was made for this process, which never came to take it.
+                Change::Give { at, handle, .. } => {
+                    // SAFETY: the kernel's process made the handle for this process alone, and only the
+                    // change names it.
+                    drop(unsafe { OwnedHandle::from_raw_handle(handle as _) });
+                    went.push(at);
+                }
+                // Another may have been given in its place, which is named then.
+                Change::Take { at } => went.push(at),
+                _ => {}
             }
         }
         // It lies in one of the pieces that go.
         drop(old);
-        memory.0.empty(&*self.compartment)?;
+        let gone = memory
+            .0
+            .empty(&*self.compartment, &[kept, &went].concat())?;
+        went.extend(gone);
+        went.sort_unstable();
+        went.dedup();
         self.refused.store(false, Ordering::Release);
         self.compartment.shed()?;
         channel.forget();
-        Ok(())
+        let numbers: Option<Vec<u32>> = (went.iter())
+            .map(|&at| u32::try_from(at / VIEW).ok())
+            .collect();
+        let named = numbers.map_or(ALL_WENT, |numbers| channel.leave_pieces(&numbers));
+        if named == ALL_WENT {
+            // More than can be named: none stays then.
+            memory.0.lets_go_of_all(&*self.compartment)?;
+        }
+        Ok(named)
     }
 
     /// Overwrites what the stacks of the threads that stay still have of calls that are over, and gives
@@ -633,6 +723,12 @@ impl Process {
 
     /// The queue of the next program is `changes`, for which the lock is held.
     fn next_queue(&self, changes: &Arc<Changes>) {
+        // The kernel's code has no way to the page tables on ARM64 yet.
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: the only thread there is is this one, and the queue stays until the next one is given here.
+        unsafe {
+            self.compartment.count_visits(changes.visits())
+        };
         *(self.queue.write()).unwrap_or_else(|held| held.into_inner()) = changes.clone();
     }
 
@@ -807,6 +903,9 @@ fn run(
         // The piece that holds the queue is the first one the process has; the queue gives it
         // the others.
         pool.give(start.changes_at - start.changes_at % VIEW, start.pool)?;
+        // The pool has all addresses of the kernel's memory for as long as the process lives, and a piece
+        // that goes leaves its own reserved.
+        compartment.shares_kernel(pool.address(0));
         Arc::new(pool)
     };
     let pool_took = step.elapsed();
@@ -843,8 +942,12 @@ fn run(
         spent: Mutex::default(),
         empties,
         stay: Mutex::default(),
+        began: Mutex::default(),
+        first: std::thread::current().id(),
+        first_over: Default::default(),
         leaving: Leaving::default(),
     });
+    process.next_queue(&process.memory.first().1);
     // It sleeps on the line of stops, since only this process can take a thread out of its
     // compartment, and lets go of memory the kernel is done with while every guest thread waits:
     // the host has a piece of the pool back only when no process has it any more. The thread
@@ -908,6 +1011,9 @@ fn run(
     // it. Until then the first thread is a thread like the others, and may end before them;
     // this thread then waits for the end.
     ends(&process, thread(&process, channel, Some(steps)));
+    if let Err(error) = process.first_ends() {
+        process.fails(error.into())
+    }
     loop {
         std::thread::park();
     }
@@ -937,16 +1043,6 @@ fn control_loop(starts: &Arc<Process>, control: &Channel) -> ! {
                 passed.tell(control);
                 control.request(Request::Applied);
             }),
-            Some(Reply::Names(asked)) => {
-                // SAFETY: the kernel's process gave this process the handle, for this alone.
-                names::answer(unsafe { names::open(asked.pipe) }, asked.datagrams);
-                Ok(())
-            }
-            Some(Reply::Proxy(pipe)) => {
-                // SAFETY: as above.
-                proxy::answer(unsafe { names::open(pipe) }, proxy::Hand);
-                Ok(())
-            }
             Some(Reply::Socket(kind)) => {
                 // The kernel's process has the handle with that.
                 let made = for_kernel(kind);
@@ -1016,10 +1112,19 @@ fn spawn(process: &Arc<Process>, handles: [usize; 3]) -> Result<(), Failure> {
     let channel = unsafe { Channel::open(handles, Channel::SPIN)? };
     // SAFETY: as for the first thread's: the handle stays open for as long as the process is there.
     unsafe { channel.rings(process.bell) };
-    let process = process.clone();
-    std::thread::Builder::new()
+    let own = process.clone();
+    let began = std::thread::Builder::new()
         .stack_size(HOST_STACK)
-        .spawn(move || ends(&process, thread(&process, channel, None)))?;
+        .spawn(move || ends(&own, thread(&own, channel, None)))?;
+    if process.empties {
+        let mut all = process
+            .began
+            .lock()
+            .unwrap_or_else(|held| held.into_inner());
+        // The host keeps something of one that ended for as long as this does.
+        all.retain(|one| !one.is_finished());
+        all.push(began);
+    }
     Ok(())
 }
 
@@ -1027,8 +1132,11 @@ fn spawn(process: &Arc<Process>, handles: [usize; 3]) -> Result<(), Failure> {
 enum Over {
     /// The thread ends, and with a status the whole process.
     Thread(Option<i32>),
-    /// The program ended, and the process waits for the next child's ([`Reply::Empty`]).
-    Program,
+    /// The thread ends, and the host's thread is to be the process's next one ([`Reply::Again`]).
+    Next,
+    /// The program ended, and the process waits for the next child's ([`Reply::Empty`]). The kernel has
+    /// kept the thread's registers at these bytes of its memory.
+    Program(Vec<u64>),
 }
 
 /// What a thread has through every program it runs.
@@ -1043,6 +1151,8 @@ struct Life<'a> {
     seated: Duration,
     running: Option<Thread<'a>>,
     spent: Spent,
+    /// It is there for a thread that the kernel may never begin, until it has its first answer.
+    waits: bool,
 }
 
 /// One guest thread, from its first request to its end. `Some` is the status the whole
@@ -1051,48 +1161,88 @@ struct Life<'a> {
 /// The thread says where it is before it is put on a processor: the kernel waits for that word,
 /// and the processor (and the compartment's partition, for the first thread) is made while the
 /// kernel goes on. `steps` is what the first thread's start took before.
+///
+/// Once the thread ended, the host's may be the next of the process's ([`Reply::Again`]), in a place of its own
+/// and with a new thread's registers.
 fn thread(
     process: &Process,
     channel: Channel,
-    steps: Option<Steps>,
+    mut steps: Option<Steps>,
 ) -> Result<Option<i32>, Failure> {
+    // Any but the first may be made before the kernel has a use for it.
+    let mut waits = steps.is_none();
+    loop {
+        match one(process, &channel, steps.take(), waits)? {
+            Over::Thread(status) => return Ok(status),
+            Over::Next => {
+                channel.forget();
+                waits = true;
+            }
+            Over::Program(_) => unreachable!("a thread goes on with the next program itself"),
+        }
+    }
+}
+
+/// One thread of the guest's, as [`thread`] says. It never ends with [`Over::Program`].
+fn one(
+    process: &Process,
+    channel: &Channel,
+    steps: Option<Steps>,
+    waits: bool,
+) -> Result<Over, Failure> {
     let compartment: &Compartment = &process.compartment;
     let step = Instant::now();
     let seat = compartment.seat()?;
     let seated = step.elapsed();
-    let mut request = Request::Start {
-        place: seat.place() as u32,
-    };
+    let mut first = First::Start(seat.place() as u32);
     let mut life = Life {
         process,
-        channel: &channel,
+        channel,
         place: process.seat(seat.place())?,
         seat: Some(seat),
         steps,
         seated,
         running: None,
         spent: Spent::new(),
+        waits,
     };
     loop {
-        match program(&mut life, request)? {
-            Over::Thread(status) => return Ok(status),
-            Over::Program => {
+        match program(&mut life, first)? {
+            Over::Program(kept) => {
                 let Some(thread) = life.running.as_mut() else {
                     return Err("the kernel asked a thread to empty itself that ran nothing".into());
                 };
-                process.empty(thread, &channel)?;
+                let went = process.empty(thread, channel, &kept)?;
                 // Last: what ran until here is in no call that is still to return.
+                stack::clear_ahead();
                 process.wipe()?;
-                request = Request::Emptied;
+                first = First::Emptied { went };
             }
+            over => return Ok(over),
         }
     }
 }
 
-/// Has the thread say `request` and then do what the kernel says, until its program is over. Nothing of
-/// the program is on the stack of whoever calls this.
+/// What a thread says before its program runs.
+#[derive(Clone, Copy)]
+enum First {
+    /// [`Request::Start`], with its place.
+    Start(u32),
+    /// [`Request::Emptied`].
+    Emptied { went: u64 },
+}
+
+/// Has the thread say `first` and then do what the kernel says, until its program is over. Nothing of
+/// the program is on the stack of whoever calls this: a request, which has the program's registers, would be
+/// in the caller's place if it were given as one.
 #[inline(never)]
-fn program(life: &mut Life<'_>, mut request: Request) -> Result<Over, Failure> {
+fn program(life: &mut Life<'_>, first: First) -> Result<Over, Failure> {
+    let mut request = match first {
+        First::Start(place) => Request::Start { place },
+        First::Emptied { went } => Request::Emptied { went },
+    };
+    // Nothing is attached and nothing of the process's own is there, until the kernel says what comes next.
+    let mut is_empty = matches!(first, First::Emptied { .. });
     let Life {
         process,
         channel,
@@ -1102,9 +1252,11 @@ fn program(life: &mut Life<'_>, mut request: Request) -> Result<Over, Failure> {
         seated,
         running,
         spent,
+        waits,
     } = life;
     let (process, channel): (&Process, &Channel) = (process, channel);
     let compartment: &Compartment = &process.compartment;
+    let (waits, withdrew) = (Cell::new(std::mem::take(waits)), Cell::new(false));
 
     // The last thread that began to wait finds that the others wait for as long already. A wait
     // may end a little early, so this does not ask for all of it.
@@ -1115,25 +1267,65 @@ fn program(life: &mut Life<'_>, mut request: Request) -> Result<Over, Failure> {
                 heap::give_back();
                 process.rest_files(|| compartment.rests() && !channel.answered());
             }
-            Ok(false) => {}
+            // Others work, on fewer processors than there were at once some time.
+            Ok(false) => {
+                if let Err(error) = compartment.rest_with_many(LONG * 9 / 10, STILL) {
+                    eprintln!("the guest process keeps processors it does not use: {error}");
+                }
+            }
             // It is as it was: the process only keeps more than it has to.
             Err(error) => eprintln!("the guest process cannot rest: {error}"),
         }
         // Each thread that waits this long comes here once, also when others of the process work.
         stack::give_back();
+        // Nobody began a thread for as long. It costs the host a stack and a thread, and the next is made anew.
+        if waits.get() {
+            withdrew.set(channel.withdraws());
+        }
     };
     let mut inside = Inside::default();
+    // What the thread waits on in its processor's place, for the request it is about to say.
+    let mut near = None;
     loop {
         // The kernel's process is gone: there is nothing this process can do alone.
         let kind = Asked::of(&request);
         let for_piece = matches!(request, Request::Piece { .. });
         let asked = clock();
-        let reply = channel.request_or_after(request, LONG, &rest);
+        let reply = match near.take() {
+            None => channel.request_or_after(request, LONG, &rest),
+            Some(event) => match channel.request_near(request, (LONG, &rest), event) {
+                Ok(reply) => reply,
+                // The kernel's memory has all of what it was at until it runs, whoever ends it.
+                Err(Back) if !process.leaving.enters(&place.within) => {
+                    channel.request_or_after(Request::Outside, LONG, &rest)
+                }
+                Err(Back) => {
+                    if !running.as_mut().is_some_and(registers::goes_on) {
+                        return Err("a thread cannot go on where it left to wait".into());
+                    }
+                    // What others changed meanwhile comes first, as behind any answer.
+                    Some(Reply::Resume)
+                }
+            },
+        };
         spent.waited(kind, asked);
         spent::cycled(channel, spent::On::Waiting);
         let Some(reply) = reply else {
-            return Ok(Over::Thread(Some(FAILED)));
+            return Ok(Over::Thread((!withdrew.get()).then_some(FAILED)));
         };
+        waits.set(false);
+        // One that ends before it ran needs no processor for that.
+        match reply {
+            Reply::End => {
+                process.ended(spent);
+                return Ok(Over::Thread(None));
+            }
+            Reply::Again => {
+                process.ended(spent);
+                return Ok(Over::Next);
+            }
+            _ => {}
+        }
         if let Some(seat) = seat.take() {
             let step = Instant::now();
             *running = Some(seat.thread(registers::START, registers::START)?);
@@ -1147,10 +1339,6 @@ fn program(life: &mut Life<'_>, mut request: Request) -> Result<Over, Failure> {
         // No code runs after these. The kernel closes the address space of a process that ends
         // before its threads, so there may be no queue of changes to read any more.
         match reply {
-            Reply::End => {
-                process.ended(spent);
-                return Ok(Over::Thread(None));
-            }
             Reply::Exit(status) => {
                 process.ended(spent);
                 process.say();
@@ -1158,7 +1346,7 @@ fn program(life: &mut Life<'_>, mut request: Request) -> Result<Over, Failure> {
             }
             Reply::Empty => {
                 place.over();
-                return Ok(Over::Program);
+                return Ok(Over::Program(inside.keeps_registers()));
             }
             _ => {}
         }
@@ -1201,6 +1389,33 @@ fn program(life: &mut Life<'_>, mut request: Request) -> Result<Over, Failure> {
             Reply::WantFrame => {
                 request = Request::Frame(registers::frame(thread)?);
                 continue;
+            }
+            Reply::Begin {
+                stack,
+                door,
+                enter,
+                state,
+                frame,
+            } => {
+                let door = dsx_syscall::door::Door {
+                    stack,
+                    state: door,
+                    enter,
+                };
+                let entered = inside.enter(thread, &process.kernel, door, compartment)?;
+                if let Some(why) = no_way::says(entered) {
+                    return Err(format!("a thread has no way into the kernel: {why}").into());
+                }
+                let at = door.state - process.kernel[0];
+                place.door.store(at, Ordering::Release);
+                if state != 0 {
+                    let _awake = compartment.awake()?;
+                    let area = channel.state_left(state).ok_or("its state was not left")?;
+                    if !thread.set_extended(&area)? {
+                        return Err("a thread did not take its maker's extended state".into());
+                    }
+                }
+                registers::set_frame(thread, &frame)?;
             }
             Reply::SetFrame(frame) => {
                 if !inside.goes_back(process, thread, &frame) {
@@ -1257,11 +1472,15 @@ fn program(life: &mut Life<'_>, mut request: Request) -> Result<Over, Failure> {
                 thread.begin(registers::START, registers::START)?;
                 let mut memory = process.memory.first();
                 let (space, changes) = &mut *memory;
-                space.clear_with(compartment, changes)?;
+                if !std::mem::take(&mut is_empty) {
+                    space.clear_with(compartment, changes)?;
+                }
                 if piece != 0 {
                     let at = changes_at - changes_at % VIEW;
-                    // SAFETY: the kernel's process made the handle for this process alone, which has
-                    // nothing of the kernel's memory since it emptied itself.
+                    // One that the kernel freed while the process waited.
+                    space.lets_go(compartment, at)?;
+                    // SAFETY: the kernel's process made the handle for this process alone, which attached
+                    // nothing from there.
                     unsafe { process.pool.give(at, piece as usize)? };
                 }
                 // The old queue's pages are the kernel's again once this is answered.
@@ -1303,8 +1522,6 @@ fn program(life: &mut Life<'_>, mut request: Request) -> Result<Over, Failure> {
             }
             // Threads start through the control channel, never through a thread's own.
             Reply::Spawn(_) => return Err("the kernel asked a thread to start another".into()),
-            Reply::Names(_) => return Err("the kernel asked a thread for names".into()),
-            Reply::Proxy(_) => return Err("the kernel asked a thread for a way".into()),
             Reply::Files(_) => return Err("the kernel asked a thread what it holds".into()),
             Reply::LetGo(_) => return Err("the kernel asked a thread to let go of files".into()),
             // The state goes through the channel: the process may not have that part of the pool.
@@ -1316,7 +1533,7 @@ fn program(life: &mut Life<'_>, mut request: Request) -> Result<Over, Failure> {
             Reply::Pass(_) | Reply::Host(_) | Reply::Wait { .. } | Reply::Narrow { .. } => {
                 return Err("the kernel asked a compartment's thread to pass a call".into())
             }
-            Reply::End | Reply::Exit(_) | Reply::Empty => {
+            Reply::End | Reply::Again | Reply::Exit(_) | Reply::Empty => {
                 unreachable!("a program that ends does so above")
             }
         }
@@ -1345,6 +1562,10 @@ fn program(life: &mut Life<'_>, mut request: Request) -> Result<Over, Failure> {
                 Next::Left(exit) => break process.told(registers::request(thread, exit)?),
                 Next::Piece(from) => break Request::Piece { from },
                 Next::Outside => break Request::Outside,
+                Next::Waits(event) => {
+                    near = Some(event);
+                    break Request::Outside;
+                }
             };
         };
         if !matches!(asked, Request::Piece { .. }) {

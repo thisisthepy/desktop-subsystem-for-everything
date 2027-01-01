@@ -12,6 +12,8 @@ name = "dsl-init"
 path = "src/main.rs"
 
 [dependencies]
+# What the service on the host is told, and the names of what it shows the guest.
+dsl-base-protocol = { path = "../../protocol/base" }
 # The units and threads that join each distribution with the host.
 dsl-integration = { path = "../integration" }
 # The programs of a Windows host that the distributions run.
@@ -19,10 +21,10 @@ dsl-run = { path = "../run" }
 dsl-run-protocol = { path = "../../protocol/run" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-# Tells DSL's service on the host which distributions are up.
-dsl-base-protocol = { path = "../../protocol/base" }
 # The names of the devices that join a distribution with the host.
 dsl-integration-protocol = { path = "../../protocol/integration" }
+# A number for a name that is too long for a disk.
+dsx-base = { path = "../../../../dsx/base" }
 # The headers of the tarball that a distribution is exported to.
 dsx-files = { path = "../../../../dsx/files" }
 # Shells for the host's terminal, and what is said of them.

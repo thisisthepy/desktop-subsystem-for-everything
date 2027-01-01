@@ -2,7 +2,7 @@
 //! Windows and Unix sockets elsewhere. A state has places of its own, so a test's service and
 //! the user's are apart, and every program of DSL's finds the service by the state's folder.
 //!
-//! What the guest's kernel connects to is apart from the rest ([`link`] and [`place`]): on Linux
+//! What the guests' kernels connect to is apart from the rest ([`link`] and [`place`]): on Linux
 //! and macOS those sockets are in a folder of their own, the only one its container is let into.
 
 use std::io;
@@ -33,6 +33,11 @@ pub fn place(state: &Path, name: &str) -> String {
 /// knows it as `/dev/host-<name>`.
 pub fn link(state: &Path, name: &str) -> String {
     host::link(&whole(state), name)
+}
+
+/// [`link`] for one kernel alone: the one that has `number` in this service.
+pub fn link_of(state: &Path, number: u64, name: &str) -> String {
+    link(state, &format!("{number}-{name}"))
 }
 
 /// Who connects to a place.
@@ -80,6 +85,7 @@ mod tests {
         assert_ne!(place(one, SERVICE), place(Path::new("two"), SERVICE));
         assert_ne!(place(one, SERVICE), place(one, TOLD));
         assert_ne!(place(one, SERVICE), link(one, SERVICE));
+        assert_ne!(link_of(one, 1, SERVICE), link_of(one, 2, SERVICE));
         if cfg!(unix) {
             // The container is let into the folder of the one, where the other is not.
             let folder = |place: &str| Path::new(place).parent().map(Path::to_owned);

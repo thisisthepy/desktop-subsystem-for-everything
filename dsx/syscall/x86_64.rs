@@ -270,6 +270,9 @@ pub fn takes_away(before: u64, now: u64) -> bool {
     moved || before & !now & WRITABLE != 0 || now & !before & NO_EXECUTE != 0
 }
 
+/// What a thread's CR4 is, where no kernel is in its compartment: PAE, OSFXSR, OSXMMEXCPT, OSXSAVE.
+pub(crate) const CR4: u64 = 0x4_0620;
+
 /// The registers a thread starts with so that it runs 64-bit code in ring 3 at `entry` with its
 /// stack at `stack`. With `syscall_enabled`, `syscall` goes to the system call target; without
 /// it the instruction is undefined and raises the invalid opcode exception. `features` names
@@ -289,8 +292,7 @@ pub fn user_start(
         // PE, MP, ET, NE, WP, PG
         (Reg::Cr0, Value::Word(0x8001_0033)),
         (Reg::Cr3, Value::Word(TOP_TABLE)),
-        // PAE, OSFXSR, OSXMMEXCPT, OSXSAVE
-        (Reg::Cr4, Value::Word(0x4_0620)),
+        (Reg::Cr4, Value::Word(CR4)),
         (Reg::Xcr0, Value::Word(features)),
         (Reg::Efer, Value::Word(efer)),
         // `syscall` loads ring 0's code selector from bits 32 to 47; `sysretq` loads user
@@ -355,6 +357,8 @@ impl crate::tables::Format for X64 {
 pub(crate) enum Left {
     Halted {
         at: u64,
+        /// Whether the code was in ring 0.
+        ring0: bool,
     },
     Exception {
         vector: u8,
@@ -370,6 +374,8 @@ pub(crate) enum Left {
     Memory {
         at: u64,
         reason: i32,
+        /// Whether the code was in ring 0.
+        ring0: bool,
     },
     Stopped {
         at: u64,

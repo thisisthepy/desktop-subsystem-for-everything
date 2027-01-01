@@ -1,7 +1,7 @@
 //! A channel's shared memory and its two wake-ups on macOS: a shared memory object that both
 //! processes map, with a word at its end for each side that can sleep.
 
-use super::{Side, Slot};
+use super::{Side, Slot, Woken};
 use crate::shared::{self, Mapping};
 use std::io::Result;
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
@@ -166,6 +166,15 @@ impl Shared {
     pub(crate) fn hand_over(&self, side: Side, most: Option<Duration>) -> bool {
         self.wake(side.other());
         self.sleep(side, most)
+    }
+
+    /// As [`Shared::sleep`]. No thread of the guest's carries a processor of the kernel's on this host, so
+    /// nobody has anything beside its own word to sleep on.
+    pub(crate) fn sleep_beside(&self, side: Side, _beside: usize, most: Option<Duration>) -> Woken {
+        match self.sleep(side, most) {
+            true => Woken::Itself,
+            false => Woken::Late,
+        }
     }
 
     /// Sleeps until `side` is woken, or for `most` if that is shorter. Returns whether it was

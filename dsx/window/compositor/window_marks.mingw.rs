@@ -10,7 +10,7 @@
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, RECT, WAIT_OBJECT_0};
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
@@ -20,10 +20,11 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, GetPropW, RegisterWindowMessageW, SendMessageTimeoutW, SetPropW,
-    SMTO_ABORTIFHUNG,
+    FindWindowExW, GetPropW, GetWindowRect, IsIconic, IsWindowVisible, RegisterWindowMessageW,
+    SendMessageTimeoutW, SetPropW, SMTO_ABORTIFHUNG,
 };
 
+use crate::widget_windows::ScreenRect;
 use crate::window_names::WindowNames;
 
 fn wide(text: &str) -> Vec<u16> {
@@ -224,6 +225,19 @@ pub fn task_window_of(names: &WindowNames, task_id: i32) -> Option<isize> {
         .into_iter()
         .find(|(_, task)| *task == task_id)
         .map(|(hwnd, _)| hwnd)
+}
+
+/// Where the window of task `task_id` is on the desktop, while the user can see it.
+pub fn seen_at_of(names: &WindowNames, task_id: i32) -> Option<ScreenRect> {
+    let window = task_window_of(names, task_id)? as *mut c_void;
+    let mut rect = RECT::default();
+    // SAFETY: writes the local, and asks about a window that may be gone meanwhile, which fails.
+    let is_seen = unsafe {
+        IsWindowVisible(window) != 0
+            && IsIconic(window) == 0
+            && GetWindowRect(window, &mut rect) != 0
+    };
+    is_seen.then_some((rect.left, rect.top, rect.right, rect.bottom))
 }
 
 /// Tells the window of task `task_id` that a press is coming at `point` in guest pixels.

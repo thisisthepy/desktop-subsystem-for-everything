@@ -172,8 +172,13 @@ class Bundles(unittest.TestCase):
         self.assertIn("LESSER GENERAL PUBLIC", self.read("linux", "lgpl-2.1.txt").upper())
         self.assertIn("winfsp/tree/v", self.read("windows", "NOTICE.txt"))
         self.assertIn("Free/Libre and Open Source Software", self.read("windows", "winfsp.txt"))
+        # What draws for the apps that use the GPU.
+        self.assertIn("graphics.txt", self.read("windows", "NOTICE.txt"))
+        for part in ("gfxstream", "Mesa", "libdrm", "GLM", "RenderDoc", "ANGLE"):
+            self.assertIn(part, self.read("windows", "graphics.txt"))
         for host in ("linux", "macos"):
             self.assertNotIn("WinFsp", self.read(host, "NOTICE.txt"))
+            self.assertNotIn("graphics.txt", self.names(host))
 
     def test_x_nfr6_the_sources_a_notice_offers_are_files_of_the_release(self):
         published = set(os.environ["RELEASE_FILES"].split())
@@ -188,7 +193,8 @@ class Bundles(unittest.TestCase):
 
     def test_x_nfr6_every_dotnet_package_is_known(self):
         projects = [*(PACKAGING / "windows").rglob("*.csproj"), *(ROOT / "dsx/setup").rglob("*.csproj"), *(ROOT / "apps/settings/windows").rglob("*.csproj"),
-                    *(ROOT / "apps/settings/windows").rglob("*.props")]
+                    *(ROOT / "apps/settings/windows").rglob("*.props"), *(ROOT / "dsx/settings").rglob("*.csproj"),
+                    *(ROOT / "dsx/settings").rglob("*.props")]
         found = set()
         for project in projects:
             if ".Tests" not in project.name:

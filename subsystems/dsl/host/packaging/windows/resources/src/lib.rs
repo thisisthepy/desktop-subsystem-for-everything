@@ -103,6 +103,23 @@ pub mod names {
         "Host komputasi GPU untuk Linux",
         "GPU hesaplama ana bilgisayarı (Linux için)",
     ]);
+    /// `dsl-gfx.exe`: which draws what the distributions' apps draw with the GPU.
+    pub const GRAPHICS: Name = Name::In(&[
+        "Graphics renderer for Linux",
+        "Linux용 그래픽 렌더러",
+        "グラフィックス レンダラー (Linux 用)",
+        "适用于 Linux 的图形渲染器",
+        "適用於 Linux 的圖形轉譯器",
+        "Procesador gráfico para Linux",
+        "Moteur de rendu graphique pour Linux",
+        "Grafikrenderer für Linux",
+        "Renderizador gráfico para Linux",
+        "Средство отрисовки графики для Linux",
+        "Renderer grafico per Linux",
+        "Trình kết xuất đồ họa cho Linux",
+        "Perender grafis untuk Linux",
+        "Grafik işleyici (Linux için)",
+    ]);
     /// `dsl-kernel.exe`: which runs the distributions' kernel as a program of this computer.
     pub const KERNEL: Name = Name::In(&[
         "Kernel for Linux",
@@ -232,6 +249,7 @@ mod tests {
             names::WINDOW_MANAGER,
             names::APP_WINDOW,
             names::GPU,
+            names::GRAPHICS,
             names::KERNEL,
             names::PROCESS,
             names::NOTICE,

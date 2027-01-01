@@ -33,12 +33,12 @@
 
 ### DSL (Linux 게스트)
 
-호스트: Windows, macOS, Linux, Android. 자세한 내용은 아래 DSL 절.
+호스트: Windows, macOS, Linux, Android, WASM. 자세한 내용은 아래 DSL 절.
 
 | 층 | 구조 |
 | --- | --- |
-| 커널 | 진짜 Linux 커널, DSA와 따로 쓴다. Windows와 macOS에서는 DSA와 같은 커널 프로세스 구조. Linux와 Android 호스트에서는 게스트 커널 + 통과 |
-| 사용자 영역 | 배포판의 사용자 영역을 그대로 쓴다. 배포판 이미지에는 커널이 없다. 기본은 모든 호스트에서 Ubuntu Server. Windows, macOS, Linux 호스트의 배포판 추가 목록에서 Zorin OS(Core)를 추천하고, 다른 배포판도 추가할 수 있으며, 기본 배포판도 지울 수 있다 |
+| 커널 | 진짜 Linux 커널. 배포판마다 하나이고, DE가 공유한다. Windows와 macOS에서는 DSA와 같은 커널 프로세스 구조. Linux와 Android 호스트에서는 게스트 커널 + 통과 |
+| 사용자 영역 | 배포판의 사용자 영역을 그대로 쓴다. 배포판 이미지에는 커널이 없다. 기본은 모든 호스트에서 Ubuntu. Windows, macOS, Linux 호스트의 DE 추가 목록에서 Zorin OS(Core)를 추천하고, 다른 배포판도 추가할 수 있으며, 기본 배포판도 지울 수 있다 |
 | 시스템 콜 전달 | DSA와 같다 |
 | 앱 메모리 | DSA와 같다. VM 메모리 상한이 없다 |
 | 파일 | 호스트 파일을 가상 파일 시스템(9p) 없이 읽고 쓴다 |
@@ -49,7 +49,7 @@
 
 ### DSG (XNU 게스트, 내부 이름 Galápagos)
 
-호스트: Windows, macOS, Linux. iOS 앱도 DSG로 돈다.
+호스트: Windows, macOS, Linux, Android, WASM. iOS 앱도 DSG로 돈다.
 
 | 층 | 구조 |
 | --- | --- |
@@ -101,7 +101,7 @@ iCloud, App Store, 푸시처럼 Apple 서버에 묶인 기능은 제공하지 �
 
 ### DSW (Windows 게스트, 내부 이름 Windmill)
 
-호스트: Windows, macOS, Linux.
+호스트: Windows, macOS, Linux, Android.
 
 | 층 | 구조 |
 | --- | --- |
@@ -267,7 +267,7 @@ window.macos.rs      macOS
 | 폴더 | 저장소 | 코어 위에 더하는 것 | 근거 |
 |---|---|---|---|
 | `subsystems/dsa/` | DSA | Android 게스트에만 필요한 것. DSA 저장소에 있고 이 저장소에는 없다 | D16 |
-| `subsystems/dsl/` | DSX | DSL 전용 Linux 커널의 `arch/`(DSA와 따로 둔 커널 하나, 배포판끼리는 namespace), 배포판 설치와 추가(기본 Ubuntu Server, 추천 Zorin OS Core), systemd를 최소 대상만 올리는 시작, 게스트 안의 Wayland 합성기와 XWayland가 창 표면을 복사 없이 넘기는 일, 호스트와 합치기(`.desktop` 파일을 시작 메뉴로, 클립보드, IME, 소리), `dsl shell`과 Windows Terminal 프로필, WSL과 함께 설치, 쉴 때 도는 것 줄이기, CUDA 드라이버 API 원격(Windows)과 `/dev/nvidia*` 통과(Linux) | D11, L-FR-1 ~ L-FR-8, L-NFR-1, L-NFR-2 |
+| `subsystems/dsl/` | DSX | DSL 전용 Linux 커널의 `arch/`(배포판마다 커널 하나, 파일 시스템이 다른 DE끼리는 namespace), 배포판 설치와 추가(기본 Ubuntu Server, 추천 Zorin OS Core), systemd를 최소 대상만 올리는 시작, 게스트 안의 Wayland 합성기와 XWayland가 창 표면을 복사 없이 넘기는 일, 호스트와 합치기(`.desktop` 파일을 시작 메뉴로, 클립보드, IME, 소리), `dsl shell`과 Windows Terminal 프로필, WSL과 함께 설치, 쉴 때 도는 것 줄이기, CUDA 드라이버 API 원격(Windows)과 `/dev/nvidia*` 통과(Linux) | D11, L-FR-1 ~ L-FR-8, L-NFR-1, L-NFR-2 |
 | `subsystems/dsw/` | DSX | Microsoft 배포 경로에서 받는 일, 최상위 창마다의 화면 트리를 넘기는 일과 DSW 에이전트(`SetWinEventHook`), HID 입력 드라이버와 TSF 텍스트 서비스, GPU 드라이버(WDDM 커널 모드 드라이버, Vulkan 원격, vkd3d-proton과 DXVK 바탕의 D3D), 장치 드라이버(Storport, 파일 시스템 리디렉터, NDIS, WaveRT, AVStream, ACPI 배터리, USB, 프린터), 메모리 반환 | D12, W-FR-1 ~ W-FR-10 |
 | `subsystems/dsg/` | DSX | 진짜 XNU를 커널 프로세스로 두는 일(BSD 시스템 콜과 Mach 트랩 모두 XNU), 프레임워크(macOS 호스트는 Apple의 진짜, Windows와 Linux 호스트는 바이너리 수준에서 같게 다시 구현한 UIKit, SwiftUI, Core Animation, CoreGraphics, CoreText, AppKit, CoreAudio, AVFoundation, VideoToolbox, launchd), `indium`과 Iridium 바탕의 Metal, iOS 앱 실행. APSL 소스는 저장소에 넣지 않는다 | D14, G-FR-1 ~ G-FR-7 |
 

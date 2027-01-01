@@ -12,8 +12,9 @@ use std::io::{self, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::MetadataExt;
 
-use dsl_windows_protocol::types::{buffer_message::Body, BufferPlane, WindowFrame, WindowImage};
-use dsl_windows_protocol::{frame_buffer_message, local_hello, BUFFER_LINK};
+use dsl_base_protocol::BUFFERS_LINK;
+use dsx_guest_windows::types::{buffer_message::Body, BufferPlane, WindowFrame, WindowImage};
+use dsx_guest_windows::{frame_buffer_message, local_hello};
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::allocator::{Buffer as _, Format, Fourcc};
 use smithay::backend::egl::{ffi::egl as ffi_egl, EGLContext, EGLDevice, EGLDisplay};
@@ -82,11 +83,22 @@ fn in_one_piece(buffer: &Dmabuf) -> bool {
     buffer.num_planes() == 1 || first.is_some() && memories.all(|memory| memory == first)
 }
 
+/// Whether there is a GPU, and an EGL to draw with: the library that calls EGL ends the program where
+/// there is none. Nothing is loaded without a GPU.
+fn is_there() -> bool {
+    let nodes = std::fs::read_dir("/dev/dri").into_iter().flatten();
+    let has_gpu = nodes
+        .flatten()
+        .any(|node| node.file_name().as_encoded_bytes().starts_with(b"renderD"));
+    // SAFETY: a system library, which stays loaded.
+    has_gpu && !unsafe { libc::dlopen(c"libEGL.so.1".as_ptr(), libc::RTLD_LAZY) }.is_null()
+}
+
 impl Direct {
     pub fn open() -> io::Result<Direct> {
-        let mut link = File::from(dial(BUFFER_LINK)?);
-        let hello = local_hello(concat!("dsl-compositor ", env!("CARGO_PKG_VERSION")), "");
-        link.write_all(&frame_buffer_message(Body::Hello(hello)))?;
+        if !is_there() {
+            return Err(other("the distribution has no GPU to draw with"));
+        }
         let device = EGLDevice::enumerate()
             .map_err(other)?
             .find(|device| !device.is_software() && device.render_device_path().is_ok())
@@ -102,6 +114,9 @@ impl Direct {
         // SAFETY: the context was made just now and is current nowhere else.
         let renderer = unsafe { GlesRenderer::new(context) }.map_err(other)?;
         let formats = renderer.dmabuf_formats().iter().copied().collect();
+        let mut link = File::from(dial(BUFFERS_LINK)?);
+        let hello = local_hello(concat!("dsl-compositor ", env!("CARGO_PKG_VERSION")), "");
+        link.write_all(&frame_buffer_message(Body::Hello(hello)))?;
         Ok(Direct {
             renderer,
             link,

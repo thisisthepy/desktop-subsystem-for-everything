@@ -1,0 +1,107 @@
+Subject: Say where the time of a capture's read back goes
+
+A read back the size of a display gets one line in the log. It said that the buffer was read and
+how, and nothing of the time: when a capture took long, nobody could tell the host's read from the
+write into the buffer, or from what came before both.
+
+The line now says how long the read back took and how much of that was the host's read. The rest is
+the write into the buffer. The two times are taken for every read back; only the line is for the
+large ones.
+
+Applies after 0029 in patches/mesa/guest, on Mesa 224e91e39836d3ca31f80df2e0379e55c70574f8.
+---
+diff --git a/src/gfxstream/guest/android/GrallocMinigbm.cpp b/src/gfxstream/guest/android/GrallocMinigbm.cpp
+--- a/src/gfxstream/guest/android/GrallocMinigbm.cpp
++++ b/src/gfxstream/guest/android/GrallocMinigbm.cpp
+@@ -23,6 +23,7 @@
+ #include <vndk/hardware_buffer.h>
+ 
+ #include <cerrno>
++#include <chrono>
+ #include <cinttypes>
+ #include <cstring>
+ #include <ctime>
+@@ -413,7 +414,7 @@ bool MinigbmGralloc::hostSharesGraphicsMemory(ExtendedRCEncoderContext* rcEnc) {
+ }
+ 
+ int MinigbmGralloc::readBackForCpu(const native_handle_t* handle,
+-                                   const dsx::SharedStaging* staging) {
++                                   const dsx::SharedStaging* staging, double* hostMs) {
+     if (!wantsCpuReadback(handle)) {
+         return -EINVAL;
+     }
+@@ -438,6 +439,7 @@ int MinigbmGralloc::readBackForCpu(const native_handle_t* handle,
+     const size_t needed = dsx::hostReadbackSize(format, width, height);
+     std::vector<uint8_t> copy;
+     const uint8_t* pixels = nullptr;
++    const auto asked = std::chrono::steady_clock::now();
+     if (staging && staging->holds(needed) && hostSharesGraphicsMemory(rcEnc)) {
+         rcEnc->bindDmaDirectly(staging->ptr, staging->dmaAddress());
+         const int read = rcEnc->rcReadColorBufferDMA(
+@@ -463,6 +465,10 @@ int MinigbmGralloc::readBackForCpu(const native_handle_t* handle,
+                                  copy.data());
+         pixels = copy.data();
+     }
++    if (hostMs) {
++        *hostMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
++                                                            asked).count();
++    }
+ 
+     const int locked = writeThroughGralloc(cros_handle, handle, format, pixels, needed);
+     if (locked == 0) {
+diff --git a/src/gfxstream/guest/android/GrallocMinigbm.h b/src/gfxstream/guest/android/GrallocMinigbm.h
+--- a/src/gfxstream/guest/android/GrallocMinigbm.h
++++ b/src/gfxstream/guest/android/GrallocMinigbm.h
+@@ -65,7 +65,8 @@ class MinigbmGralloc : public Gralloc {
+ 
+     bool wantsCpuReadback(const native_handle_t* handle) override;
+     int readBackForCpu(const native_handle_t* handle,
+-                       const dsx::SharedStaging* staging = nullptr) override;
++                       const dsx::SharedStaging* staging = nullptr,
++                       double* hostMs = nullptr) override;
+     uint64_t cpuReadbackBytes(const native_handle_t* handle) override;
+ 
+     bool wantsCpuUpload(const native_handle_t* handle) override;
+diff --git a/src/gfxstream/guest/android/include/gfxstream/guest/GfxStreamGralloc.h b/src/gfxstream/guest/android/include/gfxstream/guest/GfxStreamGralloc.h
+--- a/src/gfxstream/guest/android/include/gfxstream/guest/GfxStreamGralloc.h
++++ b/src/gfxstream/guest/android/include/gfxstream/guest/GfxStreamGralloc.h
+@@ -191,8 +191,10 @@ class Gralloc {
+     // Copies the host's drawing over the buffer's memory. 0 when it did.
+     // With `staging` (a staging grant of the graphics memory the host shares, see
+     // dsx_graphics_memory.h), the drawing lands there rather than coming through the stream.
++    // `hostMs`, when given, says how long the host took to give the drawing, for a log.
+     virtual int readBackForCpu(const native_handle_t* /*handle*/,
+-                               const dsx::SharedStaging* /*staging*/ = nullptr) {
++                               const dsx::SharedStaging* /*staging*/ = nullptr,
++                               double* /*hostMs*/ = nullptr) {
+         return -1;
+     }
+     // The bytes a read back of this buffer needs in a staging grant; 0 when it is not read
+diff --git a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+--- a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
++++ b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+@@ -1958,13 +1958,20 @@ void ResourceTracker::readBackTaken(VkEncoder* enc, VkDevice device, const Take&
+         const dsx::SharedStaging* staging = sharedStagingLocked(enc, device, largest, purpose);
+         for (AHardwareBuffer* ahb : buffers) {
+             const native_handle_t* handle = mGralloc->getNativeHandle(ahb);
+-            const int read = mGralloc->readBackForCpu(handle, staging);
++            double hostMs = 0;
++            const auto begun = std::chrono::steady_clock::now();
++            const int read = mGralloc->readBackForCpu(handle, staging, &hostMs);
++            const double tookMs = std::chrono::duration<double, std::milli>(
++                                      std::chrono::steady_clock::now() - begun).count();
+             // One line for a picture the size of a display, which only a capture reads back:
+-            // it says that the capture's buffer was read and how.
++            // it says that the capture's buffer was read, how, and where the time went. The rest
++            // of the time after the host's read is the write into the buffer.
+             if (mGralloc->cpuReadbackBytes(handle) >= (4u << 20)) {
+-                mesa_logi("readBackForCpu: read back a %ux%u buffer for a CPU (%d, %s)",
++                mesa_logi("readBackForCpu: read back a %ux%u buffer for a CPU (%d, %s) in %.1f ms, "
++                          "%.1f ms of them the host's read",
+                           mGralloc->getWidth(ahb), mGralloc->getHeight(ahb), read,
+-                          staging ? "through shared staging" : "through the stream");
++                          staging ? "through shared staging" : "through the stream", tookMs,
++                          hostMs);
+             }
+         }
+         // A capture of a whole display needs a grant few copies need again.

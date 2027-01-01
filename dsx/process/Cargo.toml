@@ -40,6 +40,8 @@ path = "bin/notice.rs"
 # its code hold its heap (Windows, heap_sites.mingw.rs), and says at the kernel's halt what the host
 # holds for it. Never in a build that ships: the lines of one boot fill its console's log.
 settle-dump = ["dsx-kernel/counts", "dsx-memory/history", "dsx-syscall/counts"]
+# As dsx-kernel's, for a build of a guest's programs that is made to be tested.
+callers = ["dsx-kernel/callers"]
 # Linux only, for a guest whose kernel is not Linux: each of its processes has a compartment, in which
 # that kernel runs too, and the kernel's process sees to it that an app that ends or stands still
 # leaves none of the kernel's work half done.
@@ -63,6 +65,11 @@ test = true
 # Its own `main`: the devices' HALs run the program they are in again, with an argument of theirs.
 [[test]]
 name = "contain_devices"
+harness = false
+
+# Its own `main`: who answers for a guest process is the program it is in, started with an argument.
+[[test]]
+name = "shared_sockets_macos"
 harness = false
 
 # Its own `main`: a program whose streams are partly a pseudo console's is started by the program
@@ -123,6 +130,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Threading",
     "Win32_System_WindowsProgramming",
     "Win32_System_IO",
+    # A service that is started when it is wanted.
+    "Win32_System_Services",
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

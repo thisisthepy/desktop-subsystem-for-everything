@@ -113,13 +113,14 @@ pub fn carry_out(channel: &Channel, thread: &mut dyn Thread, mut request: Reques
             | Reply::Renew { .. }
             | Reply::Socket(_)
             | Reply::Spawn(_)
-            | Reply::Names(_)
-            | Reply::Proxy(_)
             | Reply::Files(_)
             | Reply::LetGo(_)
             // Nor has it a compartment that is emptied, or that the kernel's code could be in.
             | Reply::Empty
+            // Its threads are made by the leader of their process, each for one thread of the guest's.
+            | Reply::Again
             | Reply::Enter { .. }
+            | Reply::Begin { .. }
             | Reply::GoOutside => {
                 return After::Lost("the kernel asked a thread what only the process does")
             }

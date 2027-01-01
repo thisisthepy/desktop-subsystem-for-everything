@@ -10,6 +10,7 @@ use dsw_nt::settings::{wide, Settings, BYTES, EXPANDING_TEXT, LONG_NUMBER, NUMBE
 use roxmltree::Node;
 
 use super::chosen::below;
+use super::edition::Set;
 use crate::rights::{of_a_service, of_text};
 
 /// The files of settings.
@@ -223,19 +224,25 @@ pub(super) fn with_folders(text: &str, is_short: bool) -> String {
             "runtime.syswow64" => r"C:\Windows\SysWOW64".to_owned(),
             "runtime.drivers" => r"C:\Windows\System32\drivers".to_owned(),
             "runtime.wbem" => format!(r"{system}\wbem"),
-            "runtime.windows" | "runtime.systemroot" => r"C:\Windows".to_owned(),
+            "runtime.windows" | "runtime.windir" | "runtime.systemroot" => r"C:\Windows".to_owned(),
             "runtime.inf" => r"C:\Windows\INF".to_owned(),
             "runtime.fonts" => r"C:\Windows\Fonts".to_owned(),
             "runtime.help" => r"C:\Windows\Help".to_owned(),
             "runtime.programfiles" => programs.to_owned(),
+            "runtime.programfilesx86" => r"C:\Program Files (x86)".to_owned(),
             "runtime.commonfiles" => format!(r"{programs}\Common Files"),
             "runtime.programdata" => r"C:\ProgramData".to_owned(),
             "runtime.public" => r"C:\Users\Public".to_owned(),
+            // By the name that it had before Windows Vista.
+            "runtime.documentssettings" => r"C:\Users".to_owned(),
             "runtime.userprofile" => r"C:\Users\Default".to_owned(),
             "runtime.bootdrive" => "C:".to_owned(),
             "runtime.apppatch" => r"C:\Windows\apppatch".to_owned(),
             "runtime.system" => r"C:\Windows\System".to_owned(),
             "runtime.startmenu" => r"C:\ProgramData\Microsoft\Windows\Start Menu".to_owned(),
+            "runtime.startup" => {
+                r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Startup".to_owned()
+            }
             _ => format!("$({name})"),
         };
         whole.push_str(&folder);
@@ -444,8 +451,14 @@ impl All {
 
     /// What can be set, each with the key it is kept in and what it is when nobody set it. One that is of a type with
     /// things of its own in it is a key, with these as its values. Some only say that a key is there with whatever is in it.
-    /// `rights` are by their names, and what can be set may name those of its key.
-    fn defaults(&mut self, node: Node, is_short: bool, rights: &HashMap<&str, &str>) {
+    /// `rights` are by their names, and what can be set may name those of its key. What is in `set` was set.
+    fn defaults(
+        &mut self,
+        node: Node,
+        is_short: bool,
+        rights: &HashMap<&str, &str>,
+        set: Option<&Set>,
+    ) {
         // Lists have their values apart from what says where they are kept.
         let lists: HashMap<&str, Node> = below(node, "metadata")
             .flat_map(|one| below(one, "elements"))
@@ -497,12 +510,13 @@ impl All {
                 let (file, above) = place;
                 self.key((file, format!(r"{above}\{}", name_of(one))));
                 self.guard(own);
-                inside.for_each(|one| self.unset(one, is_short));
+                inside.for_each(|one| self.set(one, is_short, said_of(one, "default")));
                 continue;
             }
             self.key(place);
             self.guard(own);
-            self.unset(one, is_short);
+            let set = set.zip(read("name")).and_then(|(set, name)| set.get(name));
+            self.set(one, is_short, set.map(|set| &**set).or(read("default")));
         }
     }
 
@@ -515,10 +529,10 @@ impl All {
         }
     }
 
-    /// What `one` that can be set is when nobody set it, if it says so.
-    fn unset(&mut self, one: Node, is_short: bool) {
+    /// Has `one` that can be set be what is `said`, by whoever set it or else by itself.
+    fn set(&mut self, one: Node, is_short: bool, said: Option<&str>) {
         let read = |name: &str| said_of(one, name);
-        let Some(said) = read("default") else {
+        let Some(said) = said else {
             return;
         };
         let kind = read("legacyType").unwrap_or(match read("type") {
@@ -810,8 +824,8 @@ pub fn managed(root: Node) -> Vec<String> {
 }
 
 /// What a part sets, by the first element of the file that tells of it, and how many of its values are not
-/// understood. It is one for programs of 32 bits when `is_short`.
-pub fn says(root: Node, is_short: bool) -> (Vec<Says>, usize) {
+/// understood. It is one for programs of 32 bits when `is_short`. `set` is what the edition of the system sets of it.
+pub fn says(root: Node, is_short: bool, set: Option<&Set>) -> (Vec<Says>, usize) {
     let mut all = All::default();
     // Who may do what is said by names, all of them in one place.
     let rights = below(root, "trustInfo").flat_map(|one| one.descendants());
@@ -820,7 +834,7 @@ pub fn says(root: Node, is_short: bool) -> (Vec<Says>, usize) {
     let rights: HashMap<&str, &str> = rights.collect();
     // What is set outright comes last: it is what holds.
     for node in below(root, "configuration") {
-        all.defaults(node, is_short, &rights);
+        all.defaults(node, is_short, &rights, set);
     }
     for node in below(root, "memberships") {
         let services = node.descendants();
@@ -846,7 +860,11 @@ mod tests {
     use roxmltree::Document;
 
     fn says(told: &str, is_short: bool) -> (Vec<Says>, usize) {
-        super::says(Document::parse(told).unwrap().root_element(), is_short)
+        super::says(
+            Document::parse(told).unwrap().root_element(),
+            is_short,
+            None,
+        )
     }
 
     fn settings(told: &str, is_short: bool, file: File) -> Settings {
@@ -1065,7 +1083,7 @@ mod tests {
         );
         assert_eq!(has(1, groups, "netsvcs"), texts(["seclogon", "IKEEXT"]));
         assert!(
-            super::says(Document::parse(&told).unwrap().root_element(), true)
+            super::says(Document::parse(&told).unwrap().root_element(), true, None)
                 .0
                 .is_empty()
         );
@@ -1110,6 +1128,28 @@ mod tests {
         let (_, guid) = trigger.value("GUID").unwrap();
         assert_eq!(guid[..8], [0x07, 0x63, 0xF5, 0x53, 0xBF, 0xB6, 0xD0, 0x11]);
         assert_eq!(guid[8..10], [0x94, 0xF2]);
+    }
+
+    #[test]
+    fn w_fr4_what_the_edition_sets_is_instead_of_what_the_part_has() {
+        let told = r#"<assembly><configuration><configurationSchema><schema>
+            <element name="Mode" legacyName="Kept" default="1" type="xsd:unsignedInt"
+                handler="regkey('HKEY_LOCAL_MACHINE\SOFTWARE\Set')"/>
+            <element name="Unset" default="5" type="xsd:unsignedInt" handler="regkey('HKEY_LOCAL_MACHINE\SOFTWARE\Set')"/>
+            <element name="Name" type="xsd:string" handler="regkey('HKEY_LOCAL_MACHINE\SOFTWARE\Set')"/>
+        </schema></configurationSchema></configuration></assembly>"#;
+        let set = [("Mode", "7"), ("Name", "x"), ("Kept", "9"), ("None", "2")];
+        let set: Set = set.map(|(a, b)| (a.to_owned(), b.to_owned())).into();
+        let document = Document::parse(told).unwrap();
+        let (says, left) = super::says(document.root_element(), false, Some(&set));
+        assert_eq!(left, 0);
+        let mut settings = Settings::default();
+        says.into_iter().for_each(|one| one.put(&mut settings));
+        let key = settings.at("Set").unwrap();
+        assert_eq!(key.values.len(), 3);
+        assert_eq!(key.value("Kept"), Some(&word(7)));
+        assert_eq!(key.value("Unset"), Some(&word(5)));
+        assert_eq!(key.value("Name"), Some(&(TEXT, wide("x"))));
     }
 
     #[test]

@@ -125,6 +125,14 @@ static bool wanted_any(struct task_struct *task)
 	return this_cpu_ptr(&installed)->count && !task->thread.debug_skip;
 }
 
+/* What the thread's host thread has from now on. */
+static void given(struct thread_struct *thread, const unsigned long *words, bool any)
+{
+	if (thread->debugged)
+		memcpy(thread->debugged->given, words, sizeof(thread->debugged->given));
+	thread->debug_any = any;
+}
+
 bool hosted_debug_owed(struct task_struct *task)
 {
 	const struct thread_struct *thread = &task->thread;
@@ -132,8 +140,8 @@ bool hosted_debug_owed(struct task_struct *task)
 	if (!wanted_any(task))
 		return thread->debug_any;
 	return !thread->debug_any ||
-	       memcmp(this_cpu_ptr(&installed)->words, thread->debug_given,
-		      sizeof(thread->debug_given)) != 0;
+	       memcmp(this_cpu_ptr(&installed)->words, thread->debugged->given,
+		      sizeof(thread->debugged->given)) != 0;
 }
 
 /*
@@ -146,7 +154,7 @@ void hosted_debug_give(struct task_struct *task)
 	unsigned long words[HOSTED_DEBUG_WORDS];
 	bool any;
 
-	BUILD_BUG_ON(sizeof(thread->debug_given) != sizeof(words));
+	BUILD_BUG_ON(sizeof(thread->debugged->given) != sizeof(words));
 	preempt_disable();
 	any = wanted_any(task);
 	if (any)
@@ -161,8 +169,10 @@ void hosted_debug_give(struct task_struct *task)
 	 */
 	if (!hosted_host->guest_debug(thread->guest, words))
 		pr_warn_ratelimited("hosted: the host has no free breakpoint for a thread now\n");
-	memcpy(thread->debug_given, words, sizeof(words));
-	thread->debug_any = any;
+	/* An event of perf's may be the thread's first one. The thread has them by now, so there must be a place. */
+	if (any)
+		hosted_debug_place(thread, GFP_KERNEL | __GFP_NOFAIL);
+	given(thread, words, any);
 }
 
 /* The words of a debugger's `count` breakpoints or watchpoints at `slots`. */
@@ -187,16 +197,15 @@ int hosted_debug_try(struct task_struct *task)
 	unsigned long words[HOSTED_DEBUG_WORDS] = {};
 	bool any;
 
-	if (!hosted_host->passes || !thread->guest)
+	if (!hosted_host->passes || !thread->guest || !thread->debugged)
 		return 0;
-	any = words_of(thread->ptrace_bps, hw_breakpoint_slots(TYPE_INST), words);
-	any |= words_of(thread->ptrace_wps, hw_breakpoint_slots(TYPE_DATA), words + WATCH_WORDS);
+	any = words_of(thread->debugged->ptrace_bps, hw_breakpoint_slots(TYPE_INST), words);
+	any |= words_of(thread->debugged->ptrace_wps, hw_breakpoint_slots(TYPE_DATA), words + WATCH_WORDS);
 	if (!any && !thread->debug_any)
 		return 0;
 	if (!hosted_host->guest_debug(thread->guest, words))
 		return -ENOSPC;
-	memcpy(thread->debug_given, words, sizeof(words));
-	thread->debug_any = any;
+	given(thread, words, any);
 	return 0;
 }
 
@@ -364,20 +373,22 @@ void hosted_ptrace_triggered(struct perf_event *bp, struct perf_sample_data *dat
 /* A task that runs another program keeps no debugger's breakpoint. */
 void flush_ptrace_hw_breakpoint(struct task_struct *task)
 {
-	struct thread_struct *thread = &task->thread;
+	struct hosted_debugged *debugged = task->thread.debugged;
 	int slot;
 
+	task->thread.debug_skip = false;
+	if (!debugged)
+		return;
 	for (slot = 0; slot < HOSTED_BREAKPOINTS_MOST; slot++) {
-		if (thread->ptrace_bps[slot]) {
-			unregister_hw_breakpoint(thread->ptrace_bps[slot]);
-			thread->ptrace_bps[slot] = NULL;
+		if (debugged->ptrace_bps[slot]) {
+			unregister_hw_breakpoint(debugged->ptrace_bps[slot]);
+			debugged->ptrace_bps[slot] = NULL;
 		}
 	}
 	for (slot = 0; slot < HOSTED_WATCHPOINTS_MOST; slot++) {
-		if (thread->ptrace_wps[slot]) {
-			unregister_hw_breakpoint(thread->ptrace_wps[slot]);
-			thread->ptrace_wps[slot] = NULL;
+		if (debugged->ptrace_wps[slot]) {
+			unregister_hw_breakpoint(debugged->ptrace_wps[slot]);
+			debugged->ptrace_wps[slot] = NULL;
 		}
 	}
-	thread->debug_skip = false;
 }

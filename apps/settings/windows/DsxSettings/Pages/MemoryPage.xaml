@@ -1,0 +1,93 @@
+<l:InstancePage
+    x:Class="Dsx.Settings.Pages.MemoryPage"
+    ScrollViewer.CanContentScroll="False"
+    l:SmoothScroll.IsEnabled="True"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+    xmlns:l="clr-namespace:Dsx.Settings">
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+        <Grid Style="{StaticResource PageHeader}">
+            <TextBlock Text="{l:Text Page_Memory}" Style="{StaticResource PageTitle}" />
+        </Grid>
+        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+            <StackPanel Style="{StaticResource PageContent}">
+                <TextBlock Text="{l:Text Memory_Text}" Style="{StaticResource PageIntro}" />
+                <ui:CardControl AutomationProperties.Name="{l:Text Memory_Off}"
+                                Visibility="{Binding Usage.HasNoMemory, Mode=OneWay, Converter={StaticResource Visible}}">
+                    <ui:CardControl.Header>
+                        <TextBlock Text="{l:Text Memory_Off}" Style="{StaticResource CardDescription}" />
+                    </ui:CardControl.Header>
+                </ui:CardControl>
+                <StackPanel Visibility="{Binding Usage.HasMemory, Mode=OneWay, Converter={StaticResource Visible}}">
+                    <ui:CardControl Icon="{ui:SymbolIcon DataUsage24}">
+                        <ui:CardControl.Header>
+                            <StackPanel>
+                                <TextBlock Text="{l:Text Memory_Total}" Style="{StaticResource CardTitle}" />
+                            </StackPanel>
+                        </ui:CardControl.Header>
+                        <TextBlock l:Words.Text="{Binding Usage.Memory, Mode=OneWay}" Style="{StaticResource CardValueSubtitle}" />
+                    </ui:CardControl>
+                    <TextBlock Text="{l:Text Memory_ByOwner}" Style="{StaticResource SectionHeader}" />
+                    <ui:CardControl>
+                        <ui:CardControl.Header>
+                            <StackPanel>
+                                <TextBlock Text="{l:Text Memory_Private}" Style="{StaticResource CardTitle}" />
+                                <TextBlock Text="{l:Text Memory_PrivateText}" Style="{StaticResource CardDescription}" />
+                            </StackPanel>
+                        </ui:CardControl.Header>
+                        <TextBlock l:Words.Text="{Binding Usage.PrivateMemory, Mode=OneWay}" Style="{StaticResource CardValue}" />
+                    </ui:CardControl>
+                    <ui:CardControl>
+                        <ui:CardControl.Header>
+                            <StackPanel>
+                                <TextBlock Text="{l:Text Memory_Shared}" Style="{StaticResource CardTitle}" />
+                                <TextBlock Text="{l:Text Memory_SharedText}" Style="{StaticResource CardDescription}" />
+                            </StackPanel>
+                        </ui:CardControl.Header>
+                        <TextBlock l:Words.Text="{Binding Usage.SharedMemory, Mode=OneWay}" Style="{StaticResource CardValue}" />
+                    </ui:CardControl>
+                    <TextBlock Text="{l:Text Memory_ByContent}" Style="{StaticResource SectionHeader}" />
+                    <ui:CardControl>
+                        <ui:CardControl.Header>
+                            <StackPanel>
+                                <TextBlock Text="{l:Text Memory_Anonymous}" Style="{StaticResource CardTitle}" />
+                            </StackPanel>
+                        </ui:CardControl.Header>
+                        <TextBlock l:Words.Text="{Binding Usage.AnonymousMemory, Mode=OneWay}" Style="{StaticResource CardValue}" />
+                    </ui:CardControl>
+                    <ui:CardControl>
+                        <ui:CardControl.Header>
+                            <StackPanel>
+                                <TextBlock Text="{l:Text Memory_File}" Style="{StaticResource CardTitle}" />
+                                <TextBlock Text="{l:Text Memory_FileText}" Style="{StaticResource CardDescription}" />
+                            </StackPanel>
+                        </ui:CardControl.Header>
+                        <TextBlock l:Words.Text="{Binding Usage.FileMemory, Mode=OneWay}" Style="{StaticResource CardValue}" />
+                    </ui:CardControl>
+                </StackPanel>
+                <StackPanel Visibility="{Binding Usage.HasDesktops, Mode=OneWay, Converter={StaticResource Visible}}">
+                    <TextBlock Text="{l:Text Usage_Desktops}" Style="{StaticResource SectionHeader}" />
+                    <l:RowList ItemsSource="{Binding Usage.Desktops, Mode=OneWay}">
+                        <l:RowList.ItemTemplate>
+                            <DataTemplate>
+                                <ui:CardControl Icon="{ui:SymbolIcon Desktop24}">
+                                    <ui:CardControl.Header>
+                                        <TextBlock Text="{Binding Name}" Style="{StaticResource CardTitle}" />
+                                    </ui:CardControl.Header>
+                                    <TextBlock l:Words.Text="{Binding Memory}" Style="{StaticResource CardValue}" />
+                                </ui:CardControl>
+                            </DataTemplate>
+                        </l:RowList.ItemTemplate>
+                    </l:RowList>
+                </StackPanel>
+                <ui:Button Content="{l:Text Usage_Refresh}" Icon="{ui:SymbolIcon ArrowSync24}" Click="OnRefresh" Margin="0,8,0,0"
+                           IsEnabled="{Binding Usage.CanAsk, Mode=OneWay}" />
+            </StackPanel>
+        </ScrollViewer>
+    </Grid>
+</l:InstancePage>

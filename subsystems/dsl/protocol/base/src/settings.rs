@@ -28,12 +28,14 @@ pub enum Setting {
     Drives,
     WindowsPrograms,
     WindowsPath,
+    CudaRuntime,
+    Proxy,
 }
 
 use Setting::*;
 
 impl Setting {
-    pub const ALL: [Setting; 9] = [
+    pub const ALL: [Setting; 11] = [
         DefaultUser,
         BootCommand,
         HostName,
@@ -43,6 +45,8 @@ impl Setting {
         Drives,
         WindowsPrograms,
         WindowsPath,
+        CudaRuntime,
+        Proxy,
     ];
 
     /// What the `dsl` command, the settings app and the file on the host call it.
@@ -57,6 +61,8 @@ impl Setting {
             Drives => "drives",
             WindowsPrograms => "windows-programs",
             WindowsPath => "windows-path",
+            CudaRuntime => "cuda-runtime",
+            Proxy => "proxy",
         }
     }
 
@@ -76,6 +82,10 @@ impl Setting {
             Drives => ("automount", "enabled"),
             WindowsPrograms => ("interop", "enabled"),
             WindowsPath => ("interop", "appendWindowsPath"),
+            // WSL has the section, and nothing like it in there.
+            CudaRuntime => ("gpu", "cudaRuntime"),
+            // WSL has it in the file of the host's, for all of its distributions.
+            Proxy => ("network", "autoProxy"),
         }
     }
 
@@ -137,6 +147,8 @@ impl Settings {
             Drives => self.drives = Some(switch(value)?),
             WindowsPrograms => self.windows_programs = Some(switch(value)?),
             WindowsPath => self.windows_path = Some(switch(value)?),
+            CudaRuntime => self.cuda_runtime = Some(switch(value)?),
+            Proxy => self.proxy = Some(switch(value)?),
         }
         Ok(())
     }
@@ -154,6 +166,8 @@ impl Settings {
             Drives => word(self.drives),
             WindowsPrograms => word(self.windows_programs),
             WindowsPath => word(self.windows_path),
+            CudaRuntime => word(self.cuda_runtime),
+            Proxy => word(self.proxy),
         }
     }
 
@@ -169,14 +183,42 @@ impl Settings {
     }
 }
 
-/// The host name of the distribution `id` with these settings: without one its id names it, whose
-/// dots would part it as a domain's.
-pub fn host_name_of(id: &str, settings: &Settings) -> String {
-    (settings.host_name.clone()).unwrap_or_else(|| id.replace('.', "-"))
+/// What joins the names of a distribution and of a desktop of it that has a file system of its own.
+pub const JOINS: char = '+';
+
+/// Whether the system `id` is such a desktop, which runs on the kernel of its distribution.
+pub fn is_desktop(id: &str) -> bool {
+    id.contains(JOINS)
+}
+
+/// The host name of the distribution `id` with these settings: without one the computer it runs on
+/// names it, as `host` says, which every distribution there then has, as in WSL. Where `host` says
+/// none that can be one, its id names it, whose dots would part it as a domain's. A desktop's id
+/// has a `+`, which no name of a host has.
+pub fn host_name_of(id: &str, settings: &Settings, host: Option<&str>) -> String {
+    let host = || host.and_then(|name| host_name(name).ok());
+    (settings.host_name.clone())
+        .or_else(host)
+        .unwrap_or_else(|| id.replace(['.', JOINS], "-"))
+}
+
+/// What the host's SSH calls the system `id`: a `+` stands for something else in the names that editors make
+/// of it.
+pub fn ssh_name(id: &str) -> String {
+    format!("{}.dsl", id.replace(JOINS, "."))
+}
+
+/// `settings` of a desktop with files of its own, which is added to a distribution: one that was
+/// given no name has `distribution`, the name that was set for that one, if one was.
+pub fn with_name_of(mut settings: Settings, distribution: Option<&str>) -> Settings {
+    let named = || distribution.and_then(|name| host_name(name).ok());
+    settings.host_name = settings.host_name.take().or_else(named);
+    settings
 }
 
 /// The values a distribution runs with, of what the user chose on the host and what its own file
-/// says. Every one but `host_name` has a value: without one the distribution's id names it.
+/// says. Every one but `host_name` has a value: without one the computer names it
+/// ([`host_name_of`]).
 pub fn effective(chosen: &Settings, first: &Settings, sandbox: bool) -> Settings {
     let text = |chosen: &Option<String>, first: &Option<String>| {
         let set = |text: &&String| !text.is_empty();
@@ -202,6 +244,8 @@ pub fn effective(chosen: &Settings, first: &Settings, sandbox: bool) -> Settings
         drives: Some(opens(chosen.drives, first.drives)),
         windows_programs: Some(programs),
         windows_path: Some(programs && opens(chosen.windows_path, first.windows_path)),
+        cuda_runtime: own(chosen.cuda_runtime, first.cuda_runtime),
+        proxy: own(chosen.proxy, first.proxy),
     }
 }
 
@@ -209,25 +253,18 @@ pub fn effective(chosen: &Settings, first: &Settings, sandbox: bool) -> Settings
 /// line for each setting that DSL does not have or whose value it cannot take.
 pub fn read(text: &str) -> (Settings, Vec<String>) {
     let (mut settings, mut wrong) = (Settings::default(), Vec::new());
-    let mut section = String::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with(['#', ';']) {
-            continue;
-        }
-        if let Some(name) = line.strip_prefix('[').and_then(|rest| rest.split_once(']')) {
-            section = name.0.trim().to_owned();
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=') else {
-            wrong.push(format!("{} is no setting", shown(line)));
-            continue;
+    for line in lines(text) {
+        let (section, key, value) = match line {
+            Ok(line) => line,
+            Err(why) => {
+                wrong.push(why);
+                continue;
+            }
         };
-        let (key, value) = (key.trim(), plain(value));
         let name = shown(&format!("{section}.{key}"));
         let known = Setting::ALL.into_iter().find(|one| {
             let (of, called) = one.in_file();
-            of.eq_ignore_ascii_case(&section) && called.eq_ignore_ascii_case(key)
+            of.eq_ignore_ascii_case(&section) && called.eq_ignore_ascii_case(&key)
         });
         match known {
             None => wrong.push(format!("{name} is not a setting of DSL's")),
@@ -241,6 +278,27 @@ pub fn read(text: &str) -> (Settings, Vec<String>) {
         }
     }
     (settings, wrong)
+}
+
+/// The settings in a file such as `/etc/wsl.conf`: the section, the key and the value of each, or what is
+/// wrong with a line.
+pub fn lines(text: &str) -> Vec<Result<(String, String, String), String>> {
+    let (mut all, mut section) = (Vec::new(), String::new());
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with(['#', ';']) {
+            continue;
+        }
+        if let Some(name) = line.strip_prefix('[').and_then(|rest| rest.split_once(']')) {
+            section = name.0.trim().to_owned();
+            continue;
+        }
+        all.push(match line.split_once('=') {
+            Some((key, value)) => Ok((section.clone(), key.trim().to_owned(), plain(value))),
+            None => Err(format!("{} is no setting", shown(line))),
+        });
+    }
+    all
 }
 
 /// A name of the guest's as a line of the log may have it.
@@ -331,6 +389,29 @@ mod tests {
     }
 
     #[test]
+    fn lfr8_the_hosts_cuda_runtime_is_a_programs_unless_someone_says_otherwise() {
+        let runs = |chosen: &Settings, first: &Settings| effective(chosen, first, false);
+        let nothing = Settings::default();
+        assert_eq!(runs(&nothing, &nothing).cuda_runtime, Some(true));
+        let (first, wrong) = read("[gpu]\ncudaRuntime=false\n");
+        assert_eq!(wrong.len(), 0);
+        assert_eq!(runs(&nothing, &first).cuda_runtime, Some(false));
+        let chosen = of(&[(CudaRuntime, "on")]);
+        assert_eq!(runs(&chosen, &first).cuda_runtime, Some(true));
+    }
+
+    #[test]
+    fn l_fr27_a_distribution_goes_by_the_hosts_proxy_unless_it_says_otherwise() {
+        let runs = |chosen: &Settings, first: &Settings| effective(chosen, first, false).proxy;
+        let nothing = Settings::default();
+        assert_eq!(runs(&nothing, &nothing), Some(true));
+        let (first, wrong) = read("[network]\nautoProxy=false\n");
+        assert_eq!((wrong.len(), runs(&nothing, &first)), (0, Some(false)));
+        assert_eq!(runs(&of(&[(Proxy, "on")]), &first), Some(true));
+        assert_eq!(runs(&of(&[(Proxy, "off")]), &nothing), Some(false));
+    }
+
+    #[test]
     fn l_fr19_a_file_of_the_guests_never_opens_the_host() {
         let all = "[automount]\nenabled=true\n[interop]\nenabled=true\nappendWindowsPath=true\n";
         let (file, _) = read(all);
@@ -371,6 +452,32 @@ mod tests {
         }
         assert_eq!(wrong.len(), 6);
         assert!(wrong.iter().all(|line| !line.contains(char::is_control)));
+    }
+
+    #[test]
+    fn l_fr19_a_distribution_is_called_as_the_computer_unless_a_name_was_chosen() {
+        let none = Settings::default();
+        for id in ["ubuntu-26.04", "zorin+18"] {
+            assert_eq!(host_name_of(id, &none, Some("ANA-PC")), "ANA-PC");
+        }
+        let chosen = of(&[(HostName, "work")]);
+        assert_eq!(host_name_of("a-1.2", &chosen, Some("ANA-PC")), "work");
+        // Without a name of the computer's that can be one, the id names it.
+        for host in [None, Some(""), Some("a b")] {
+            assert_eq!(host_name_of("a+1.2", &none, host), "a-1-2");
+        }
+    }
+
+    #[test]
+    fn l_fr19_a_desktop_has_the_name_of_its_distribution_unless_it_was_given_one() {
+        let named = |own: Settings, of| with_name_of(own, of).host_name;
+        let none = Settings::default;
+        assert_eq!(named(none(), Some("work")).as_deref(), Some("work"));
+        let own = of(&[(HostName, "play")]);
+        assert_eq!(named(own, Some("work")).as_deref(), Some("play"));
+        // Without one there, the computer's names both.
+        assert_eq!(named(none(), None), None);
+        assert_eq!(named(none(), Some("a b")), None);
     }
 
     #[test]

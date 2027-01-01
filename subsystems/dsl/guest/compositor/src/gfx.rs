@@ -97,6 +97,15 @@ pub fn shared_image(inode: u64) -> u32 {
     0x8000_0000 | (inode as u32 & 0x7fff_ffff)
 }
 
+/// Whether `image` is the name of a GPU buffer ([`shared_image`]) and not one given here.
+pub fn is_shared(image: u32) -> bool {
+    image & 0x8000_0000 != 0
+}
+
+/// Added to a window's number at the renderer for frames that anybody may take a picture of
+/// (`DSX_DISPLAY_NO_SECURE_LAYER`): no app of Linux has a window that may not be.
+pub const NO_SECURE_LAYER: u32 = 64;
+
 /// A rectangle: left, top, right, bottom.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Rect {
@@ -331,6 +340,13 @@ impl<S: Read + Write> Renderer<S> {
         }
     }
 
+    /// Opens the image a GPU buffer is, which the driver of the app that drew it made. False when
+    /// there is none.
+    pub fn open_made(&mut self, image: u32) -> io::Result<bool> {
+        self.call(call::OPEN_COLOR_BUFFER, &[image]);
+        self.answer().map(|code| code == 0)
+    }
+
     pub fn close_image(&mut self, image: u32) -> io::Result<()> {
         self.call(call::CLOSE_COLOR_BUFFER, &[image]);
         self.flush()
@@ -557,6 +573,16 @@ mod tests {
         let length = request.len() as u32;
         assert_eq!(told[..4], [10060, 16 + length, length, length]);
         assert_eq!(renderer.compose(&request).unwrap(), Composed::TargetBusy);
+    }
+
+    #[test]
+    fn l_fr4_a_buffer_no_driver_made_is_not_the_renderers() {
+        let mut renderer = renderer(&[0, -1]);
+        assert!(is_shared(shared_image(12)) && !is_shared(12));
+        assert!(renderer.open_made(shared_image(12)).unwrap());
+        assert!(!renderer.open_made(shared_image(13)).unwrap());
+        // It is asked for and never made: its picture would be another's memory.
+        assert_eq!(renderer.stream.told.len(), 2 * 12);
     }
 
     #[test]

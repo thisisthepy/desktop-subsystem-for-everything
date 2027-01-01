@@ -17,6 +17,9 @@
  * Where the host does not tell large letters from small ones, neither do the paths here, so no
  * other spelling of a name finds the file without its record.
  *
+ * A file of the host with several names has one record, which has them all too (records_link). Once a
+ * program of the host puts another file at one of them, that name has a record of its own again.
+ *
  * What is taken away with things still in it goes under "gone", which is emptied by whoever
  * mounts the folder.
  */
@@ -278,9 +281,10 @@ static int forget_attributes(struct dentry *at)
 	return error;
 }
 
-/* The place of the record of `dentry`, made if it is not there. The caller has `changing`. */
-static struct dentry *make_place(struct records *records, struct dentry *dentry, bool directory)
+/* The place of the record of `inode`, which `dentry` names, made if it is not there. The caller has `changing`. */
+static struct dentry *make_place(struct records *records, struct dentry *dentry, struct inode *inode)
 {
+	bool directory = S_ISDIR(inode->i_mode);
 	char *name = __getname();
 	struct dentry *parent, *at;
 	int error = 0;
@@ -299,7 +303,11 @@ static struct dentry *make_place(struct records *records, struct dentry *dentry,
 		goto out;
 	}
 	at = step(parent, name, strlen(name), false);
-	if (!IS_ERR(at) && d_is_positive(at) && d_is_dir(at) != directory) {
+	/* The record is of another kind of file, or of one that has other names, which keep it. */
+	if (!IS_ERR(at) && d_is_positive(at) &&
+	    (d_is_dir(at) != directory ||
+	     (!directory && d_inode(at)->i_nlink > 1 &&
+	      is_of(at, inode->i_ino, (long)inode->i_private) != RECORD_WHOLE))) {
 		error = bury(records, at);
 		dput(at);
 		at = error ? ERR_PTR(error) : step(parent, name, strlen(name), false);
@@ -341,7 +349,7 @@ static int keep(struct records *records, struct dentry *dentry, struct inode *in
 		.ia_uid = record->uid,
 		.ia_gid = record->gid,
 	};
-	struct dentry *at = make_place(records, dentry, S_ISDIR(inode->i_mode));
+	struct dentry *at = make_place(records, dentry, inode);
 	int error = 0;
 
 	if (IS_ERR(at))
@@ -486,6 +494,67 @@ int records_move(struct records *records, struct dentry *from, struct dentry *to
 	unlock_rename(old_parent, parent);
 put_parents:
 	dput(old_parent);
+	dput(parent);
+put_old:
+	dput(old);
+put_name:
+	__putname(name);
+out:
+	end(records, before);
+	return error;
+}
+
+int records_link(struct records *records, struct dentry *from, struct dentry *to,
+		 struct inode *inode, const struct record *record)
+{
+	struct dentry *old, *new, *parent;
+	const struct cred *before;
+	char *name;
+	int error = begin(records, &before);
+
+	if (error)
+		return error;
+	name = __getname();
+	if (!name) {
+		error = -ENOMEM;
+		goto out;
+	}
+	*name = 0;
+	/* One that says no more than the mount does is made too: what changes later is said of both. */
+	error = keep(records, from, inode, record);
+	if (error)
+		goto put_name;
+	old = place_of(records, from, false, false, NULL);
+	if (IS_ERR(old)) {
+		error = PTR_ERR(old);
+		goto put_name;
+	}
+	parent = place_of(records, to, true, true, name);
+	if (IS_ERR(parent)) {
+		error = PTR_ERR(parent);
+		goto put_old;
+	}
+	/* What an earlier file of that name left. */
+	new = step(parent, name, strlen(name), false);
+	if (!IS_ERR(new) && d_is_positive(new) && d_inode(new) != d_inode(old))
+		error = bury(records, new);
+	if (IS_ERR(new))
+		error = PTR_ERR(new);
+	else
+		dput(new);
+	if (error)
+		goto put_parent;
+	inode_lock_nested(d_inode(parent), I_MUTEX_PARENT);
+	new = lookup_one(&nop_mnt_idmap, &QSTR(name), parent);
+	if (IS_ERR(new)) {
+		error = PTR_ERR(new);
+	} else {
+		if (d_is_negative(new))
+			error = vfs_link(old, &nop_mnt_idmap, d_inode(parent), new, NULL);
+		dput(new);
+	}
+	inode_unlock(d_inode(parent));
+put_parent:
 	dput(parent);
 put_old:
 	dput(old);

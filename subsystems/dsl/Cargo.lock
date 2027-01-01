@@ -520,18 +520,32 @@ dependencies = [
 name = "dsl-compositor"
 version = "0.1.0"
 dependencies = [
- "dsl-windows-protocol",
+ "dsl-base-protocol",
+ "dsl-run",
  "dsx-base",
+ "dsx-files",
+ "dsx-guest-windows",
  "dsx-protocol",
  "dsx-transport",
  "libc",
  "smithay",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-scanner",
  "x11rb",
 ]
 
 [[package]]
 name = "dsl-cuda-calls"
 version = "0.1.0"
+
+[[package]]
+name = "dsl-cuda-joined"
+version = "0.1.0"
+dependencies = [
+ "dsl-cuda-calls",
+]
 
 [[package]]
 name = "dsl-cuda-link"
@@ -553,11 +567,75 @@ name = "dsl-first-files"
 version = "0.1.0"
 
 [[package]]
+name = "dsl-gfx"
+version = "0.1.0"
+dependencies = [
+ "dsl-exe-resources",
+ "dsx-gfx-sys",
+ "dsx-process",
+ "dsx-renderer",
+]
+
+[[package]]
 name = "dsl-guest-cuda"
 version = "0.1.0"
 dependencies = [
  "dsl-cuda-calls",
  "dsl-cuda-link",
+]
+
+[[package]]
+name = "dsl-guest-cuda-audit"
+version = "0.1.0"
+
+[[package]]
+name = "dsl-guest-cuda-blas"
+version = "0.1.0"
+dependencies = [
+ "dsl-cuda-calls",
+ "dsl-cuda-joined",
+ "dsl-guest-cuda",
+]
+
+[[package]]
+name = "dsl-guest-cuda-dnn"
+version = "0.1.0"
+dependencies = [
+ "dsl-cuda-calls",
+ "dsl-cuda-joined",
+ "dsl-guest-cuda",
+]
+
+[[package]]
+name = "dsl-guest-cuda-manager"
+version = "0.1.0"
+dependencies = [
+ "dsl-cuda-link",
+]
+
+[[package]]
+name = "dsl-guest-cuda-math"
+version = "0.1.0"
+dependencies = [
+ "dsl-cuda-calls",
+ "dsl-cuda-joined",
+ "dsl-guest-cuda",
+]
+
+[[package]]
+name = "dsl-guest-cuda-runtime"
+version = "0.1.0"
+dependencies = [
+ "dsl-cuda-calls",
+ "dsl-cuda-joined",
+ "dsl-guest-cuda",
+]
+
+[[package]]
+name = "dsl-guest-cuda-services"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
@@ -578,14 +656,17 @@ dependencies = [
  "dsl-host-cuda",
  "dsl-integration-protocol",
  "dsl-run-protocol",
- "dsl-windows-protocol",
  "dsx-api",
  "dsx-base",
  "dsx-files",
+ "dsx-guest-windows",
  "dsx-hal",
+ "dsx-kernel",
  "dsx-memory",
  "dsx-process",
  "dsx-protocol",
+ "dsx-renderer",
+ "dsx-setup",
  "dsx-transport",
  "dsx-window",
  "ed25519-dalek",
@@ -599,6 +680,8 @@ dependencies = [
  "ruzstd",
  "serde_json",
  "sha2 0.11.3",
+ "wayland-protocols",
+ "wayland-server",
  "windows-sys 0.61.2",
  "zbus",
 ]
@@ -611,11 +694,18 @@ dependencies = [
  "dsl-cuda-link",
  "dsl-exe-resources",
  "dsl-guest-cuda",
+ "dsl-guest-cuda-blas",
+ "dsl-guest-cuda-dnn",
+ "dsl-guest-cuda-math",
+ "dsl-guest-cuda-runtime",
  "dsl-guest-nvml",
+ "dsx-api",
  "dsx-base",
  "dsx-files",
  "dsx-memory",
  "dsx-process",
+ "serde_json",
+ "sha2 0.11.3",
  "windows-sys 0.61.2",
 ]
 
@@ -637,6 +727,7 @@ dependencies = [
  "dsl-integration-protocol",
  "dsl-run",
  "dsl-run-protocol",
+ "dsx-base",
  "dsx-files",
  "dsx-process",
  "dsx-protocol",
@@ -650,6 +741,7 @@ name = "dsl-integration"
 version = "0.1.0"
 dependencies = [
  "dsl-integration-protocol",
+ "dsl-run",
  "dsx-base",
  "dsx-files",
  "dsx-protocol",
@@ -707,18 +799,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dsl-windows-protocol"
-version = "0.1.0"
-dependencies = [
- "dsx-protocol",
- "dsx-protocol-schema",
- "dsx-transport",
- "prost",
- "prost-build",
- "protox",
-]
-
-[[package]]
 name = "dsx-api"
 version = "0.1.0"
 dependencies = [
@@ -762,6 +842,25 @@ dependencies = [
  "libc",
  "sha2 0.11.3",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "dsx-gfx-sys"
+version = "0.1.0"
+dependencies = [
+ "dsx-hal",
+]
+
+[[package]]
+name = "dsx-guest-windows"
+version = "0.1.0"
+dependencies = [
+ "dsx-protocol",
+ "dsx-protocol-schema",
+ "dsx-transport",
+ "prost",
+ "prost-build",
+ "protox",
 ]
 
 [[package]]
@@ -864,6 +963,23 @@ dependencies = [
  "libc",
  "windows-sys 0.61.2",
  "zbus",
+]
+
+[[package]]
+name = "dsx-renderer"
+version = "0.1.0"
+dependencies = [
+ "dsx-base",
+ "dsx-gfx-sys",
+ "dsx-hal",
+ "dsx-kernel",
+ "dsx-memory",
+ "dsx-process",
+ "dsx-protocol",
+ "dsx-transport",
+ "dsx-window",
+ "serde_json",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

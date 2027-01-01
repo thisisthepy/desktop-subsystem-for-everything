@@ -13,11 +13,12 @@
 #include <linux/types.h>
 #include <asm-generic/spinlock_types.h>
 #include <asm/stack.h>
+#include <asm/vdso/processor.h>
 
 /* What asm/change_queue.h asks of the kernel for a lock. */
 #define HOSTED_THIS_CPU	hosted_this_cpu
 #define HOSTED_IRQS_ON	hosted_irqs_on
-#define HOSTED_PAUSE()	cpu_relax()
+#define HOSTED_PAUSE()	hosted_pause()
 #ifdef CONFIG_HOSTED_ARM64
 /* The kernel puts a barrier on each side of raw_cmpxchg(). */
 #define HOSTED_LOCK_EXCHANGE(word, old, new)	raw_cmpxchg(word, old, new)
@@ -76,7 +77,8 @@ static __always_inline void arch_spin_unlock(arch_spinlock_t *lock)
 
 static __always_inline int arch_spin_value_unlocked(arch_spinlock_t lock)
 {
-	return !lock.val.counter;
+	/* Who changes what is beside a lock without it leaves what the word says of those that wait. */
+	return !(lock.val.counter & HOSTED_LOCK_OWNER);
 }
 
 static __always_inline int arch_spin_is_locked(arch_spinlock_t *lock)
@@ -124,5 +126,19 @@ void arch_write_unlock(arch_rwlock_t *lock);
 struct task_struct;
 void hosted_sleeps_for(struct task_struct *task);
 extern struct task_struct *hosted_test_sleeper, *hosted_slept_for;
+
+/*
+ * Who wants a mutex or a semaphore waits awake while the task that has it is on a processor (owner_on_cpu()),
+ * as that is mostly through with it before a sleep has even begun. But the processor is a thread of the
+ * host's, which may keep it from running or have it wait for a disk, and says so to nobody. So it is taken
+ * for one that does not run once it was looked at this often with nothing but a pause between: about
+ * as long as sleeping and being woken takes. One that looks at another itself meanwhile runs, and waits for its
+ * turn as this one does: those that wait for one semaphore stand in a row, each behind the one before.
+ */
+#define HOSTED_OWNER_LOOKS	(HOSTED_RELAXES / 2)
+bool hosted_looked_long(int cpu);
+/* How often `cpu` looked at another processor so, as it counts itself. For kernel/lock_wait_test.c. */
+unsigned int hosted_test_looks(int cpu);
+#define vcpu_is_preempted	hosted_looked_long
 
 #endif

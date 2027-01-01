@@ -1,7 +1,7 @@
 //! Where all that a distribution and its user write is: the kernel's `hosted_data` file system, which
 //! has what each file holds in a file of its own in a folder of the host's, and the names, owners and
-//! attributes in a small ext4. That ext4 comes empty from the host, and the distribution's own `mke2fs`
-//! makes it at the first start.
+//! attributes in a small ext4. Its disk comes empty from the host, and the first start makes it
+//! ([`crate::names_disk`]).
 //!
 //! A distribution of DSL's first builds has all of it in one ext4 instead, the old disk. Its files are
 //! copied once, at a start, and the old disk is only read. The distribution has either all of the
@@ -47,14 +47,9 @@ const EXT4: &str = "discard,noinit_itable";
 const FLAGS: libc::c_ulong = libc::MS_NODEV | libc::MS_NOATIME;
 
 /// Mounts the user's files of the distribution `id` at `data`. `place` is the folder of its file
-/// systems, and `system` its publisher's user space.
-pub fn mount_at(data: &Path, id: &str, place: &Path, system: &Path) -> io::Result<()> {
-    let user = User {
-        id,
-        data,
-        place,
-        system,
-    };
+/// systems.
+pub fn mount_at(data: &Path, id: &str, place: &Path) -> io::Result<()> {
+    let user = User { id, data, place };
     if !disks::NAMES.add(id)? {
         return Err(io::Error::other("the user's files are not there"));
     }
@@ -76,7 +71,6 @@ struct User<'a> {
     id: &'a str,
     data: &'a Path,
     place: &'a Path,
-    system: &'a Path,
 }
 
 impl User<'_> {
@@ -88,7 +82,7 @@ impl User<'_> {
     fn mount_files(&self) -> io::Result<()> {
         let (disk, names) = (self.disk(), self.place.join("names"));
         if is_blank(&disk)? {
-            format(&disk, self.system)?;
+            format(&disk)?;
         }
         mount(&disk, &names, "ext4", FLAGS, EXT4)?;
         // The host's files hold what the guest's do and nothing else, and so there is one cache of them.
@@ -200,7 +194,7 @@ impl User<'_> {
                 self.id
             );
         }
-        format(&self.disk(), self.system)
+        format(&self.disk())
     }
 
     /// Tells the host that it may delete the old disk.
@@ -341,56 +335,11 @@ fn holds(disk: &str) -> io::Result<Option<&'static str>> {
     }
 }
 
-/// Makes the ext4 on `disk` with the distribution's own `mke2fs`.
-fn format(disk: &str, system: &Path) -> io::Result<()> {
-    let pid = sys::fork()?;
-    if pid == 0 {
-        // SAFETY: changes this new process alone.
-        let own = match unsafe { libc::unshare(libc::CLONE_NEWNS) } {
-            0 => Ok(()),
-            _ => Err(fail("a namespace of mounts")),
-        };
-        let private = libc::MS_REC | libc::MS_PRIVATE;
-        let made = own
-            .and_then(|()| mount("none", Path::new("/"), "", private, ""))
-            .and_then(|()| mount("/dev", &system.join("dev"), "", libc::MS_BIND, ""))
-            .and_then(|()| mount("proc", &system.join("proc"), "proc", 0, ""))
-            .and_then(|()| std::env::set_current_dir(system))
-            .and_then(|()| sys::chroot_here());
-        let error = match made {
-            Ok(()) => sys::exec(
-                &[
-                    "/sbin/mke2fs",
-                    "-F",
-                    "-q",
-                    "-t",
-                    "ext4",
-                    // Every block may be a file's inode, as no file has its contents here. Nothing is
-                    // kept back for root, and the journal stays small.
-                    "-i",
-                    "4096",
-                    "-m",
-                    "0",
-                    "-J",
-                    "size=64",
-                    "-E",
-                    "lazy_itable_init=1,lazy_journal_init=1,nodiscard",
-                    disk,
-                ]
-                .map(str::to_owned),
-                &["PATH=/usr/sbin:/usr/bin:/sbin:/bin"],
-            ),
-            Err(error) => error,
-        };
-        sys::say(&format!("dsl-init: {error}"));
-        sys::end(1);
-    }
-    match sys::wait(pid)? {
-        0 => Ok(()),
-        status => Err(io::Error::other(format!(
-            "mke2fs made no file system on {disk} ({status:#x})"
-        ))),
-    }
+/// Makes the ext4 on `disk`.
+fn format(disk: &str) -> io::Result<()> {
+    let made = (fs::File::options().read(true).write(true).open(disk))
+        .and_then(|mut disk| crate::names_disk::write(&mut disk));
+    made.map_err(|why| io::Error::new(why.kind(), format!("no file system on {disk}: {why}")))
 }
 
 #[cfg(test)]

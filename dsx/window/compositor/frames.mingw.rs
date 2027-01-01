@@ -397,9 +397,13 @@ impl<T: FrameTarget> FrameRouter<T> {
 
     /// The window of `display_id` and a texture of it a read-back frame of `width` x `height`
     /// pixels fits, kept as the one the display's frames go to; `None` drops the frame.
-    fn give_pixel_texture(&self, display_id: u32, width: u32, height: u32) -> Option<Given<T>> {
-        let no_secure_layer = holds_no_secure_layer(display_id);
-        let display_id = task_display(display_id);
+    fn give_pixel_texture(
+        &self,
+        display_id: u32,
+        no_secure_layer: bool,
+        width: u32,
+        height: u32,
+    ) -> Option<Given<T>> {
         let window = self
             .routes
             .lock()
@@ -484,10 +488,17 @@ pub trait DisplaySink: Send + Sync {
     fn pixel_target(&self, display_id: u32, width: u32, height: u32) -> Option<isize>;
 }
 
-impl<T: FrameTarget + 'static> DisplaySink for FrameRouter<T> {
-    fn target(&self, display_id: u32, width: u32, height: u32) -> Option<isize> {
-        let no_secure_layer = holds_no_secure_layer(display_id);
-        let display_id = task_display(display_id);
+/// The calls of [`DisplaySink`] by the display itself, for whoever knows it from elsewhere than the
+/// renderer's own numbers: any number is a display here.
+impl<T: FrameTarget> FrameRouter<T> {
+    /// [`DisplaySink::target`]. `no_secure_layer`: the frame is known to hold none.
+    pub fn target_of(
+        &self,
+        display_id: u32,
+        no_secure_layer: bool,
+        width: u32,
+        height: u32,
+    ) -> Option<isize> {
         let window = self
             .routes
             .lock()
@@ -515,8 +526,8 @@ impl<T: FrameTarget + 'static> DisplaySink for FrameRouter<T> {
         handle
     }
 
-    fn set(&self, display_id: u32) -> u32 {
-        let display_id = task_display(display_id);
+    /// [`DisplaySink::set`].
+    pub fn set_of(&self, display_id: u32) -> u32 {
         // While frames are read back the handle given is the section's, not the texture's.
         if let Some((set, _)) = self
             .sections
@@ -533,8 +544,8 @@ impl<T: FrameTarget + 'static> DisplaySink for FrameRouter<T> {
             .map_or(0, |(_, texture)| T::set(texture))
     }
 
-    fn frame(&self, display_id: u32, content: (u32, u32)) {
-        let display_id = task_display(display_id);
+    /// [`DisplaySink::frame`].
+    pub fn frame_of(&self, display_id: u32, content: (u32, u32)) {
         self.frame_came();
         let given = self
             .given
@@ -563,19 +574,15 @@ impl<T: FrameTarget + 'static> DisplaySink for FrameRouter<T> {
         }
     }
 
-    fn pixels(&self, display_id: u32, width: u32, height: u32, rgba: &[u8]) {
-        // The renderer runs in this process: the frame goes straight into the texture.
-        let Some((window, texture)) = self.give_pixel_texture(display_id, width, height) else {
-            return;
-        };
-        if window.upload(&texture, rgba, (width, height)) {
-            self.frame(display_id, (width, height));
-        }
-    }
-
-    fn pixel_target(&self, display_id: u32, width: u32, height: u32) -> Option<isize> {
-        let given = self.give_pixel_texture(display_id, width, height);
-        let display_id = task_display(display_id);
+    /// [`DisplaySink::pixel_target`], with `no_secure_layer` as for [`FrameRouter::target_of`].
+    pub fn pixel_target_of(
+        &self,
+        display_id: u32,
+        no_secure_layer: bool,
+        width: u32,
+        height: u32,
+    ) -> Option<isize> {
+        let given = self.give_pixel_texture(display_id, no_secure_layer, width, height);
         let mut sections = self.sections.lock().unwrap_or_else(|e| e.into_inner());
         if given.is_none() {
             sections.remove(&display_id);
@@ -618,6 +625,39 @@ impl<T: FrameTarget + 'static> DisplaySink for FrameRouter<T> {
         sections
             .get(&display_id)
             .map(|(_, section)| section.handle())
+    }
+}
+
+impl<T: FrameTarget + 'static> DisplaySink for FrameRouter<T> {
+    fn target(&self, display_id: u32, width: u32, height: u32) -> Option<isize> {
+        let known = holds_no_secure_layer(display_id);
+        self.target_of(task_display(display_id), known, width, height)
+    }
+
+    fn set(&self, display_id: u32) -> u32 {
+        self.set_of(task_display(display_id))
+    }
+
+    fn frame(&self, display_id: u32, content: (u32, u32)) {
+        self.frame_of(task_display(display_id), content);
+    }
+
+    fn pixels(&self, display_id: u32, width: u32, height: u32, rgba: &[u8]) {
+        let known = holds_no_secure_layer(display_id);
+        let display_id = task_display(display_id);
+        // The renderer runs in this process: the frame goes straight into the texture.
+        let Some((window, texture)) = self.give_pixel_texture(display_id, known, width, height)
+        else {
+            return;
+        };
+        if window.upload(&texture, rgba, (width, height)) {
+            self.frame_of(display_id, (width, height));
+        }
+    }
+
+    fn pixel_target(&self, display_id: u32, width: u32, height: u32) -> Option<isize> {
+        let known = holds_no_secure_layer(display_id);
+        self.pixel_target_of(task_display(display_id), known, width, height)
     }
 }
 
@@ -972,5 +1012,18 @@ mod tests {
         assert!(said[0].contains("1228800 bytes"));
         assert!(said[0].contains("os error 8"));
         assert!(said[0].contains("keeps its last frame"));
+    }
+
+    #[test]
+    fn x_fr9_a_window_may_be_known_by_a_display_of_any_number() {
+        let router = FrameRouter::new(QUIET);
+        // As the renderer numbers them, the two would be one: 64 says something else there.
+        let (one, other) = (Window::new(100), Window::new(200));
+        router.set_routes([(1, Arc::clone(&one)), (1 + 64, Arc::clone(&other))]);
+        assert_eq!(router.target_of(1 + 64, true, 8, 8), Some(208));
+        router.frame_of(1 + 64, (8, 8));
+        assert!(one.shown.lock().unwrap().is_empty());
+        assert_eq!(*other.shown.lock().unwrap(), [(208, (8, 8), (8, 8))]);
+        assert_eq!(router.set_of(1 + 64), 8);
     }
 }

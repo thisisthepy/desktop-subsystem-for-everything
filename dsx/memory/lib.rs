@@ -51,6 +51,8 @@ pub mod file;
 mod fixed;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod gather;
+#[cfg(any(windows, target_os = "macos"))]
+mod gone;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod groups;
 #[cfg_attr(windows, path = "held.mingw.rs")]

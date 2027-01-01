@@ -66,11 +66,11 @@ pub trait Disk {
     }
 }
 
-/// The disk of a start, and the driver for it, which is this project's own.
+/// The disk of a start, and the drivers that are this project's own: each with its path below the folder of the system.
 #[derive(Clone, Copy)]
 pub struct Own<'a> {
     pub disk: &'a dyn Disk,
-    pub driver: &'a [u8],
+    pub drivers: &'a [(&'a str, &'a [u8])],
 }
 
 /// How often the disk was asked, and for how much.
@@ -158,12 +158,26 @@ pub fn answer(
     }
 }
 
-/// The settings `file` of a new system for a guest that starts from our disk.
-pub fn for_a_start(file: &[u8]) -> Result<Vec<u8>, String> {
+/// Which of our drivers have their files on the disk of the guest, beside that of the disk itself.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OnDisk {
+    pub has_screen: bool,
+    pub has_input: bool,
+}
+
+/// The settings `file` of a new system for a guest that starts from our disk. Its other drivers
+/// of ours are those of `own` whose files are on the disk.
+pub fn for_a_start(file: &[u8], own: OnDisk) -> Result<Vec<u8>, String> {
     let hive = Hive::read(file)?;
     let set = current(&hive)?;
     let mut more = Settings::default();
     add_to_system(&mut more, &set);
+    if own.has_screen {
+        crate::screen::add_to_system(&mut more, &set);
+    }
+    if own.has_input {
+        crate::input::add_to_system(&mut more, &set);
+    }
     // There is no file for what has no room in memory: the guest's memory is the host's own, which has one already.
     // A user who wants none says it so too.
     let memory = more.key(&format!(r"{set}\Control\Session Manager\Memory Management"));
@@ -283,10 +297,39 @@ pub fn with_versions_of(file: &[u8], own: &[u8], below: &str) -> Result<Vec<u8>,
 /// What ends the first start: it is no installer any more, and the next start is an ordinary one. The programs are the
 /// system's own. Windows starts anew when this has ended. The second is done only after the first, so a start that is
 /// broken off in between ends as a first one again.
+///
+/// Before that it says which workgroup the computer is in ([`first_file`]). What came of it is in a file beside that one,
+/// and a computer that is in none still starts.
 const END_OF_FIRST: &str = concat!(
-    r"cmd /d /c reg add HKLM\SYSTEM\Setup /v SystemSetupInProgress /t REG_DWORD /d 0 /f",
+    r"cmd /d /c reg import C:\Windows\Setup\DSW\first.reg >C:\Windows\Setup\DSW\first.log 2>&1",
+    r"&reg add HKLM\SYSTEM\Setup /v SystemSetupInProgress /t REG_DWORD /d 0 /f",
     r"&&reg add HKLM\SYSTEM\Setup /v SetupType /t REG_DWORD /d 0 /f"
 );
+
+/// Where the file of the first start is, below the top of the disk.
+pub const FIRST_FILE: &str = r"Windows\Setup\DSW\first.reg";
+
+/// What the first start adds to the settings once Windows made its own secrets: the workgroup of the computer.
+///
+/// Windows makes the domain of its own accounts itself, and only its installer says what the computer is a member of. A
+/// computer that is a member of nothing at all logs nobody on, since there is no domain. The name is the one that every
+/// computer gets whose user gives no other. It is written down as the name of the computer's own domain is there: how long
+/// it is, how much room it has, where it begins, and the name. A workgroup has no identity, unlike a domain.
+pub fn first_file() -> Vec<u8> {
+    const WORKGROUP: &str = "WORKGROUP";
+    let name = settings::wide(WORKGROUP);
+    let room = name.len() as u16;
+    let lens = [room - 2, room].map(u16::to_le_bytes).concat();
+    let bytes = [&lens[..], &8u32.to_le_bytes(), &name].concat();
+    let bytes: Vec<String> = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    let text = format!(
+        "\u{FEFF}Windows Registry Editor Version 5.00\r\n\r\n\
+         [HKEY_LOCAL_MACHINE\\SECURITY\\Policy\\PolPrDmN]\r\n@=hex(0):{}\r\n\r\n\
+         [HKEY_LOCAL_MACHINE\\SECURITY\\Policy\\PolPrDmS]\r\n@=hex(0):\r\n",
+        bytes.join(",")
+    );
+    text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+}
 
 /// Whether the next start with the settings `file` is the first one still.
 pub fn is_first_start(file: &[u8]) -> Result<bool, String> {
@@ -562,6 +605,26 @@ mod tests {
     }
 
     #[test]
+    fn w_fr4_a_new_system_is_in_the_workgroup_that_every_computer_begins_in() {
+        let file = first_file();
+        let units: Vec<u16> = file
+            .chunks_exact(2)
+            .map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
+            .collect();
+        let text = String::from_utf16(&units).unwrap();
+        let mut lines = text.lines();
+        let first = lines.next();
+        assert_eq!(first, Some("\u{FEFF}Windows Registry Editor Version 5.00"));
+        // As the domain of the computer's own accounts is there: `10 00 12 00 08 00 00 00` before eight letters.
+        let name = lines.find(|line| line.starts_with("@=")).unwrap();
+        let expected = "@=hex(0):12,00,14,00,08,00,00,00,57,00,4f,00,52,00,4b,00,47,00,52,00,4f,00,55,00,50,00,00,00";
+        assert_eq!(name, expected);
+        assert_eq!(lines.next_back(), Some("@=hex(0):"));
+        let (_, file) = FIRST_FILE.split_once('\\').unwrap();
+        assert!(END_OF_FIRST.contains(&format!(r"reg import C:\Windows\{file} >")));
+    }
+
+    #[test]
     fn w_fr9_the_guest_does_not_compress_the_memory_that_the_host_does() {
         let file = programs_for_a_start(&Settings::default().file("SOFTWARE")).unwrap();
         whole::check(&file).unwrap();
@@ -574,12 +637,26 @@ mod tests {
 
     #[test]
     fn w_fr8_the_disks_driver_begins_with_the_kernel_by_the_settings() {
-        let system = for_a_start(&made::system()).unwrap();
+        let all = OnDisk {
+            has_screen: true,
+            has_input: true,
+        };
+        let system = for_a_start(&made::system(), all).unwrap();
         let hive = Hive::read(&system).unwrap();
         let drivers = first(&hive, "ControlSet001", None);
-        assert_eq!(drivers.len(), 1);
-        assert_eq!((&*drivers[0].path, drivers[0].list), (PATH, List::Boot));
+        let paths: Vec<_> = drivers.iter().map(|one| &*one.path).collect();
+        assert_eq!(paths, [PATH]);
+        assert!(drivers.iter().all(|one| one.list == List::Boot));
         assert!(drivers[0].is_critical);
+        // The others come with their devices, from the disk, and only where their files are.
+        let without = for_a_start(&made::system(), OnDisk::default()).unwrap();
+        let without = Hive::read(&without).unwrap();
+        for name in ["dswscreen", "dswinput"] {
+            let service = format!(r"ControlSet001\Services\{name}");
+            let found = hive.key(&service).unwrap();
+            assert_eq!(found.number("Start"), Some(3), "{name}");
+            assert!(without.key(&service).is_none(), "{name}");
+        }
         assert!(is_first_start(&system).unwrap());
         assert!(!is_first_start(&made::system()).unwrap());
         // Windows makes the accounts and the secrets itself while it is being installed, and that has an end.
@@ -595,7 +672,7 @@ mod tests {
         let key = has_name.key(r"ControlSet001\Control\ComputerName\ComputerName");
         key.text("ComputerName", "GUEST");
         let has_name = settings::with(&made::system(), &has_name).unwrap();
-        let has_name = for_a_start(&has_name).unwrap();
+        let has_name = for_a_start(&has_name, OnDisk::default()).unwrap();
         let key = Hive::read(&has_name).unwrap().key(parameters).unwrap();
         for one in ["Hostname", "NV Hostname"] {
             assert_eq!(key.text(one).as_deref(), Some("GUEST"));
@@ -603,7 +680,7 @@ mod tests {
         let mut copied = Settings::default();
         copied.key("Setup").number("Respecialize", 1);
         let copied = settings::with(&made::system(), &copied).unwrap();
-        let copied = for_a_start(&copied).unwrap();
+        let copied = for_a_start(&copied, OnDisk::default()).unwrap();
         let key = Hive::read(&copied).unwrap().key("Setup").unwrap();
         assert_eq!(key.number("Respecialize"), Some(0));
         let end = setup.text("CmdLine").unwrap();

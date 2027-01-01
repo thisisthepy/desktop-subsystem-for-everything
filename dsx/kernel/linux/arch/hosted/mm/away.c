@@ -24,6 +24,7 @@
 #include <linux/page-isolation.h>
 #include <linux/sched.h>
 
+#include <asm/aside.h>
 #include <asm/host.h>
 #include <asm/own.h>
 #include <asm/records.h>
@@ -167,7 +168,7 @@ static unsigned long close_held(unsigned int count)
 		asked[at][0] = held[at].pfn << PAGE_SHIFT;
 		asked[at][1] = held[at].away;
 	}
-	went = hosted_host->pieces_away(&asked[0][0], count);
+	went = hosted_aside_one(HOSTED_ASIDE_PIECES_AWAY, (unsigned long)&asked[0][0], count);
 	for (at = 0; at < count; at++)
 		let_go(&held[at], !asked[at][1]);
 	return went;

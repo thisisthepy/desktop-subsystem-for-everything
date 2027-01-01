@@ -24,7 +24,7 @@
  *
  * It also checks that limits on the time on a processor hold for a program that makes no calls, and
  * that whoever reads how long it ran finds what it ran until then. Threads that let go of the same memory
- * at once each find nothing there when their own call is over.
+ * at once each find nothing there when their own call is over. No thread reaches a page that was taken from it.
  *
  * On x86-64 the first two lines tell where a call's time goes. `cpuid` leaves the compartment and is
  * answered in the program's own host process, so it costs the way out and back alone. A system
@@ -59,6 +59,7 @@ typedef unsigned int half;
 #define NONE (~0UL)
 #define TICK 10000000UL		/* what Linux tells programs times in: a hundredth of a second */
 #define REMOVE_DIRECTORY 0x200
+#define FUTEX_WAIT 0
 #define FUTEX_WAIT_OWN 128
 #define FUTEX_WAKE_OWN 129
 #define AT_CWD (-100)
@@ -83,11 +84,12 @@ typedef unsigned int half;
 enum { READ = 0, WRITE = 1, MREMAP = 25, MMAP = 9, MPROTECT = 10, MUNMAP = 11, GETPPID = 110, CLONE = 56,
        EXECVE = 59, EXIT = 60, WAIT4 = 61, FUTEX = 202, SETAFFINITY = 203, GETAFFINITY = 204,
        SOCKETPAIR = 53, CLOCK = 228, EXIT_ALL = 231, OPENAT = 257, GETPID = 39, KILL = 62, SIGACTION = 13,
-       PIPE = 293, GETRUSAGE = 98, MKNODAT = 259, UNLINKAT = 263, MKDIRAT = 258,
+       SET_TID_ADDRESS = 218, PIPE = 293, GETRUSAGE = 98, MKNODAT = 259, UNLINKAT = 263, MKDIRAT = 258,
        PRLIMIT = 302, SETITIMER = 38, NANOSLEEP = 35, MOUNT = 165, UMOUNT = 166, CLOSE = 3,
        GETITIMER = 36, TIMES = 100, TIMER_CREATE = 222, TIMER_SETTIME = 223, TIMER_GETTIME = 224,
        SOCKET = 41, SENDTO = 44, RECVFROM = 45, SENDMSG = 46, GETUID = 102, PPOLL = 271,
-       PREAD = 17, PWRITE = 18, MEMFD = 319, MADVISE = 28, MINCORE = 27 };
+       PREAD = 17, PWRITE = 18, MEMFD = 319, MADVISE = 28, MINCORE = 27,
+       IOCTL = 16, USERFAULTFD = 323 };
 
 static long call(long number, long a, long b, long c, long d, long e, long f)
 {
@@ -173,18 +175,92 @@ __asm__(
 "	.globl handled\n"
 "handled:	movl $15, %eax\n"
 "	syscall\n"
-"	ud2\n");
+"	ud2\n"
+/* signals_itself(): the sixteen vectors, and rbx, r12 to r15, rdx, r8 and r9. */
+"	.globl signals_itself\n"
+"signals_itself:	pushq %rbx\n"
+"	pushq %r12\n"
+"	pushq %r13\n"
+"	pushq %r14\n"
+"	pushq %r15\n"
+"	pushq %rdx\n"
+"	.irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15\n"
+"	movdqu \\n * 16(%rsi), %xmm\\n\n"
+"	.endr\n"
+"	movq 256(%rsi), %rbx\n"
+"	movq 264(%rsi), %r12\n"
+"	movq 272(%rsi), %r13\n"
+"	movq 280(%rsi), %r14\n"
+"	movq 288(%rsi), %r15\n"
+"	movq 296(%rsi), %rdx\n"
+"	movq 304(%rsi), %r8\n"
+"	movq 312(%rsi), %r9\n"
+"	movl $10, %esi\n"
+"	movl $62, %eax\n"
+"	syscall\n"
+"	popq %rcx\n"
+"	.irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15\n"
+"	movdqu %xmm\\n, \\n * 16(%rcx)\n"
+"	.endr\n"
+"	movq %rbx, 256(%rcx)\n"
+"	movq %r12, 264(%rcx)\n"
+"	movq %r13, 272(%rcx)\n"
+"	movq %r14, 280(%rcx)\n"
+"	movq %r15, 288(%rcx)\n"
+"	movq %rdx, 296(%rcx)\n"
+"	movq %r8, 304(%rcx)\n"
+"	movq %r9, 312(%rcx)\n"
+"	popq %r15\n"
+"	popq %r14\n"
+"	popq %r13\n"
+"	popq %r12\n"
+"	popq %rbx\n"
+"	ret\n"
+"	.globl spoils_vectors\n"
+"spoils_vectors:\n"
+"	.irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15\n"
+"	pcmpeqd %xmm\\n, %xmm\\n\n"
+"	.endr\n"
+"	ret\n");
+
+#define VECTOR_WORDS 32UL
+/* In words of the context a handler is given: rdx, and where the extended state is. */
+#define FRAME_THIRD 17
+#define FRAME_THIRD_KEPT (VECTOR_WORDS + 5)
+/*
+ * The words there of the fourth vector, and what breaks the state: MXCSR's bits, which parts there are, the word
+ * behind that, which is a zero, and MXCSR's bits where no part has values.
+ */
+#define STATE_VECTOR 26
+static word *state_of(word *context)
+{
+	return (word *)context[28];
+}
+static void breaks(word *context, int how)
+{
+	word *state = state_of(context);
+
+	if (how == 0 || how == 3)
+		((half *)state)[6] = ~0U;
+	if (how == 1)
+		state[64] = ~0UL;
+	if (how == 2)
+		state[65] = 1;
+	if (how == 3)
+		state[64] = 0;
+}
 
 #elif defined(__aarch64__)
 
 enum { READ = 63, WRITE = 64, MREMAP = 216, MMAP = 222, MPROTECT = 226, MUNMAP = 215, GETPPID = 173, CLONE = 220,
        EXECVE = 221, EXIT = 93, WAIT4 = 260, FUTEX = 98, SETAFFINITY = 122, GETAFFINITY = 123,
        SOCKETPAIR = 199, CLOCK = 113, EXIT_ALL = 94, OPENAT = 56, GETPID = 172, KILL = 129, SIGACTION = 134,
-       PIPE = 59, GETRUSAGE = 165, MKNODAT = 33, UNLINKAT = 35, MKDIRAT = 34,
+       SET_TID_ADDRESS = 96, PIPE = 59, GETRUSAGE = 165, MKNODAT = 33, UNLINKAT = 35, MKDIRAT = 34,
        PRLIMIT = 261, SETITIMER = 103, NANOSLEEP = 101, MOUNT = 40, UMOUNT = 39, CLOSE = 57,
        GETITIMER = 102, TIMES = 153, TIMER_CREATE = 107, TIMER_SETTIME = 110, TIMER_GETTIME = 108,
        SOCKET = 198, SENDTO = 206, RECVFROM = 207, SENDMSG = 211, GETUID = 174, PPOLL = 73,
-       PREAD = 67, PWRITE = 68, MEMFD = 279, MADVISE = 233, MINCORE = 232 };
+       PREAD = 67, PWRITE = 68, MEMFD = 279, MADVISE = 233, MINCORE = 232,
+       IOCTL = 29, USERFAULTFD = 282 };
 
 static long call(long number, long a, long b, long c, long d, long e, long f)
 {
@@ -267,7 +343,73 @@ __asm__(
 "	.globl handled\n"
 "handled:	mov x8, #139\n"
 "	svc #0\n"
-"	brk #1\n");
+"	brk #1\n"
+/* signals_itself(): the first sixteen vectors, and x19 to x23, x2, x3 and x4. */
+"	.globl signals_itself\n"
+"signals_itself:	stp x19, x20, [sp, #-128]!\n"
+"	stp x21, x22, [sp, #16]\n"
+"	stp x23, x2, [sp, #32]\n"
+"	stp d8, d9, [sp, #48]\n"
+"	stp d10, d11, [sp, #64]\n"
+"	stp d12, d13, [sp, #80]\n"
+"	stp d14, d15, [sp, #96]\n"
+"	.irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15\n"
+"	ldr q\\n, [x1, #\\n * 16]\n"
+"	.endr\n"
+"	ldp x19, x20, [x1, #256]\n"
+"	ldp x21, x22, [x1, #272]\n"
+"	ldp x23, x2, [x1, #288]\n"
+"	ldp x3, x4, [x1, #304]\n"
+"	mov x1, #10\n"
+"	mov x8, #129\n"
+"	svc #0\n"
+"	ldr x5, [sp, #40]\n"
+"	.irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15\n"
+"	str q\\n, [x5, #\\n * 16]\n"
+"	.endr\n"
+"	stp x19, x20, [x5, #256]\n"
+"	stp x21, x22, [x5, #272]\n"
+"	stp x23, x2, [x5, #288]\n"
+"	stp x3, x4, [x5, #304]\n"
+"	ldp d14, d15, [sp, #96]\n"
+"	ldp d12, d13, [sp, #80]\n"
+"	ldp d10, d11, [sp, #64]\n"
+"	ldp d8, d9, [sp, #48]\n"
+"	ldr x23, [sp, #32]\n"
+"	ldp x21, x22, [sp, #16]\n"
+"	ldp x19, x20, [sp], #128\n"
+"	ret\n"
+/* A handler keeps d8 to d15 for whoever calls it, but nobody calls this one. */
+"	.globl spoils_vectors\n"
+"spoils_vectors:\n"
+"	.irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15\n"
+"	movi v\\n\\().16b, #255\n"
+"	.endr\n"
+"	ret\n");
+
+#define VECTOR_WORDS 32UL
+/* In words of the context a handler is given: x2. The records begin at the 58th. */
+#define FRAME_THIRD 25
+#define FRAME_THIRD_KEPT (VECTOR_WORDS + 5)
+#define STATE_VECTOR 8
+static word *state_of(word *context)
+{
+	return context + 58;
+}
+/* The first record has a length that none has or none at all, is of a kind that nobody knows, or is the end. */
+static void breaks(word *context, int how)
+{
+	half *record = (half *)state_of(context);
+
+	if (how == 0)
+		record[1] = 24;
+	if (how == 1 || how == 3)
+		record[1] = 0;
+	if (how == 2)
+		record[0] = 0x12345678;
+	if (how == 3)
+		record[0] = 0;
+}
 
 #else
 #error "this processor has no calls here"
@@ -499,6 +641,9 @@ static void on_signal(int signal)
  * A signal the program sends itself: the call, the handler's frame with the thread's whole state in
  * it, and the way back from it, which gives the thread that state again.
  */
+static void ends_with(half status, half wanted, const char *what);
+static half child_that(void (*does)(void));
+
 static void time_signals(word rounds)
 {
 	/* SA_RESTORER: the handler returns to `handled`. No signal is held back meanwhile. */
@@ -519,6 +664,84 @@ static void time_signals(word rounds)
 		must(-1, "a signal was not handled");
 	tell("a signal of its own, handled", rounds, 2000);
 	say_calls(rounds);
+}
+
+/*
+ * x_fr33_a_handler_gives_the_thread_back_what_it_had
+ *
+ * A handler that spoils the vectors leaves the thread with its own, what it writes to its frame is what the
+ * thread has then, and a frame that no processor takes ends the program and nothing else.
+ */
+#define KEPT 40UL
+/* Loads what `with` has, sends this process, which is `self`, a signal, and writes what it has then to `after`. */
+void signals_itself(long self, const word *with, word *after);
+void spoils_vectors(void);
+
+/* The ways that breaks() has. */
+#define WAYS_TO_BREAK 4
+static enum { SPOILS, CHANGES, BREAKS } handler_does;
+static int breaks_how;
+
+static void on_signal_with(int signal, void *about, word *context)
+{
+	(void)signal;
+	(void)about;
+	signals++;
+	if (handler_does == CHANGES) {
+		context[FRAME_THIRD] = 12345;
+		state_of(context)[STATE_VECTOR] = 54321;
+	}
+	if (handler_does == BREAKS)
+		breaks(context, breaks_how);
+	spoils_vectors();
+}
+
+static void takes_signals(void)
+{
+	/* SA_SIGINFO and SA_RESTORER. */
+	struct { void (*handler)(int, void *, word *); word flags; void (*restorer)(void); word held; } action = {
+		on_signal_with, 0x04000004, handled, 0,
+	};
+	long self = call(GETPID, 0, 0, 0, 0, 0, 0);
+	word with[KEPT], after[KEPT], at, round;
+
+	must(call(SIGACTION, SIGUSR1, (long)&action, 0, sizeof(action.held), 0, 0), "rt_sigaction");
+	for (at = 0; at < KEPT; at++)
+		with[at] = (at + 1) * 0x9e3779b97f4a7c15UL;
+	for (round = 0; round < 64; round++) {
+		signals = 0;
+		signals_itself(self, with, after);
+		if (signals != 1)
+			leave(2);
+		for (at = 0; at < KEPT; at++) {
+			word is = with[at];
+
+			if (handler_does == CHANGES && at == FRAME_THIRD_KEPT)
+				is = 12345;
+			/* The first half of the fourth vector. */
+			if (handler_does == CHANGES && at == 6)
+				is = 54321;
+			if (after[at] != is)
+				leave(3);
+		}
+	}
+	leave(ANSWER);
+}
+
+static void check_signals(void)
+{
+	half status;
+
+	handler_does = SPOILS;
+	ends_with(child_that(takes_signals), ANSWER << 8, "a program whose handler spoils the vectors");
+	handler_does = CHANGES;
+	ends_with(child_that(takes_signals), ANSWER << 8, "a program whose handler changes its frame");
+	handler_does = BREAKS;
+	for (breaks_how = 0; breaks_how < WAYS_TO_BREAK; breaks_how++) {
+		status = child_that(takes_signals);
+		/* With or without a dump of its memory. */
+		ends_with(status & 0x7f, 11, "a program whose handler breaks its frame");
+	}
 }
 
 /*
@@ -604,6 +827,23 @@ static void await_turn(half mine)
 /* What the other threads do instead of taking turns, NULL when they do that. */
 static void (*others_do)(void);
 
+/* 1 from before a thread is made until the kernel is done with it, once the thread said that this is its word. */
+static half thread_there;
+
+static void ends_at_once(void)
+{
+	call(SET_TID_ADDRESS, (long)&thread_there, 0, 0, 0, 0, 0);
+	for (;;)
+		call(EXIT, 0, 0, 0, 0, 0, 0);
+}
+
+static void await_end(void)
+{
+	/* The kernel wakes who waits for the word, by its page, as anybody's. */
+	while (__atomic_load_n(&thread_there, __ATOMIC_SEQ_CST))
+		call(FUTEX, (long)&thread_there, FUTEX_WAIT, 1, 0, 0, 0);
+}
+
 void other(void);
 void other(void)
 {
@@ -627,14 +867,14 @@ void other(void)
 				(void)*(volatile char *)(meanwhile + at * PAGE);
 		}
 	}
-	for (;;)
-		call(EXIT, 0, 0, 0, 0, 0, 0);
+	ends_at_once();
 }
 
 static void time_wakes(word rounds)
 {
 	word at, from;
 
+	thread_there = 1;
 	must(start_thread((word)(stack + sizeof(stack))), "a thread");
 	for (at = 0; at < rounds; at++) {
 		from = counter();
@@ -652,7 +892,66 @@ static void time_wakes(word rounds)
 		await_turn(0);
 	}
 	pass_turn(2);
+	/* The next one has its stack. */
+	await_end();
 	tell("a sleeping thread woken, the call alone", rounds, 10000);
+}
+
+/* What the thread that sends a byte back reads from and writes to, a pipe each. */
+static half there_pipe[2], back_pipe[2];
+
+static void sends_back(void)
+{
+	char byte;
+
+	while (call(READ, there_pipe[0], (long)&byte, 1, 0, 0, 0) == 1)
+		must(call(WRITE, back_pipe[1], (long)&byte, 1, 0, 0, 0), "write");
+	ends_at_once();
+}
+
+/*
+ * What a binder call and a lock that is handed over have in them: the caller sleeps until the other
+ * thread has woken and answered. And a thread as a program makes one for a short task, from the call to
+ * the word that it is gone.
+ */
+static void time_threads(word rounds)
+{
+	word at, from;
+	char byte = 0;
+
+	must(call(PIPE, (long)there_pipe, 0, 0, 0, 0, 0), "pipe2");
+	must(call(PIPE, (long)back_pipe, 0, 0, 0, 0, 0), "pipe2");
+	others_do = sends_back;
+	thread_there = 1;
+	must(start_thread((word)(stack + sizeof(stack))), "a thread");
+	count_calls();
+	for (at = 0; at < rounds; at++) {
+		from = counter();
+		must(call(WRITE, there_pipe[1], (long)&byte, 1, 0, 0, 0), "write");
+		must(call(READ, back_pipe[0], (long)&byte, 1, 0, 0, 0), "read");
+		took[at] = counter() - from;
+	}
+	tell("a byte to another thread and back", rounds, 10000);
+	say_calls(rounds);
+	must(call(CLOSE, there_pipe[1], 0, 0, 0, 0, 0), "close");
+	await_end();
+	must(call(CLOSE, there_pipe[0], 0, 0, 0, 0, 0), "close");
+	must(call(CLOSE, back_pipe[0], 0, 0, 0, 0, 0), "close");
+	must(call(CLOSE, back_pipe[1], 0, 0, 0, 0, 0), "close");
+
+	others_do = ends_at_once;
+	rounds /= 4;
+	count_calls();
+	for (at = 0; at < rounds; at++) {
+		from = counter();
+		thread_there = 1;
+		must(start_thread((word)(stack + sizeof(stack))), "a thread");
+		await_end();
+		took[at] = counter() - from;
+	}
+	others_do = 0;
+	tell("a thread made, ended and waited for", rounds, 20000);
+	say_calls(rounds);
 }
 
 static void time_pages(word rounds)
@@ -2857,6 +3156,331 @@ static void lets_go_beside_others(void)
 	let_go_beside();
 }
 
+/*
+ * What each change of a program's memory takes, alone and while other threads of the program run: they have to
+ * forget what went.
+ */
+#define CHANGED 256UL
+#define MOVES_ONLY_PAGES 7	/* MREMAP_MAYMOVE | MREMAP_FIXED | MREMAP_DONTUNMAP */
+static word change_rounds;
+static half begun;
+
+static void runs_beside(void)
+{
+	__atomic_add_fetch(&begun, 1, __ATOMIC_SEQ_CST);
+	for (;;)
+		steps(1000);
+}
+
+static void says_it_began(void)
+{
+	__atomic_add_fetch(&begun, 1, __ATOMIC_SEQ_CST);
+	for (;;)
+		call(EXIT, 0, 0, 0, 0, 0, 0);
+}
+
+static void touch(char *pages, word count)
+{
+	word at;
+
+	for (at = 0; at < count; at++)
+		*(volatile char *)(pages + at * PAGE) = 1;
+}
+
+static void unmap(char *pages, word count)
+{
+	must(call(MUNMAP, (long)pages, (long)(count * PAGE), 0, 0, 0, 0), "munmap");
+}
+
+static void not_needed(char *pages, word count)
+{
+	must(call(MADVISE, (long)pages, (long)(count * PAGE), NOT_NEEDED, 0, 0, 0), "madvise");
+}
+
+static void time_changes(const char *const *what)
+{
+	word at, from, rounds = change_rounds;
+	char *pages, *second, *was;
+
+	for (at = 0; at < rounds; at++) {
+		pages = map(CHANGED, READ_WRITE);
+		touch(pages + at * 37 % CHANGED * PAGE, 1);
+		from = counter();
+		touch(pages + (at * 37 + 91) % CHANGED * PAGE, 1);
+		took[at] = counter() - from;
+		unmap(pages, CHANGED);
+	}
+	tell(what[0], rounds, 10000);
+	for (at = 0; at < rounds; at++) {
+		pages = map(1, READ_WRITE);
+		touch(pages, 1);
+		from = counter();
+		unmap(pages, 1);
+		took[at] = counter() - from;
+	}
+	tell(what[1], rounds, 10000);
+	pages = map(CHANGED, READ_WRITE);
+	touch(pages, CHANGED);
+	for (at = 0; at < rounds; at++) {
+		from = counter();
+		protect(pages, 1, READ_ONLY);
+		protect(pages, 1, READ_WRITE);
+		touch(pages, 1);
+		took[at] = counter() - from;
+	}
+	tell(what[2], rounds, 10000);
+	for (at = 0; at < rounds; at++) {
+		touch(pages, 1);
+		from = counter();
+		not_needed(pages, 1);
+		touch(pages, 1);
+		took[at] = counter() - from;
+	}
+	tell(what[3], rounds, 10000);
+	for (at = 0; at < rounds / 5; at++) {
+		touch(pages, CHANGED);
+		from = counter();
+		not_needed(pages, CHANGED);
+		took[at] = (counter() - from) / CHANGED;
+	}
+	tell(what[4], rounds / 5, 10000);
+	second = map(CHANGED, READ_WRITE);
+	for (at = 0; at < rounds / 5; at++) {
+		touch(pages, CHANGED);
+		from = counter();
+		must(call(MREMAP, (long)pages, CHANGED * PAGE, CHANGED * PAGE, MOVES_ONLY_PAGES, (long)second, 0),
+		     "mremap");
+		took[at] = (counter() - from) / CHANGED;
+		was = pages;
+		pages = second;
+		second = was;
+	}
+	tell(what[5], rounds / 5, 10000);
+	unmap(pages, CHANGED);
+	unmap(second, CHANGED);
+}
+
+#define UFFD_USER_ONLY 1
+#define UFFDIO_API 0xc018aa3fUL
+#define UFFDIO_REGISTER 0xc020aa00UL
+#define UFFDIO_COPY 0xc028aa03UL
+#define UFFDIO_MOVE 0xc028aa05UL
+#define UFFD_FEATURE_MOVE (1UL << 16)
+#define ENOSYS 38
+
+/* Has new pages filled with others of the program's, `at_once` in a call, as a collector of garbage does. */
+static void time_fills(const char *what, word at_once)
+{
+	char *to = map(CHANGED, READ_WRITE), *from_pages = map(CHANGED, READ_WRITE);
+	word begin[3] = { 0xaa, 0, 0 }, range[4] = { (word)to, CHANGED * PAGE, 1, 0 };
+	word round, at, page, from, rounds = change_rounds / 5;
+	long file = call(USERFAULTFD, UFFD_USER_ONLY, 0, 0, 0, 0, 0);
+
+	if (file == -ENOSYS)
+		return;
+	must(file, "userfaultfd");
+	must(call(IOCTL, file, UFFDIO_API, (long)begin, 0, 0, 0), "UFFDIO_API");
+	must(call(IOCTL, file, UFFDIO_REGISTER, (long)range, 0, 0, 0), "UFFDIO_REGISTER");
+	for (round = 0; round < rounds; round++) {
+		for (at = 0; at < CHANGED; at++)
+			*(volatile word *)(from_pages + at * PAGE) = round * CHANGED + at + 1;
+		from = counter();
+		for (at = 0; at < CHANGED; at += at_once) {
+			word copy[5] = { (word)(to + at * PAGE), (word)(from_pages + at * PAGE),
+					 at_once * PAGE, 0, 0 };
+
+			must(call(IOCTL, file, UFFDIO_COPY, (long)copy, 0, 0, 0), "UFFDIO_COPY");
+			for (page = at; page < at + at_once; page++)
+				if (*(volatile word *)(to + page * PAGE) != round * CHANGED + page + 1)
+					must(-1, "a page that was filled has other bytes");
+		}
+		took[round] = (counter() - from) / CHANGED;
+		not_needed(to, CHANGED);
+	}
+	tell(what, rounds, 10000);
+	must(call(CLOSE, file, 0, 0, 0, 0, 0), "close");
+	unmap(to, CHANGED);
+	unmap(from_pages, CHANGED);
+}
+
+/*
+ * As time_fills(), with the program's pages themselves moved to where the new ones are to be: nothing is
+ * copied, and what was moved is not where it was. A collector of garbage may do either.
+ */
+static void time_moves(const char *what, word at_once)
+{
+	char *to = map(CHANGED, READ_WRITE), *from_pages = map(CHANGED, READ_WRITE);
+	word begin[3] = { 0xaa, 0, 0 }, range[4] = { (word)to, CHANGED * PAGE, 1, 0 };
+	word round, at, page, from, rounds = change_rounds / 5;
+	long file = call(USERFAULTFD, UFFD_USER_ONLY, 0, 0, 0, 0, 0);
+
+	if (file == -ENOSYS)
+		return;
+	must(file, "userfaultfd");
+	must(call(IOCTL, file, UFFDIO_API, (long)begin, 0, 0, 0), "UFFDIO_API");
+	/* The features that the kernel has. Linux moves pages from 6.8 on. */
+	if (!(begin[1] & UFFD_FEATURE_MOVE)) {
+		must(call(CLOSE, file, 0, 0, 0, 0, 0), "close");
+		unmap(to, CHANGED);
+		unmap(from_pages, CHANGED);
+		return;
+	}
+	must(call(IOCTL, file, UFFDIO_REGISTER, (long)range, 0, 0, 0), "UFFDIO_REGISTER");
+	for (round = 0; round < rounds; round++) {
+		for (at = 0; at < CHANGED; at++)
+			*(volatile word *)(from_pages + at * PAGE) = round * CHANGED + at + 1;
+		from = counter();
+		for (at = 0; at < CHANGED; at += at_once) {
+			word move[5] = { (word)(to + at * PAGE), (word)(from_pages + at * PAGE),
+					 at_once * PAGE, 0, 0 };
+
+			must(call(IOCTL, file, UFFDIO_MOVE, (long)move, 0, 0, 0), "UFFDIO_MOVE");
+			for (page = at; page < at + at_once; page++)
+				if (*(volatile word *)(to + page * PAGE) != round * CHANGED + page + 1)
+					must(-1, "a page that was moved has other bytes");
+		}
+		took[round] = (counter() - from) / CHANGED;
+		for (at = 0; at < CHANGED; at++)
+			if (*(volatile word *)(from_pages + at * PAGE))
+				must(-1, "a page that was moved is still where it was");
+		/* What is written where it was is another page's. */
+		touch(from_pages, CHANGED);
+		for (at = 0; at < CHANGED; at++)
+			if (*(volatile word *)(to + at * PAGE) != round * CHANGED + at + 1)
+				must(-1, "a page that was moved is written from where it was");
+		not_needed(to, CHANGED);
+		not_needed(from_pages, CHANGED);
+	}
+	tell(what, rounds, 10000);
+	must(call(CLOSE, file, 0, 0, 0, 0, 0), "close");
+	unmap(to, CHANGED);
+	unmap(from_pages, CHANGED);
+}
+
+static void changes_memory(void)
+{
+	static const char *const alone_is[] = {
+		"the first touch of one page alone",
+		"munmap of a page that was touched",
+		"mprotect to read, back, and a write",
+		"DONTNEED of a page, and its touch",
+		"DONTNEED of 1 MiB, for each page",
+		"mremap DONTUNMAP of 1 MiB, for each page",
+	};
+	static const char *const beside_is[] = {
+		"beside 3 that run: first touch of one page",
+		"beside 3 that run: munmap of a page",
+		"beside 3 that run: mprotect, back, a write",
+		"beside 3 that run: DONTNEED of a page, a touch",
+		"beside 3 that run: DONTNEED, for each page",
+		"beside 3 that run: mremap, for each page",
+	};
+	word at, from;
+
+	time_changes(alone_is);
+	time_fills("UFFDIO_COPY of a page, and its touch", 1);
+	time_fills("UFFDIO_COPY of 64 pages, for each page", 64);
+	time_moves("UFFDIO_MOVE of a page, and its touch", 1);
+	time_moves("UFFDIO_MOVE of 64 pages, for each page", 64);
+	/* On the same stack each time: the one before is done with it once it only ends. */
+	others_do = says_it_began;
+	for (at = 0; at < change_rounds; at++) {
+		half before = __atomic_load_n(&begun, __ATOMIC_SEQ_CST);
+
+		from = counter();
+		must(start_thread((word)(stack + (at % THREADS + 1) * sizeof(stack) / THREADS)), "a thread");
+		while (__atomic_load_n(&begun, __ATOMIC_SEQ_CST) == before)
+			;
+		took[at] = counter() - from;
+		steps(100000);
+	}
+	tell("a thread made, until it runs", change_rounds, 20000);
+	begun = 0;
+	others_do = runs_beside;
+	for (at = 1; at < THREADS; at++)
+		must(start_thread((word)(stack + at * sizeof(stack) / THREADS)), "a thread");
+	while (__atomic_load_n(&begun, __ATOMIC_SEQ_CST) != THREADS - 1)
+		steps(1000);
+	time_changes(beside_is);
+	time_fills("beside 3 that run: UFFDIO_COPY of a page", 1);
+	time_moves("beside 3 that run: UFFDIO_MOVE of a page", 1);
+	leave(ANSWER);
+}
+
+/*
+ * x_fr33_a_page_that_was_taken_is_reached_by_no_thread
+ *
+ * Other threads write to pages all the time while this one lets go of them, by either call, and has others at
+ * once, some of which are the same memory. Nothing that the others write is ever in those, and what comes back
+ * where the pages were has nothing of what was there before.
+ */
+#define TAKEN 32UL
+#define THEIRS 0x7e7e7e7e7e7e7e7eUL
+static char *written;
+static half stands, stood;
+
+static void writes_all_the_time(void)
+{
+	word at;
+
+	for (;;) {
+		for (at = 0; at < TAKEN; at++)
+			*(volatile word *)(written + at * PAGE) = THEIRS;
+		if (__atomic_load_n(&stands, __ATOMIC_SEQ_CST)) {
+			__atomic_add_fetch(&stood, 1, __ATOMIC_SEQ_CST);
+			while (__atomic_load_n(&stands, __ATOMIC_SEQ_CST))
+				steps(100);
+			__atomic_sub_fetch(&stood, 1, __ATOMIC_SEQ_CST);
+		}
+	}
+}
+
+static void takes_what_others_write(void)
+{
+	word round, at, look;
+	char *other_pages;
+
+	written = map(TAKEN, READ_WRITE);
+	others_do = writes_all_the_time;
+	for (at = 1; at < THREADS; at++)
+		must(start_thread((word)(stack + at * sizeof(stack) / THREADS)), "a thread");
+	for (round = 1; round <= change_rounds; round++) {
+		char *gone = map(TAKEN, READ_WRITE);
+
+		touch(gone, TAKEN);
+		/* Its pages may be those that the others wrote to, and theirs the ones that go here. */
+		not_needed(written, TAKEN);
+		unmap(gone, TAKEN);
+		other_pages = map(TAKEN, READ_WRITE);
+		for (at = 0; at < TAKEN; at++) {
+			if (*(volatile word *)(other_pages + at * PAGE))
+				must(-1, "a new page has what another thread wrote to one that was taken");
+			*(volatile word *)(other_pages + at * PAGE) = round;
+		}
+		for (look = 0; look < 4; look++) {
+			steps(500);
+			for (at = 0; at < TAKEN; at++)
+				if (*(volatile word *)(other_pages + at * PAGE) != round)
+					must(-1, "a thread wrote to a page that was taken from it");
+		}
+		unmap(other_pages, TAKEN);
+		if (round % 8)
+			continue;
+		/* With the others at rest nobody writes what is read here. */
+		__atomic_store_n(&stands, 1, __ATOMIC_SEQ_CST);
+		while (__atomic_load_n(&stood, __ATOMIC_SEQ_CST) != THREADS - 1)
+			steps(100);
+		not_needed(written, TAKEN);
+		for (at = 0; at < TAKEN; at++)
+			if (*(volatile word *)(written + at * PAGE))
+				must(-1, "a page that was let go of has what it held");
+		__atomic_store_n(&stands, 0, __ATOMIC_SEQ_CST);
+		while (__atomic_load_n(&stood, __ATOMIC_SEQ_CST))
+			steps(100);
+	}
+	leave(ANSWER);
+}
+
 /* An app's process has some thousands of pages of its own in a thousand maps or more. */
 static void grow(void)
 {
@@ -2998,7 +3622,9 @@ void begin(word *start)
 	time_work(ROUNDS / part, part == 1 ? 65536 : 512);
 	time_calls(ROUNDS / part);
 	time_signals(ROUNDS / part);
+	check_signals();
 	time_wakes(ROUNDS / 2 / part);
+	time_threads(ROUNDS / 2 / part);
 	time_pages(2000 / part);
 	time_new((part == 1 ? 256 : 16) * MIB / PAGE, 1);
 	time_new((part == 1 ? 64 : 4) * MIB / PAGE, 17);
@@ -3021,6 +3647,10 @@ void begin(word *start)
 	check_reads();
 	let_go_rounds = 3000 / part;
 	ends_with(child_that(lets_go_beside_others), ANSWER << 8, "threads that let go of the same memory");
+	change_rounds = 1000 / part;
+	ends_with(child_that(takes_what_others_write), ANSWER << 8, "pages taken from threads that write to them");
+	change_rounds = 300 / part;
+	ends_with(child_that(changes_memory), ANSWER << 8, "the changes of a program's memory");
 	read_rounds = 500 / part;
 	ends_with(child_that(time_reads_of_threads), ANSWER << 8, "the reads of a time");
 	time_processes(arguments[0], environment, part == 1 ? 20 : 4, "a process made, until its maker goes on",

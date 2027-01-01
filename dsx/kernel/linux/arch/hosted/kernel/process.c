@@ -18,6 +18,7 @@
 #include <linux/sched/task_stack.h>
 #include <linux/string.h>
 
+#include <asm/carries.h>
 #include <asm/ending.h>
 #include <asm/host.h>
 #include <asm/host_pages.h>
@@ -38,9 +39,16 @@
  */
 static int copy_extended(struct thread_struct *thread)
 {
-	unsigned long area = __get_free_pages(GFP_KERNEL, HOSTED_EXTENDED_ORDER);
-	unsigned long length, parts;
+	unsigned long length, parts, area;
 
+	/* The maker's own, which the call kept as it began (hosted_maker_begins()). */
+	if (current->thread.extended) {
+		thread->extended = current->thread.extended;
+		thread->extended_length = current->thread.extended_length;
+		current->thread.extended = 0;
+		return 0;
+	}
+	area = __get_free_pages(GFP_KERNEL, HOSTED_EXTENDED_ORDER);
 	if (!area)
 		return -ENOMEM;
 	length = hosted_host->guest_extended(current->thread.guest, __pa(area),
@@ -53,6 +61,31 @@ static int copy_extended(struct thread_struct *thread)
 	thread->extended_length = length;
 	return 0;
 }
+
+#ifdef CONFIG_HOSTED_DOOR
+void hosted_maker_begins(void)
+{
+	unsigned long area = __get_free_pages(GFP_KERNEL, HOSTED_EXTENDED_ORDER), length;
+
+	if (!area)
+		return;
+	length = hosted_extended_here(area);
+	if (!length) {
+		free_pages(area, HOSTED_EXTENDED_ORDER);
+		return;
+	}
+	current->thread.extended = area;
+	current->thread.extended_length = length;
+}
+
+void hosted_maker_ends(void)
+{
+	/* The call made no task. Its next one may have other values. */
+	if (current->thread.extended)
+		free_pages(current->thread.extended, HOSTED_EXTENDED_ORDER);
+	current->thread.extended = 0;
+}
+#endif
 
 /*
  * A new task starts as if it had been switched away from: a frame on top of its own kernel
@@ -101,13 +134,14 @@ int copy_thread(struct task_struct *task, const struct kernel_clone_args *args)
 		thread->in_syscall = false;
 		/* The maker may be in the kernel's code of a compartment: the new thread is not. */
 		memset(&thread->door, 0, sizeof(thread->door));
+		thread->carried = HOSTED_CARRIED_NOT;
 #ifdef CONFIG_HOSTED_TEST_SPENT
 		thread->asks = 0;
 		thread->asks_since = 0;
 		thread->asks_told = 0;
 #endif
 		/* A new host thread has no breakpoint. */
-		memset(thread->debug_given, 0, sizeof(thread->debug_given));
+		hosted_debug_none(thread);
 		/*
 		 * The calls its seccomp filters may refuse are the maker's, as the filters are, and
 		 * the new host thread is told of them before it runs (kernel/pass.c).
@@ -139,8 +173,16 @@ __sched struct task_struct *__switch_to(struct task_struct *from, struct task_st
 
 	if (unlikely(from->mm && READ_ONCE(from->mm->context.ahead)))
 		hosted_space_waits(from);
-	/* A program's compartment runs its own thread alone. */
-	hosted_go_outside();
+	/*
+	 * A program's compartment runs its own thread alone, and the idle task of the processor that the thread
+	 * carries. Another task goes on in the kernel's process, once no thread of its program's stands in for a
+	 * processor with the task's stack still that processor's.
+	 */
+	if (!hosted_switches_inside(from, to)) {
+		hosted_go_outside();
+		if (unlikely(READ_ONCE(to->thread.carried)))
+			hosted_carried_home(to);
+	}
 	/* The scheduler lets go of the task that is left only after this. */
 	this_cpu_write(hosted_runs, to);
 #ifdef CONFIG_HOSTED_LOCK_WAIT
@@ -149,7 +191,9 @@ __sched struct task_struct *__switch_to(struct task_struct *from, struct task_st
 #endif
 	/* The scheduler put the task on this processor, which says so on the task's stack. */
 	end[-HOSTED_STACK_CPU] = task_thread_info(to)->cpu;
-	return hosted_switch_stack(&from->thread.sp, to->thread.sp, from);
+	from = hosted_switch_stack(&from->thread.sp, to->thread.sp, from);
+	hosted_switched();
+	return from;
 }
 
 /* A program takes the place of the one the task ran: nothing of the old one's stays. */
@@ -181,7 +225,7 @@ void exit_thread(struct task_struct *task)
 		hosted_space_let_go(task->thread.guest_mm);
 	task->thread.guest_mm = NULL;
 	/* The next host thread starts with no breakpoint. */
-	memset(task->thread.debug_given, 0, sizeof(task->thread.debug_given));
+	hosted_debug_none(&task->thread);
 	/* A task that ends before it ran still has what it was to start with. */
 	if (task->thread.extended)
 		free_pages(task->thread.extended, HOSTED_EXTENDED_ORDER);
@@ -203,5 +247,6 @@ unsigned long arch_align_stack(unsigned long sp)
  */
 void arch_cpu_idle(void)
 {
-	hosted_host->idle();
+	if (!hosted_idles_inside())
+		hosted_host->idle();
 }

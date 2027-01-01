@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use dsl_windows_protocol::types::envelope::Body;
-use dsl_windows_protocol::{decode, encode, host_accept, local_hello};
+use dsx_guest_windows::types::envelope::Body;
+use dsx_guest_windows::{decode, encode, host_accept, local_hello};
 use dsx_protocol::queue::{channel, Sender};
 use dsx_transport::accept_wait::serve_each;
 use dsx_transport::{Closer, Connection, Listener, Stop};
@@ -30,6 +30,17 @@ impl Guest {
     /// Sends `body`, in order after everything sent before. A guest that is gone hears nothing.
     pub fn tell(&self, body: Body) {
         let _ = self.link.send(body);
+    }
+
+    /// One that nobody serves, for tests of who hears it.
+    #[cfg(test)]
+    pub fn named(id: u32, distribution: &str) -> Guest {
+        Guest {
+            id,
+            distribution: distribution.to_owned(),
+            link: channel().0,
+            closer: Closer::new(|| {}),
+        }
     }
 
     /// Ends the connection; [`GuestEvent::Gone`] follows.
@@ -114,7 +125,7 @@ fn attend(mut connection: Box<dyn Connection>, hears: &dyn Hears, stop: &Stop) {
     }
     hears.hear(GuestEvent::Up(Guest {
         id,
-        distribution: hello.distribution,
+        distribution: hello.guest,
         link,
         closer,
     }));
@@ -135,8 +146,8 @@ fn attend(mut connection: Box<dyn Connection>, hears: &dyn Hears, stop: &Stop) {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use dsl_windows_protocol::guest_connect;
-    use dsl_windows_protocol::types::Monitors;
+    use dsx_guest_windows::guest_connect;
+    use dsx_guest_windows::types::Monitors;
     use dsx_protocol::control::RequestTaskFrame;
     use dsx_transport::memory::pair;
     use dsx_transport::Connector;

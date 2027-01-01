@@ -1,0 +1,31 @@
+diff --git a/host/vulkan/VkDecoderGlobalState.cpp b/host/vulkan/VkDecoderGlobalState.cpp
+index 3947165..d2e84cd 100644
+--- a/host/vulkan/VkDecoderGlobalState.cpp
++++ b/host/vulkan/VkDecoderGlobalState.cpp
+@@ -1392,6 +1392,26 @@ class VkDecoderGlobalState::Impl {
+                 m_vkEmulation->getDefaultExternalMemoryHandleType();
+         }
+ 
++        // DSA: a caller may ask about an external handle type without chaining
++        // VkExternalImageFormatProperties, as Android's swapchain does for a hardware buffer's
++        // usage. The guest's handle type reaches the driver as the host's own, and Dozen writes
++        // the properties of a Win32 handle type without looking whether the caller chained them:
++        // it wrote through a null pointer and ended the renderer at every boot animation. The
++        // driver is given properties to write into, and the caller's chain is left as it was.
++        VkExternalImageFormatProperties dsaUnaskedExternalProps = {
++            VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES};
++        void* const dsaCallerChain = pImageFormatProperties->pNext;
++        if (extImageFormatInfo &&
++            !vk_find_struct<VkExternalImageFormatProperties>(pImageFormatProperties)) {
++            dsaUnaskedExternalProps.pNext = dsaCallerChain;
++            pImageFormatProperties->pNext = &dsaUnaskedExternalProps;
++        }
++        struct DsaRestoreChain {
++            VkImageFormatProperties2* props;
++            void* chain;
++            ~DsaRestoreChain() { props->pNext = chain; }
++        } dsaRestoreChain{pImageFormatProperties, dsaCallerChain};
++
+         std::lock_guard<std::mutex> lock(mMutex);
+ 
+         auto* physdevInfo = android::base::find(mPhysdevInfo, physicalDevice);

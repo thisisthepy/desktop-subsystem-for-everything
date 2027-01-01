@@ -19,7 +19,6 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 
 WIDTH = 860
-LEFT = 96
 RIGHT = 24
 TOP = 46
 ROW = 38
@@ -50,10 +49,12 @@ def svg(rows, product):
     start = dt.date(min(r["released"] for r in rows).year, 1, 1)
     end = dt.date(max(r["released"] for r in rows).year + 3, 1, 1)
     span = (end - start).days
-    plot = WIDTH - LEFT - RIGHT
+    # Room for the longest name, at the size it is written in.
+    left = max(96, 24 + 8 * max(len(r["label"]) for r in rows))
+    plot = WIDTH - left - RIGHT
 
     def x(day):
-        return LEFT + plot * (day - start).days / span
+        return left + plot * (day - start).days / span
 
     height = TOP + ROW * len(rows) + 40
     out = [
@@ -96,10 +97,10 @@ def svg(rows, product):
                    f'{r["released"]:%b %Y}</text>')
     ly = height - 12
     out += [
-        f'<circle cx="{LEFT + 6}" cy="{ly - 4}" r="5" fill="none" stroke="var(--line)" stroke-width="2"/>',
-        f'<text x="{LEFT + 16}" y="{ly}" class="m">release</text>',
-        f'<rect x="{LEFT + 80}" y="{ly - 10}" width="28" height="12" rx="6" fill="var(--band)"/>',
-        f'<text x="{LEFT + 114}" y="{ly}" class="m">supported by {product}</text>',
+        f'<circle cx="{left + 6}" cy="{ly - 4}" r="5" fill="none" stroke="var(--line)" stroke-width="2"/>',
+        f'<text x="{left + 16}" y="{ly}" class="m">release</text>',
+        f'<rect x="{left + 80}" y="{ly - 10}" width="28" height="12" rx="6" fill="var(--band)"/>',
+        f'<text x="{left + 114}" y="{ly}" class="m">supported by {product}</text>',
         "</svg>",
     ]
     return "\n".join(out) + "\n"
