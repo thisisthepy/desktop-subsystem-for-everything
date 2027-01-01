@@ -27,9 +27,9 @@ BAR = 18
 
 # Each subsystem's colours come from its logo (.github/assets/<name>-logo.svg).
 COLORS = {
-    "DSL": {"fg": "#3a1a06", "grid": "#f0dcc8", "band": "#f07a1f", "band_x": "#ffd9a8",
-            "line": "#b8571a", "ink": "#4a1c05", "band_d": "#ffa24d", "band_xd": "#6b2a08",
-            "line_d": "#ffd9a8"},
+    "DSL": {"fg": "#3a2204", "grid": "#efe4c6", "band": "#f5b00a", "band_x": "#fff0a6",
+            "line": "#8f5e0f", "ink": "#3a2204", "band_d": "#ffd43a", "band_xd": "#5c3d06",
+            "line_d": "#ffe38a"},
     "DSW": {"fg": "#0b2440", "grid": "#d5e0ea", "band": "#2f86f0", "band_x": "#a9cdf8",
             "line": "#1a4f80", "ink": "#061a33", "band_d": "#69b4ff", "band_xd": "#1d3f66",
             "line_d": "#7fa9d6"},

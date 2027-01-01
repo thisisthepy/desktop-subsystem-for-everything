@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none">
+  <!-- The DSL symbol for Linux -->
+  <defs>
+  <clipPath id="l4c">
+  <path d="M20 15H44A6 6 0 0 1 50 21V41A6 6 0 0 1 44 47H20A6 6 0 0 1 14 41V21A6 6 0 0 1 20 15z"/></clipPath>
+  </defs>
+  <rect x="5" y="9" width="54" height="51" rx="11" fill="#6b4004"/>
+  <rect x="5" y="5" width="54" height="51" rx="11" fill="#ffc62b"/>
+  <path d="M14 23.5H50V41A6 6 0 0 1 44 47H20A6 6 0 0 1 14 41z" fill="#6b4004"/>
+  <path d="M20 15H44A6 6 0 0 1 50 21V24H14V21A6 6 0 0 1 20 15z" fill="#fff"/>
+  <g clip-path="url(#l4c)">
+  <path d="M22 30l6 5.500L22 41" stroke="#fff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M33 41H42" stroke="#ffc62b" stroke-width="4" stroke-linecap="round"/>
+  </g>
+  <circle cx="37.5" cy="19.5" r="1.500" fill="#6b4004"/>
+  <circle cx="42.5" cy="19.5" r="1.500" fill="#6b4004"/></svg>

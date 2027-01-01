@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none">
+  <!-- The DSL symbol on the grid of 16 px -->
+  <defs>
+  <linearGradient id="w2b" gradientUnits="userSpaceOnUse" x1="2" y1="3" x2="14" y2="15"><stop offset="0" stop-color="#8f5e0f"/><stop offset="1" stop-color="#3a2204"/></linearGradient>
+  <linearGradient id="w2t" gradientUnits="userSpaceOnUse" x1="2.5" y1="0.5" x2="13.5" y2="7"><stop offset="0" stop-color="#fff0a6"/><stop offset="0.5" stop-color="#ffd43a"/><stop offset="1" stop-color="#f5b00a"/></linearGradient>
+  <linearGradient id="w2o" gradientUnits="userSpaceOnUse" x1="3.5" y1="6" x2="11.5" y2="14.5"><stop offset="0" stop-color="#fffaf0"/><stop offset="1" stop-color="#ffe6a6"/></linearGradient>
+  <linearGradient id="w2m" gradientUnits="userSpaceOnUse" x1="2.5" y1="6" x2="12.5" y2="14.5"><stop offset="0" stop-color="#ffd23c"/><stop offset="1" stop-color="#f0a80c"/></linearGradient>
+  <clipPath id="w2c">
+  <path d="M3.5 3H12.5A2.5 2.5 0 0 1 15 5.5V12.5A2.5 2.5 0 0 1 12.5 15H3.5A2.5 2.5 0 0 1 1 12.5V5.5A2.5 2.5 0 0 1 3.5 3z"/></clipPath>
+  </defs>
+  <path d="M1 5.7H15V12.5A2.5 2.5 0 0 1 12.5 15H3.5A2.5 2.5 0 0 1 1 12.5z" fill="url(#w2b)"/>
+  <path d="M3.5 3H12.5A2.5 2.5 0 0 1 15 5.5V6H1V5.5A2.5 2.5 0 0 1 3.5 3z" fill="url(#w2t)"/>
+  <g clip-path="url(#w2c)">
+  <path d="M4 8.200l2.300 2.300L4 12.800" stroke="url(#w2o)" stroke-width="1.900" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M8.500 13H12" stroke="url(#w2m)" stroke-width="1.900" stroke-linecap="round"/>
+  </g></svg>

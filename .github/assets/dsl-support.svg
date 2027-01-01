@@ -1,8 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="860" height="238" viewBox="0 0 860 238" role="img" aria-labelledby="t">
 <title id="t">The versions DSL supports, by date</title>
 <style>
-:root{--fg:#3a1a06;--muted:#5b6f80;--grid:#f0dcc8;--band:#f07a1f;--band-x:#ffd9a8;--line:#b8571a;--ink:#4a1c05;--bg:#ffffff}
-@media (prefers-color-scheme: dark){:root{--fg:#e6eef8;--muted:#8fa1b2;--grid:#2a3140;--band:#ffa24d;--band-x:#6b2a08;--line:#ffd9a8;--bg:#0d1117}}
+:root{--fg:#3a2204;--muted:#5b6f80;--grid:#efe4c6;--band:#f5b00a;--band-x:#fff0a6;--line:#8f5e0f;--ink:#3a2204;--bg:#ffffff}
+@media (prefers-color-scheme: dark){:root{--fg:#e6eef8;--muted:#8fa1b2;--grid:#2a3140;--band:#ffd43a;--band-x:#5c3d06;--line:#ffe38a;--bg:#0d1117}}
 text{font-family:'Segoe UI',system-ui,-apple-system,sans-serif;fill:var(--fg)}
 .m{fill:var(--muted);font-size:12px}.v{font-size:14px;font-weight:600}
 </style>

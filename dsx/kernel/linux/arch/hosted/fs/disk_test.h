@@ -12,7 +12,8 @@
  *   was never written stays zeros.
  * - So are those of threads that are in the middle of it as the disk changes over.
  * - The first pages of a real disk, where the kernel has one, are the same before and after that, also read
- *   in pieces smaller than a page.
+ *   in pieces smaller than a page. Less than a page of it is refused, as the rest of the page would be
+ *   missing to the cipher.
  *
  * It is a part of disk.c, whose functions nobody else has.
  */
@@ -273,6 +274,19 @@ static int __init test_read(struct disk *disk, u8 *bytes, bool pieces)
 	return error;
 }
 
+/* Whether a bio for the second sector alone is refused. */
+static bool __init test_refuses_less(struct disk *disk, u8 *bytes)
+{
+	struct bio *bio = bio_alloc(disk->gendisk->part0, 1, REQ_OP_READ, GFP_KERNEL);
+	int error;
+
+	bio->bi_iter.bi_sector = 1;
+	__bio_add_page(bio, virt_to_page(bytes), SECTOR_SIZE, 0);
+	error = submit_bio_wait(bio);
+	bio_put(bio);
+	return error == -EINVAL;
+}
+
 static struct disk *__init test_real(void)
 {
 	struct disk *disk;
@@ -311,6 +325,8 @@ static const char *__init test_reads(u8 *bytes)
 		if (memcmp(bytes, test_before, TEST_PAGES * PAGE_SIZE))
 			return "a disk reads differently after it changed over";
 	}
+	if (!test_refuses_less(disk, bytes))
+		return "a part of an encrypted page was read";
 	return NULL;
 }
 

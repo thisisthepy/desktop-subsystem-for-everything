@@ -13,6 +13,10 @@
  * that are the host's own pages, and one that is written, removed and there again with what it held. One
  * that is mounted or open is not removed, and a program in a PID namespace changes none.
  *
+ * Then parts of a page are read and written past the kernel's cache, at the beginning, in the middle and at the
+ * end of disks of each kind. One with sectors has them as they are, and what is beside them stays. One that
+ * has whole pages alone, with a key or without one, refuses them, and takes them through the cache.
+ *
  * It uses no library (cost.c says how it is built). It powers off when all is as it should be, and ends
  * with status 1 otherwise, at which the kernel panics.
  */
@@ -27,6 +31,7 @@ typedef unsigned int half;
 #define EACCES 13
 #define EBUSY 16
 #define EEXIST 17
+#define EINVAL 22
 #define DISK 0060600
 #define DEVICE 0020600
 #define SYSTEM_DISK 0x10300	/* 259:0 */
@@ -45,6 +50,8 @@ typedef unsigned int half;
 #define SECTOR 512
 
 #if defined(__x86_64__)
+
+#define DIRECT 040000
 
 enum { READ = 0, WRITE = 1, CLOSE = 3, LSEEK = 8, IOCTL = 16, CLONE = 56, WAIT = 61, FSYNC = 74, MOUNT = 165, UMOUNT = 166, REBOOT = 169,
        EXIT_ALL = 231, OPENAT = 257, MKDIRAT = 258, MKNODAT = 259 };
@@ -70,6 +77,8 @@ __asm__(
 "	ud2\n");
 
 #elif defined(__aarch64__)
+
+#define DIRECT 0200000
 
 enum { IOCTL = 29, MKNODAT = 33, MKDIRAT = 34, UMOUNT = 39, MOUNT = 40, OPENAT = 56, CLOSE = 57, LSEEK = 62,
        READ = 63, WRITE = 64, FSYNC = 82, EXIT_ALL = 94, REBOOT = 142, CLONE = 220, WAIT = 260 };
@@ -369,6 +378,110 @@ static void disks_come_and_go(void)
 	say("mounts: disks come and go while the kernel runs\n");
 }
 
+#define WINDOW (3 * PAGE)
+static char window[WINDOW] __attribute__((aligned(PAGE)));
+
+/* What byte `at` of a disk is, before (0) and after (1) a part of it is written. */
+static char byte_of(word at, int written)
+{
+	return (char)(at * 7 + (at >> 9) * 31 + (written ? 101 : 1));
+}
+
+static long move(long number, long file, word at, char *bytes, word length)
+{
+	must(call(LSEEK, file, (long)at, 0, 0, 0) == (long)at ? 0 : -1, "a place of a disk");
+	return call(number, file, (long)bytes, (long)length, 0, 0);
+}
+
+static void fill(long file, word start)
+{
+	word at;
+
+	for (at = 0; at < WINDOW; at++)
+		window[at] = byte_of(start + at, 0);
+	must(move(WRITE, file, start, window, WINDOW) == WINDOW ? 0 : -1, "pages to write");
+}
+
+/*
+ * 512, 1024 and 3584 bytes at the beginning, over the end of a page in the middle, and at the end of the disk
+ * `path`, past the kernel's cache. `sectors` says that its logical blocks are sectors, and not whole pages.
+ */
+static void small_parts(const char *path, int sectors, int writes)
+{
+	static const half lengths[] = {SECTOR, 2 * SECTOR, 7 * SECTOR};
+	long cached = must(open_file(path, writes ? READ_WRITE : 0), path);
+	long direct = must(open_file(path, (writes ? READ_WRITE : 0) | DIRECT), path);
+	word size = (word)must(call(LSEEK, cached, 0, 2, 0, 0), "the end of a disk");
+	word place, which, shift, at;
+
+	for (place = 0; place < 3; place++) {
+		word start = place == 0 ? 0 : place == 1 ? size / 2 / PAGE * PAGE : size - WINDOW;
+
+		for (which = 0; which < 3; which++) {
+			word length = lengths[which];
+			word from = place == 0 ? 0 : place == 1 ? PAGE - SECTOR : WINDOW - length;
+
+			if (writes)
+				fill(cached, start);
+			/* Into the beginning of a page, and into the middle of one. */
+			for (shift = 0; shift <= SECTOR; shift += SECTOR) {
+				long got;
+
+				memset(window, 0x5a, WINDOW);
+				got = move(READ, direct, start + from, window + shift, length);
+				if (!sectors) {
+					must(got == -EINVAL ? 0 : -1, "a part of a page, to be refused");
+					continue;
+				}
+				must(got == (long)length ? 0 : -1, "a part of a page to read");
+				for (at = 0; at < WINDOW; at++) {
+					char wanted = at >= shift && at - shift < length ?
+							      byte_of(start + from + at - shift, 0) : 0x5a;
+
+					must(window[at] == wanted ? 0 : -1, "what a part of a page holds");
+				}
+			}
+			if (!writes)
+				continue;
+			for (at = 0; at < length; at++)
+				window[SECTOR + at] = byte_of(start + from + at, 1);
+			if (!sectors)
+				must(move(WRITE, direct, start + from, window + SECTOR, length) == -EINVAL ?
+					     0 : -1, "a part of a page to write, to be refused");
+			must(move(WRITE, sectors ? direct : cached, start + from, window + SECTOR, length) ==
+				     (long)length ? 0 : -1, "a part of a page to write");
+			must(call(FSYNC, cached, 0, 0, 0, 0), "what was written, on the disk");
+			must(move(READ, direct, start, window, WINDOW) == WINDOW ? 0 : -1, "whole pages");
+			for (at = 0; at < WINDOW; at++)
+				must(window[at] == byte_of(start + at, at >= from && at - from < length) ?
+					     0 : -1, "what is in and beside a part that was written");
+		}
+		if (writes)
+			fill(cached, start);
+	}
+	call(CLOSE, direct, 0, 0, 0, 0);
+	call(CLOSE, cached, 0, 0, 0, 0);
+}
+
+static void parts_of_pages(void)
+{
+	must(tell(ADD, "attach sectors=shared/later.img"), "a disk with sectors");
+	node_of("/dev/mounts-sectors", "/sys/block/sectors/dev");
+	small_parts("/dev/mounts-sectors", 1, 1);
+	must(tell(REMOVE, "sectors"), "the disk with sectors, to remove");
+	must(tell(ADD, "read only=shared/later.img"), "the same to be read, a disk of the guest's");
+	node_of("/dev/mounts-only", "/sys/block/only/dev");
+	small_parts("/dev/mounts-only", 1, 0);
+	must(tell(REMOVE, "only"), "the disk that was read, to remove");
+	must(tell(ADD, "write pages=shared/later.img"), "a disk of whole pages");
+	node_of("/dev/mounts-pages", "/sys/block/pages/dev");
+	small_parts("/dev/mounts-pages", 0, 1);
+	must(tell(REMOVE, "pages"), "the disk of whole pages, to remove");
+	/* This one has a key. Nobody needs its ext4 any more. */
+	small_parts("/dev/mounts-data", 0, 1);
+	say("mounts: parts of a page are read and written as they are\n");
+}
+
 void begin(void);
 void begin(void)
 {
@@ -422,6 +535,7 @@ void begin(void)
 	expect(0, "once the one that was written is gone");
 	say("mounts: an ext4 that nobody can write has no thread of its own\n");
 	disks_come_and_go();
+	parts_of_pages();
 	/* LINUX_REBOOT_CMD_POWER_OFF */
 	must(call(REBOOT, 0xfee1dead, 672274793, 0x4321fedc, 0, 0), "powering off");
 	must(-1, "the kernel went on");

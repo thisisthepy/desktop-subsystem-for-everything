@@ -1,21 +1,22 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
-  <!-- The DSX symbol: one window holding a tile for each guest. Draft, drawn in the style of the DSA symbol: one app window with a title bar. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none">
+  <!-- The DSX symbol, drawn for Windows from 32 px up -->
   <defs>
-    <linearGradient id="body" gradientUnits="userSpaceOnUse" x1="8" y1="12" x2="56" y2="60">
-      <stop offset="0" stop-color="#5a3fb8"/><stop offset="1" stop-color="#1e0f52"/>
-    </linearGradient>
-    <linearGradient id="bar" gradientUnits="userSpaceOnUse" x1="10" y1="2" x2="54" y2="28">
-      <stop offset="0" stop-color="#d9c8ff"/><stop offset=".5" stop-color="#a685ff"/><stop offset="1" stop-color="#7a52f0"/>
-    </linearGradient>
+  <linearGradient id="xw0b" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#5a3fb8"/><stop offset="1" stop-color="#1e0f52"/></linearGradient>
+  <linearGradient id="xw0t" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#d9c8ff"/><stop offset="0.5" stop-color="#a685ff"/><stop offset="1" stop-color="#7a52f0"/></linearGradient>
   </defs>
-  <g>
-    <path d="M13 12h38a9 9 0 0 1 9 9v28a9 9 0 0 1-9 9H13a9 9 0 0 1-9-9V21a9 9 0 0 1 9-9z" fill="url(#body)"/>
-    <path d="M13 12h38a9 9 0 0 1 9 9v4H4v-4a9 9 0 0 1 9-9z" fill="url(#bar)"/>
-    <circle cx="40" cy="18.5" r="2.3" fill="#2e1a78"/>
-    <circle cx="48" cy="18.5" r="2.3" fill="#2e1a78"/>
-    <rect x="13" y="30" width="17" height="10" rx="3" fill="#3ddc84" opacity=".85"/>
-    <rect x="34" y="30" width="17" height="10" rx="3" fill="#ff9e4a" opacity=".85"/>
-    <rect x="13" y="43" width="17" height="10" rx="3" fill="#4aa8ff" opacity=".85"/>
-    <rect x="34" y="43" width="17" height="10" rx="3" fill="#2ed3c6" opacity=".85"/>
+  <path d="M20 4h24a6 6 0 0 1 6 6v14H14V10a6 6 0 0 1 6-6z" fill="#4ee6d2"/>
+  <path d="M16 10.500h32a7 7 0 0 1 7 7V32H9V17.500a7 7 0 0 1 7-7z" fill="#69b4ff"/>
+  <g transform="translate(0 7) translate(32 12) scale(1 .94) translate(-32 -12)">
+  <path d="M13 12h38a9 9 0 0 1 9 9v28a9 9 0 0 1-9 9H13a9 9 0 0 1-9-9V21a9 9 0 0 1 9-9z" fill="url(#xw0b)"/>
+  <path d="M13 12h38a9 9 0 0 1 9 9v4H4v-4a9 9 0 0 1 9-9z" fill="url(#xw0t)"/>
+  <circle cx="40" cy="18.5" r="2.300" fill="#2e1a78"/>
+  <circle cx="48" cy="18.5" r="2.300" fill="#2e1a78"/>
+  <filter id="psX" filterUnits="userSpaceOnUse" x="0" y="20" width="64" height="44"><feGaussianBlur stdDeviation="0.4"/></filter>
+  <mask id="pmX" maskUnits="userSpaceOnUse" x="0" y="20" width="64" height="44">
+  <path d="M0 20H64V64H0z" fill="#fff"/>
+  <path d="M16 32h32a4 4 0 0 1 4 4v10a4 4 0 0 1-4 4H16a4 4 0 0 1-4-4V36a4 4 0 0 1 4-4z" fill="#000"/></mask>
+  <g mask="url(#pmX)">
+  <path d="M16 32h32a4 4 0 0 1 4 4v10a4 4 0 0 1-4 4H16a4 4 0 0 1-4-4V36a4 4 0 0 1 4-4z" transform="translate(0 0.35)" fill="#0b0424" opacity="0.24" filter="url(#psX)"/>
   </g>
-</svg>
+  <path d="M16 32h32a4 4 0 0 1 4 4v10a4 4 0 0 1-4 4H16a4 4 0 0 1-4-4V36a4 4 0 0 1 4-4z" fill="#d9c8ff" opacity=".32"/>
+  </g></svg>
