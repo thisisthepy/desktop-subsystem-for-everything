@@ -6,7 +6,8 @@
  * The frame is x86-64 Linux's: the address the handler returns to, a ucontext with the
  * registers, the siginfo, and above them the thread's extended state as an XSAVE area in the
  * standard form. The registers are the kernel's; the extended state is the host's, which
- * writes it into pages of the kernel and takes it back from them.
+ * writes it into pages of the kernel and takes it back from them. In the program's compartment the
+ * processor has it, and writes and takes it there itself, in the same form.
  */
 
 #include <linux/errno.h>
@@ -20,6 +21,9 @@
 #include <linux/syscalls.h>
 #include <linux/uaccess.h>
 
+#include <asm/cpu_x86_64.h>
+#include <asm/direct.h>
+#include <asm/door.h>
 #include <asm/host.h>
 #include <asm/processor.h>
 #include <asm/processor-flags.h>
@@ -53,6 +57,127 @@ static struct _fpx_sw_bytes *said_of(unsigned long area)
 	return (struct _fpx_sw_bytes *)(area + offsetof(struct _fpstate_64, sw_reserved));
 }
 
+/*
+ * The parts that the host's compartments may give a thread (USER in dsx/syscall/extended.rs): x87, SSE, AVX,
+ * AVX-512's three and the protection keys. Behind the first two each has a place of its own in an area.
+ */
+#define PARTS			0x2e7UL
+#define PART_AVX		(1UL << 2)
+#define PARTS_LEAF		0xd
+/* What the processor writes of MXCSR in an area, and as what it begins. */
+#define MXCSR_BEGINS		0x1f80
+
+/* Where each part ends in an area of the standard form, and the bits of MXCSR that the processor has. */
+static unsigned int part_ends[10] __ro_after_init;
+static u32 mxcsr_known __ro_after_init;
+
+/* An area's first part as fxsave writes it: outside, of the host's thread. Its mask is the processor's. */
+static struct _fpstate_64 own_area __initdata __aligned(64);
+
+void __init hosted_signal_finds(void)
+{
+	unsigned int part;
+	u32 out[4];
+
+	BUILD_BUG_ON(PARTS >> ARRAY_SIZE(part_ends));
+	for (part = 2; part < ARRAY_SIZE(part_ends); part++) {
+		if (!(PARTS & BIT(part)) || hosted_highest(PARTS_LEAF) < PARTS_LEAF)
+			continue;
+		hosted_cpuid(PARTS_LEAF, part, out);
+		if (out[HOSTED_EAX])
+			part_ends[part] = out[HOSTED_EBX] + out[HOSTED_EAX];
+	}
+	asm volatile("fxsave64 %0" : "=m" (own_area));
+	/* A processor from before the mask has what every one has. */
+	mxcsr_known = own_area.mxcsr_mask ?: 0xffbf;
+}
+
+/* The parts that the processor keeps for the thread here (XCR0). */
+static unsigned long parts_here(void)
+{
+	u32 low, high;
+
+	asm volatile("xgetbv" : "=a" (low), "=d" (high) : "c" (0));
+	return low | (unsigned long)high << 32;
+}
+
+/* How long an area with `parts` is, or 0 for a part that has no place in one. */
+static unsigned long area_length(unsigned long parts)
+{
+	unsigned long length = EXTENDED_LEGACY + EXTENDED_HEADER, left = parts & ~EXTENDED_FIRST_PARTS;
+	unsigned int part;
+
+	if (parts & ~PARTS)
+		return 0;
+	for_each_set_bit(part, &left, ARRAY_SIZE(part_ends)) {
+		if (!part_ends[part])
+			return 0;
+		length = max_t(unsigned long, length, part_ends[part]);
+	}
+	return length;
+}
+
+/*
+ * As guest_extended of the host's, by the processor itself in the thread's compartment: 0 outside, and when
+ * the thread left meanwhile, where the host is to be asked. The bytes that the processor does not write
+ * are zeros: they go to the program.
+ */
+static unsigned long extended_here(unsigned long area, unsigned long *features)
+{
+	unsigned long length, parts;
+
+	if (!hosted_is_inside())
+		return 0;
+	/* Should the thread leave behind this question, nothing is saved either. */
+	parts = parts_here();
+	length = area_length(parts);
+	if (!length || length > HOSTED_EXTENDED_MOST - FP_XSTATE_MAGIC2_SIZE)
+		return 0;
+	memset((void *)area, 0, length);
+	if (!hosted_direct_save((void *)area))
+		return 0;
+	*features = parts;
+	return length;
+}
+
+#ifdef CONFIG_HOSTED_DOOR
+unsigned long hosted_extended_here(unsigned long area)
+{
+	unsigned long parts, length = extended_here(area, &parts);
+
+	/* The processor wrote the first two parts, also where it says that they are as at its start. */
+	if (length)
+		*(u64 *)(area + EXTENDED_LEGACY) |= EXTENDED_FIRST_PARTS;
+	return length;
+}
+#endif
+
+/*
+ * Whether the processor takes the `length` bytes at `area`, which are the program's word, for a thread that
+ * has `parts`: as the host looks them over (takes() in dsx/syscall/extended.rs). The rest of the header, which
+ * no processor reads, is cleared.
+ */
+static bool area_fits(unsigned long area, unsigned long length, unsigned long parts)
+{
+	u64 *header = (u64 *)(area + EXTENDED_LEGACY);
+	struct _fpstate_64 *first = (struct _fpstate_64 *)area;
+	unsigned long needs;
+
+	/* Behind the parts the header has two words that are zeros in the standard form. */
+	if ((header[0] & ~(u64)parts) || header[1] || header[2])
+		return false;
+	needs = area_length(header[0]);
+	if (!needs || needs > length)
+		return false;
+	/* The processor reads MXCSR also where no part that it belongs to has values. */
+	if (first->mxcsr & ~mxcsr_known)
+		return false;
+	memset(header + 1, 0, EXTENDED_HEADER - sizeof(*header));
+	if (!(header[0] & (BIT(1) | PART_AVX)))
+		first->mxcsr = MXCSR_BEGINS;
+	return true;
+}
+
 int hosted_signal_frame(struct ksignal *signal, struct pt_regs *regs)
 {
 	struct thread_struct *thread = &current->thread;
@@ -73,9 +198,11 @@ int hosted_signal_frame(struct ksignal *signal, struct pt_regs *regs)
 	area = __get_free_pages(GFP_KERNEL, HOSTED_EXTENDED_ORDER);
 	if (!area)
 		return -ENOMEM;
-	length = hosted_host->guest_extended(thread->guest, __pa(area),
-					     HOSTED_EXTENDED_MOST - FP_XSTATE_MAGIC2_SIZE,
-					     &features);
+	length = extended_here(area, &features);
+	if (!length)
+		length = hosted_host->guest_extended(thread->guest, __pa(area),
+						     HOSTED_EXTENDED_MOST - FP_XSTATE_MAGIC2_SIZE,
+						     &features);
 	if (length < EXTENDED_LEGACY + EXTENDED_HEADER ||
 	    length > HOSTED_EXTENDED_MOST - FP_XSTATE_MAGIC2_SIZE)
 		goto out;
@@ -173,9 +300,11 @@ static bool extended_back(unsigned long from)
 	struct _fpx_sw_bytes *said;
 	bool taken = false;
 
-	area = __get_free_pages(GFP_KERNEL | __GFP_ZERO, HOSTED_EXTENDED_ORDER);
+	area = __get_free_pages(GFP_KERNEL, HOSTED_EXTENDED_ORDER);
 	if (!area)
 		return false;
+	/* A longer area is copied whole. */
+	memset((void *)area, 0, length);
 	if (extended) {
 		if (copy_from_user((void *)area, extended, EXTENDED_LEGACY))
 			goto out;
@@ -195,7 +324,14 @@ static bool extended_back(unsigned long from)
 			*(u64 *)(area + EXTENDED_LEGACY) = EXTENDED_FIRST_PARTS;
 		}
 	}
-	taken = hosted_host->guest_set_extended(thread->guest, __pa(area), length);
+	if (hosted_is_inside()) {
+		if (!area_fits(area, length, parts_here()))
+			goto out;
+		taken = hosted_direct_load((void *)area);
+	}
+	/* Also when the thread left before it had them all. */
+	if (!taken)
+		taken = hosted_host->guest_set_extended(thread->guest, __pa(area), length);
 out:
 	free_pages(area, HOSTED_EXTENDED_ORDER);
 	return taken;
@@ -241,9 +377,13 @@ SYSCALL_DEFINE0(rt_sigreturn)
 	if (restore_altstack(&frame->uc.uc_stack))
 		goto bad;
 
-	/* Not a call that returns a result: the thread goes on with exactly these registers. */
+	/*
+	 * Not a call that returns a result: the thread goes on with exactly these registers. The way back in the
+	 * compartment takes them from here, and one that left it has `changed` set.
+	 */
 	thread->in_syscall = false;
-	thread->changed = true;
+	if (!hosted_is_inside())
+		thread->changed = true;
 	return regs->ax;
 bad:
 	force_sig(SIGSEGV);

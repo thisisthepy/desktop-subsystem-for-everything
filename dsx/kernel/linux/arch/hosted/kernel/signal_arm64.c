@@ -9,7 +9,9 @@
  * the rest), and a record that ends them. Records that do not fit there continue after the frame,
  * where an extra_context record says. Above the frame is a frame record (x29 and x30), so a
  * handler's stack can be walked through it. The registers are the kernel's; the extended state
- * is the host's, which writes its records into pages of the kernel and takes them back from them.
+ * is the host's, which writes its records into pages of the kernel and takes them back from them. In the
+ * program's compartment the processor has it, and without SVE the kernel's code writes and takes the one
+ * record there itself.
  *
  * A handler returns to the address the program named (SA_RESTORER), or else to the vDSO's code
  * that makes rt_sigreturn (vdso/sigreturn_arm64.S).
@@ -28,6 +30,8 @@
 #include <linux/syscalls.h>
 #include <linux/uaccess.h>
 
+#include <asm/direct.h>
+#include <asm/door.h>
 #include <asm/elf.h>
 #include <asm/host.h>
 #include <asm/processor.h>
@@ -143,6 +147,45 @@ static bool records_whole(unsigned long area, unsigned long length)
 	return at == length;
 }
 
+#ifdef CONFIG_HOSTED_DOOR
+/*
+ * As guest_extended of the host's, in the thread's compartment: 0 outside, when the thread left meanwhile, and
+ * for one that may have more than this record.
+ */
+unsigned long hosted_extended_here(unsigned long area)
+{
+	struct fpsimd_context *record = (void *)area;
+
+	BUILD_BUG_ON(offsetof(struct fpsimd_context, fpsr) != 8 ||
+		     offsetof(struct fpsimd_context, vregs) != 16 || sizeof(*record) != 16 + 32 * 16);
+	if (!hosted_is_inside() || hosted_sve_vl())
+		return 0;
+	record->head.magic = FPSIMD_MAGIC;
+	record->head.size = sizeof(*record);
+	return hosted_direct_save(record, HOSTED_DIRECT_TOLD) ? sizeof(*record) : 0;
+}
+
+/* The other way: false where the host is to be asked, also for records that it is to refuse. */
+static bool extended_here_back(unsigned long area, unsigned long length)
+{
+	const struct fpsimd_context *record = (const void *)area;
+
+	return hosted_is_inside() && !hosted_sve_vl() && length == sizeof(*record) &&
+	       record->head.magic == FPSIMD_MAGIC && record->head.size == sizeof(*record) &&
+	       hosted_direct_load(record, HOSTED_DIRECT_TOLD);
+}
+#else
+static unsigned long hosted_extended_here(unsigned long area)
+{
+	return 0;
+}
+
+static bool extended_here_back(unsigned long area, unsigned long length)
+{
+	return false;
+}
+#endif
+
 int hosted_signal_frame(struct ksignal *signal, struct pt_regs *regs)
 {
 	struct thread_struct *thread = &current->thread;
@@ -170,8 +213,10 @@ int hosted_signal_frame(struct ksignal *signal, struct pt_regs *regs)
 	area = __get_free_pages(GFP_KERNEL, HOSTED_EXTENDED_ORDER);
 	if (!area)
 		return -ENOMEM;
-	length = hosted_host->guest_extended(thread->guest, __pa(area), HOSTED_EXTENDED_MOST,
-					     &features);
+	length = hosted_extended_here(area);
+	if (!length)
+		length = hosted_host->guest_extended(thread->guest, __pa(area), HOSTED_EXTENDED_MOST,
+						     &features);
 	if (length < sizeof(struct fpsimd_context) || length > HOSTED_EXTENDED_MOST ||
 	    !records_whole(area, length) ||
 	    ((struct _aarch64_ctx *)area)->magic != FPSIMD_MAGIC)
@@ -357,16 +402,21 @@ SYSCALL_DEFINE0(rt_sigreturn)
 	if (!area)
 		goto bad;
 	taken = records_back(frame->uc.uc_mcontext.__reserved, area, &length) &&
-		hosted_host->guest_set_extended(thread->guest, __pa(area), length);
+		(extended_here_back(area, length) ||
+		 hosted_host->guest_set_extended(thread->guest, __pa(area), length));
 	free_pages(area, HOSTED_EXTENDED_ORDER);
 	if (!taken)
 		goto bad;
 	if (restore_altstack(&frame->uc.uc_stack))
 		goto bad;
 
-	/* Not a call that returns a result: the thread goes on with exactly these registers. */
+	/*
+	 * Not a call that returns a result: the thread goes on with exactly these registers. The way back in the
+	 * compartment takes them from here, and one that left it has `changed` set.
+	 */
 	thread->in_syscall = false;
-	thread->changed = true;
+	if (!hosted_is_inside())
+		thread->changed = true;
 	return regs->regs[0];
 bad:
 	force_sig(SIGSEGV);

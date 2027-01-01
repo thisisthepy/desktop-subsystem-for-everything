@@ -87,56 +87,9 @@ impl Passing {
     /// What the other end sent next, and the file with it. `None` once it has gone.
     pub fn receive(&mut self) -> Result<Option<(Vec<u8>, Option<File>)>> {
         let mut length = [0u8; 4];
-        let mut part = libc::iovec {
-            iov_base: length.as_mut_ptr().cast(),
-            iov_len: length.len(),
-        };
-        let mut beside: Beside = [0; 4];
-        // SAFETY: plain data, for which zero is the start.
-        let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
-        message.msg_iov = &mut part;
-        message.msg_iovlen = 1;
-        message.msg_control = beside.as_mut_ptr().cast();
-        message.msg_controllen = one() as _;
-        // A program this process starts is given no file of these.
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        let how = libc::MSG_CMSG_CLOEXEC;
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        let how = 0;
-        let read = loop {
-            // SAFETY: the message's room is this frame's, of the sizes it says.
-            let read = unsafe { libc::recvmsg(self.stream.as_raw_fd(), &mut message, how) };
-            match usize::try_from(read) {
-                Ok(0) => return Ok(None),
-                Ok(read) => break read,
-                Err(_) => {
-                    let why = Error::last_os_error();
-                    if why.kind() != ErrorKind::Interrupted {
-                        return Err(why);
-                    }
-                }
-            }
-        };
-        // SAFETY: the host filled the message; a header it gives is whole.
-        let file = unsafe {
-            let header = libc::CMSG_FIRSTHDR(&message);
-            let came = !header.is_null()
-                && (*header).cmsg_level == libc::SOL_SOCKET
-                && (*header).cmsg_type == libc::SCM_RIGHTS
-                && (*header).cmsg_len as usize >= one();
-            came.then(|| {
-                let number = libc::CMSG_DATA(header)
-                    .cast::<libc::c_int>()
-                    .read_unaligned();
-                #[cfg(not(any(target_os = "linux", target_os = "android")))]
-                libc::fcntl(number, libc::F_SETFD, libc::FD_CLOEXEC);
-                File::from(OwnedFd::from_raw_fd(number))
-            })
-        };
-        if message.msg_flags & libc::MSG_CTRUNC != 0 {
-            // A second file, or one this process has no room for: it is lost, and with it what the
-            // bytes are about.
-            return Err(Error::other("a file was lost on the way"));
+        let (read, file) = message(&self.stream, &mut length)?;
+        if read == 0 {
+            return Ok(None);
         }
         self.stream.read_exact(&mut length[read..])?;
         let length = u32::from_le_bytes(length) as usize;
@@ -147,6 +100,68 @@ impl Passing {
         self.stream.read_exact(&mut bytes)?;
         Ok(Some((bytes, file)))
     }
+}
+
+/// The open file that a program of the host's sends over `stream` with some byte, or nothing when it ends
+/// without one.
+pub fn file_from(stream: &UnixStream) -> Result<Option<File>> {
+    message(stream, &mut [0]).map(|(_, file)| file)
+}
+
+/// What comes next over `stream`: how many bytes of `into`, 0 at its end, and the file with the first of them.
+fn message(stream: &UnixStream, into: &mut [u8]) -> Result<(usize, Option<File>)> {
+    let mut part = libc::iovec {
+        iov_base: into.as_mut_ptr().cast(),
+        iov_len: into.len(),
+    };
+    let mut beside: Beside = [0; 4];
+    // SAFETY: plain data, for which zero is the start.
+    let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+    message.msg_iov = &mut part;
+    message.msg_iovlen = 1;
+    message.msg_control = beside.as_mut_ptr().cast();
+    message.msg_controllen = one() as _;
+    // A program this process starts is given no file of these.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let how = libc::MSG_CMSG_CLOEXEC;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let how = 0;
+    let read = loop {
+        // SAFETY: the message's room is this frame's, of the sizes it says.
+        let read = unsafe { libc::recvmsg(stream.as_raw_fd(), &mut message, how) };
+        match usize::try_from(read) {
+            Ok(0) => return Ok((0, None)),
+            Ok(read) => break read,
+            Err(_) => {
+                let why = Error::last_os_error();
+                if why.kind() != ErrorKind::Interrupted {
+                    return Err(why);
+                }
+            }
+        }
+    };
+    // SAFETY: the host filled the message; a header it gives is whole.
+    let file = unsafe {
+        let header = libc::CMSG_FIRSTHDR(&message);
+        let came = !header.is_null()
+            && (*header).cmsg_level == libc::SOL_SOCKET
+            && (*header).cmsg_type == libc::SCM_RIGHTS
+            && (*header).cmsg_len as usize >= one();
+        came.then(|| {
+            let number = libc::CMSG_DATA(header)
+                .cast::<libc::c_int>()
+                .read_unaligned();
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            libc::fcntl(number, libc::F_SETFD, libc::FD_CLOEXEC);
+            File::from(OwnedFd::from_raw_fd(number))
+        })
+    };
+    if message.msg_flags & libc::MSG_CTRUNC != 0 {
+        // A second file, or one this process has no room for: it is lost, and with it what the
+        // bytes are about.
+        return Err(Error::other("a file was lost on the way"));
+    }
+    Ok((read, file))
 }
 
 #[cfg(test)]

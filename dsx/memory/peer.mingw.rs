@@ -13,8 +13,8 @@ use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ, FILE_GENERIC_WR
 use windows_sys::Win32::System::Memory::{
     UnmapViewOfFile2, VirtualAlloc2, VirtualAllocEx, VirtualQueryEx, VirtualUnlockEx,
     FILE_MAP_READ, FILE_MAP_WRITE, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS,
-    MEM_COMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, PAGE_GUARD,
-    PAGE_NOACCESS, PAGE_READWRITE,
+    MEM_COMMIT, MEM_MAPPED, MEM_PRESERVE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER,
+    PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READWRITE, PAGE_WRITECOPY,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION,
@@ -48,6 +48,16 @@ extern "system" {
 /// How many pages the host is asked about at once.
 const LOOKS: usize = 512;
 
+/// Whether pages of the region may be the process's own. No page of a section or a file that it has mapped
+/// is, unless it gets a copy of its own as it writes: a guest process has some thousand such views, of
+/// the kernel's pieces, and nobody has to look at the pages of any.
+fn may_be_own(region: &MEMORY_BASIC_INFORMATION) -> bool {
+    region.State == MEM_COMMIT
+        && region.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0
+        && (region.Type != MEM_MAPPED
+            || region.AllocationProtect & (PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY) != 0)
+}
+
 /// Whether the page is in memory for the process that was asked about alone, and may leave it.
 fn is_own(look: &PSAPI_WORKING_SET_EX_INFORMATION) -> bool {
     const VALID: usize = 1;
@@ -60,6 +70,12 @@ fn is_own(look: &PSAPI_WORKING_SET_EX_INFORMATION) -> bool {
 
 pub(crate) struct Peer {
     process: HANDLE,
+}
+
+pub(crate) fn put_own_away(goes_on: &dyn Fn() -> bool) -> Result<(u64, bool)> {
+    // SAFETY: the pseudo handle of this process is always there and needs no closing.
+    let own = unsafe { BorrowedHandle::borrow_raw(GetCurrentProcess().cast()) };
+    Peer::of(own)?.put_all_away(goes_on)
 }
 
 // SAFETY: a process handle may be used from any thread.
@@ -78,6 +94,8 @@ pub enum Right {
     Set,
     /// Wait for an event.
     Wait,
+    /// Set an event, and wait for it.
+    SetAndWait,
     /// Read and write a pipe.
     Talk,
 }
@@ -89,6 +107,7 @@ impl Right {
             Right::MapWrite => FILE_MAP_READ | FILE_MAP_WRITE,
             Right::Set => EVENT_MODIFY_STATE,
             Right::Wait => SYNCHRONIZATION_SYNCHRONIZE,
+            Right::SetAndWait => EVENT_MODIFY_STATE | SYNCHRONIZATION_SYNCHRONIZE,
             Right::Talk => FILE_GENERIC_READ | FILE_GENERIC_WRITE,
         }
     }
@@ -290,8 +309,7 @@ impl Peer {
                 };
             }
             let end = region.BaseAddress as u64 + region.RegionSize as u64;
-            let there =
-                region.State == MEM_COMMIT && region.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0;
+            let there = may_be_own(&region);
             while there && at < end {
                 if gone >= most {
                     return Ok((gone, Some(at)));
@@ -323,6 +341,20 @@ impl Peer {
             }
             at = end;
         }
+    }
+
+    pub(crate) fn put_all_away(&self, goes_on: &dyn Fn() -> bool) -> Result<(u64, bool)> {
+        let (mut at, mut gone) = (0, 0);
+        while goes_on() {
+            // As much as the host is asked about at once.
+            let (bytes, next) = self.put_away(at, LOOKS as u64 * PAGE)?;
+            gone += bytes;
+            match next {
+                Some(next) => at = next,
+                None => return Ok((gone, true)),
+            }
+        }
+        Ok((gone, false))
     }
 
     pub(crate) fn worked(&self) -> Option<u64> {
@@ -446,7 +478,7 @@ mod tests {
     }
 
     #[test]
-    fn x_fr2_an_event_is_given_to_set_or_to_wait_for_and_not_for_both() {
+    fn x_fr2_an_event_is_given_to_set_or_to_wait_for_and_to_both_only_where_that_is_asked() {
         // SAFETY: an event of this test's own, and handles that are closed once.
         unsafe {
             let own = CreateEventW(std::ptr::null(), 1, 1, std::ptr::null());
@@ -457,7 +489,10 @@ mod tests {
             assert_eq!(SetEvent(waits), 0);
             assert_eq!(WaitForSingleObject(waits, 0), WAIT_OBJECT_0);
             assert_ne!(WaitForSingleObject(sets, 0), WAIT_OBJECT_0);
-            for handle in [sets, waits, own] {
+            let both = itself().give(own as usize, Right::SetAndWait).unwrap() as HANDLE;
+            assert_ne!(SetEvent(both), 0);
+            assert_eq!(WaitForSingleObject(both, 0), WAIT_OBJECT_0);
+            for handle in [sets, waits, both, own] {
                 CloseHandle(handle);
             }
         }

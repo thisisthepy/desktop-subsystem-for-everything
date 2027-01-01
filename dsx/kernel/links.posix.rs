@@ -41,6 +41,7 @@
 use super::{Carrier, Keeper, Link, PipeEnd, Presence, Program, Shared};
 use crate::poll::{self, Set};
 use dsx_transport::socket_path::named;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::fs::File;
@@ -48,7 +49,7 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
 /// What runs once a descriptor is ready, with `true`, or once nothing waits for it any more, with
@@ -173,6 +174,13 @@ pub(crate) struct Watch {
     token: u64,
     looped: &'static Loop,
     state: Mutex<WatchState>,
+    /// It was let go of by what the loop runs for it just now ([`HEARS`]).
+    let_go: AtomicBool,
+}
+
+thread_local! {
+    /// The watch that the calling thread runs something for with its descriptor held open ([`Watch::with`]).
+    static HEARS: Cell<*const Watch> = const { Cell::new(std::ptr::null()) };
 }
 
 impl Watch {
@@ -268,6 +276,12 @@ impl Watch {
         self.cancel();
     }
 
+    /// [`Watch::abandon`], and the loop forgets it.
+    fn close(&self) {
+        self.abandon();
+        locked(&self.looped.watches).remove(&self.token);
+    }
+
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn handle(&self) -> Option<RawFd> {
         locked(&self.state).fd.as_ref().map(AsRawFd::as_raw_fd)
@@ -319,6 +333,7 @@ impl Busy {
                 fd: Some(fd),
                 ..WatchState::default()
             }),
+            let_go: AtomicBool::new(false),
         });
         locked(&looped.watches).insert(token, watch.clone());
         Ok(Self(watch))
@@ -340,8 +355,13 @@ impl Busy {
     }
 
     pub(crate) fn close(&self) {
-        self.abandon();
-        locked(&self.looped.watches).remove(&self.token);
+        // What the loop runs for a descriptor may hold the last of whatever has the descriptor, and let go of it
+        // there. It keeps the descriptor open meanwhile, so whoever runs it closes that after ([`listen`]).
+        if HEARS.get() == Arc::as_ptr(&self.0) {
+            self.0.let_go.store(true, Ordering::Relaxed);
+            return;
+        }
+        self.0.close();
     }
 }
 
@@ -360,9 +380,17 @@ type Hears = Arc<Mutex<Box<dyn FnMut(RawFd) -> bool + Send>>>;
 
 /// Has `heard` run on the loop's thread with `fd` each time the host says it is ready to be read,
 /// until `heard` says `false` or the result is dropped: an eventfd that a process rings, or a
-/// process's pidfd, which is ready once when the process ends. No thread waits for it alone.
+/// process's pidfd, which is ready once when the process ends. No thread waits for it alone. `heard` may be
+/// what drops the result.
+///
+/// A queue of macOS's events (`kqueue`) is heard too. It cannot be made not to wait, which macOS says with
+/// `ENOTTY`, and need not be: whoever reads it says in each call how long.
 pub fn hear(fd: OwnedFd, heard: impl FnMut(RawFd) -> bool + Send + 'static) -> io::Result<Hearing> {
-    let busy = Busy::new(fd)?;
+    match waits_in_no_call(&fd) {
+        Err(why) if why.raw_os_error() != Some(libc::ENOTTY) => return Err(why),
+        _ => {}
+    }
+    let busy = Busy::looped(fd)?;
     let heard: Hears = Arc::new(Mutex::new(Box::new(heard)));
     listen(busy.watch(), heard)?;
     Ok(Hearing(busy))
@@ -376,8 +404,12 @@ fn listen(watch: Arc<Watch>, heard: Hears) -> io::Result<()> {
             if !ready {
                 return;
             }
+            let before = HEARS.replace(Arc::as_ptr(&again));
             let more = again.with(|fd| (locked(&heard))(fd)).unwrap_or(false);
-            if more {
+            HEARS.set(before);
+            if again.let_go.load(Ordering::Relaxed) {
+                again.close();
+            } else if more {
                 // Closed meanwhile: nothing more is heard.
                 let _ = listen(again, heard);
             }
@@ -1415,6 +1447,42 @@ mod tests {
         );
         assert!(!kept_by(one.as_raw_fd(), Keeper::Service));
         assert!(kept_by(one.as_raw_fd(), Keeper::User));
+    }
+
+    /// Whoever hears of a descriptor may hold the last of what keeps it heard, as when a guest's thread ended just
+    /// then. The one thread that hears all of them goes on.
+    #[test]
+    fn nfr5_who_hears_of_a_descriptor_may_let_go_of_it() {
+        let (one, mut other) = std::os::unix::net::UnixStream::pair().unwrap();
+        let kept: Arc<Mutex<Option<Hearing>>> = Arc::default();
+        let lets_go = kept.clone();
+        let (say, said) = std::sync::mpsc::channel();
+        let hearing = hear(one.into(), move |_| {
+            drop(locked(&lets_go).take());
+            let _ = say.send(());
+            true
+        });
+        *locked(&kept) = Some(hearing.unwrap());
+        std::io::Write::write_all(&mut other, b"1").unwrap();
+        let long = std::time::Duration::from_secs(60);
+        said.recv_timeout(long)
+            .expect("the thread that hears waits for itself");
+        // It is closed, and what is said to others is heard.
+        let mut end = [0];
+        let _ = other.set_read_timeout(Some(long));
+        let left = std::io::Read::read(&mut other, &mut end);
+        assert!(
+            matches!(left, Ok(0))
+                || left.is_err_and(|it| it.kind() == io::ErrorKind::ConnectionReset)
+        );
+        let (another, mut speaks) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (say, said) = std::sync::mpsc::channel();
+        let _hearing = hear(another.into(), move |_| {
+            let _ = say.send(());
+            false
+        });
+        std::io::Write::write_all(&mut speaks, b"1").unwrap();
+        said.recv_timeout(long).unwrap();
     }
 
     #[test]

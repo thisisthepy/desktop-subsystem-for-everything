@@ -279,17 +279,31 @@ impl Range {
         if len == 0 {
             return Ok(Vec::new());
         }
+        self.empty(at, len)?;
+        Ok(self.apart(at, len))
+    }
+
+    /// Gives the pieces that the `len` bytes from `at` are in other numbers, and names them by their places in the
+    /// window and the numbers they had.
+    pub(crate) fn apart(&self, at: u64, len: u64) -> Vec<(u64, u64)> {
+        let Some((start, pieces)) = self.pieces() else {
+            return Vec::new();
+        };
+        let mut gone = pieces.renumber_all(at - start, len);
+        gone.iter_mut().for_each(|(place, _)| *place += start);
+        gone
+    }
+
+    pub(crate) fn empty(&self, at: u64, len: u64) -> Result<()> {
         if let Some((start, pieces)) = self.pieces() {
-            let mut gone = pieces.empty_for_all(at - start, len)?;
-            gone.iter_mut().for_each(|(place, _)| *place += start);
-            return Ok(gone);
+            return pieces.empty(at - start, len);
         }
         // SAFETY: the range is in the window's own memory, as `Window` checked, and the caller
         // has no use for what is in it.
         let error =
             unsafe { DiscardVirtualMemory(self.base.add(at as usize).cast(), len as usize) };
         match error {
-            0 => Ok(Vec::new()),
+            0 => Ok(()),
             _ => Err(Error::from_raw_os_error(error as i32)),
         }
     }

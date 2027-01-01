@@ -10,6 +10,7 @@ use dsx_syscall::x86_64::Reg;
 use dsx_syscall::{Access, Compartment, Exit, SyscallTrap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::System::Memory::VirtualUnlock;
 
 /// The hypervisor's turn, for one test at a time: Windows lets a process hold one compartment at a time.
@@ -332,24 +333,30 @@ fn after_unmap_how(how: How) -> String {
 /// Meanwhile the host is told that this process holds none of them, and the pages between them, which are
 /// free, are written by the kernel's process and given back. Nobody but the code may change what is in
 /// its own, and it is never shown a page that became somebody else's.
+///
+/// It goes on until the pages went so many times, and not until the code wrote so often: how often that gets to
+/// write while its pages go is a matter of chance and of the computer, from a second to four minutes on the same
+/// kind. Every other time they go once the code had them all again, or most times would find none there.
 #[test]
 fn x_fr33_what_code_writes_stays_while_its_pages_are_let_go_of_and_those_beside_go() {
     const PAGES: u64 = 8;
-    const ROUNDS: u32 = 5_000_000;
+    const TIMES: u32 = 10_000;
+    /// How long the code may take to get through its pages once.
+    const TOO_LONG: Duration = Duration::from_secs(30);
     let Some(_turn) = hypervisor() else { return };
+    // Behind the code, in its page: not 0 once the code is to end.
+    const ENDS: u64 = CODE + 0x800;
     // ebx = 0
     // outer: esi = DATA_AT; ecx = PAGES
     // inner: if [rsi] != rbx goto end; [rsi] = [rsi + 0xff8] = rbx + 1; rsi += 2 pages; loop
-    // rbx += 1; if ebx < ROUNDS goto outer
+    // rbx += 1; if [CODE_AT + 0x800] == 0 goto outer
     // end: syscall
-    let mut code = vec![
+    let code = [
         0x31, 0xDB, 0xBE, 0x00, 0x00, 0x60, 0x00, 0xB9, 0x08, 0x00, 0x00, 0x00, 0x48, 0x39, 0x1E,
-        0x75, 0x24, 0x48, 0x8D, 0x43, 0x01, 0x48, 0x89, 0x06, 0x48, 0x89, 0x86, 0xF8, 0x0F, 0x00,
+        0x75, 0x26, 0x48, 0x8D, 0x43, 0x01, 0x48, 0x89, 0x06, 0x48, 0x89, 0x86, 0xF8, 0x0F, 0x00,
         0x00, 0x48, 0x81, 0xC6, 0x00, 0x20, 0x00, 0x00, 0xFF, 0xC9, 0x75, 0xE2, 0x48, 0xFF, 0xC3,
-        0x81, 0xFB,
+        0x83, 0x3C, 0x25, 0x00, 0x08, 0x40, 0x00, 0x00, 0x74, 0xCB, 0x0F, 0x05,
     ];
-    code.extend(ROUNDS.to_le_bytes());
-    code.extend([0x72, 0xCD, 0x0F, 0x05]);
 
     // The kernel's process has `pool`, and the guest's the same memory at other addresses.
     let pool = Pool::create(2 * VIEW).unwrap();
@@ -380,10 +387,30 @@ fn x_fr33_what_code_writes_stays_while_its_pages_are_let_go_of_and_those_beside_
 
     let over = AtomicBool::new(false);
     let base = guests.address(VIEW) as usize;
-    let (exit, passes) = std::thread::scope(|threads| {
+    // The last word that the code writes each time it goes through its pages.
+    let written = || {
+        let mut last = [0; 8];
+        (pool.read(VIEW + 2 * (PAGES - 1) * PAGE + 0xFF8, &mut last)).unwrap();
+        u64::from_le_bytes(last)
+    };
+    let (exit, (times, why)) = std::thread::scope(|threads| {
         let takes = threads.spawn(|| {
-            let mut passes = 0u32;
-            while !over.load(Ordering::Relaxed) {
+            let (mut times, mut why) = (0, "");
+            'all: while times < TIMES {
+                if times % 2 == 0 {
+                    // It writes the last page last, so all of them are there again after two times.
+                    let (before, since) = (written(), Instant::now());
+                    while written() < before + 2 {
+                        if over.load(Ordering::Relaxed) {
+                            break 'all;
+                        }
+                        if since.elapsed() > TOO_LONG {
+                            why = ", as it wrote no more";
+                            break 'all;
+                        }
+                        std::thread::yield_now();
+                    }
+                }
                 // SAFETY: the pages are not locked, so this takes them out of the working set and no more.
                 unsafe { VirtualUnlock(base as *const _, (2 * PAGES * PAGE) as usize) };
                 for page in 0..PAGES {
@@ -393,9 +420,10 @@ fn x_fr33_what_code_writes_stays_while_its_pages_are_let_go_of_and_those_beside_
                 }
                 // Somebody else takes what the host has free now.
                 std::hint::black_box(vec![b'b'; 1 << 20]);
-                passes += 1;
+                times += 1;
             }
-            passes
+            pool.write(ENDS, &[1]).unwrap();
+            (times, why)
         });
         let exit = thread.run();
         over.store(true, Ordering::Relaxed);
@@ -404,15 +432,17 @@ fn x_fr33_what_code_writes_stays_while_its_pages_are_let_go_of_and_those_beside_
     assert_eq!(exit.unwrap(), Exit::Syscall);
     let said = thread.get(&[Reg::Rbx, Reg::Rsi]).unwrap();
     assert_eq!(
-        said[0],
-        u64::from(ROUNDS),
-        "the page at {:#x} was not as the code left it, after {passes} times",
-        said[1]
+        (times, said[1]),
+        (TIMES, DATA_AT + 2 * PAGES * PAGE),
+        "how often the pages went, and where the code ended after {} rounds: at a page that was not as it \
+         left it, or behind the last{why}",
+        said[0]
     );
-    assert!(passes > 10, "they were let go of {passes} times only");
     for page in 0..PAGES {
-        let mut last = [0; 8];
-        (pool.read(VIEW + 2 * page * PAGE + 0xFF8, &mut last)).unwrap();
-        assert_eq!(u64::from_le_bytes(last), u64::from(ROUNDS), "page {page}");
+        for word in [0, 0xFF8] {
+            let mut last = [0; 8];
+            (pool.read(VIEW + 2 * page * PAGE + word, &mut last)).unwrap();
+            assert_eq!(u64::from_le_bytes(last), said[0], "page {page}");
+        }
     }
 }

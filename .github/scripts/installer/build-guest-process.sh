@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Builds dsl-process, the host's program of each process of a distribution, for this Linux or
-# macOS computer.
+# macOS computer, or dsg-process, which is the same for DSG.
 #
-#   build-guest-process.sh <version> <file to write>
+#   build-guest-process.sh <version> <file to write> [dsl|dsg]
 #
 # On Linux the C library is inside it, so it runs on any Linux wherever it is built. That library
 # has to be glibc 2.36 or newer. The program moves itself into the few addresses that a
@@ -15,20 +15,27 @@
 # the notices that package has.
 set -euo pipefail
 
-export DSL_VERSION="${1:?usage: build-guest-process.sh <version> <file>}"
-file="${2:?usage: build-guest-process.sh <version> <file>}"
+usage="usage: build-guest-process.sh <version> <file> [dsl|dsg]"
+version="${1:?$usage}"
+file="${2:?$usage}"
+subsystem="${3:-dsl}"
+case "$subsystem" in
+    dsl) export DSL_VERSION="$version" ;;
+    dsg) export DSG_VERSION="$version" ;;
+    *) echo "$usage" >&2; exit 2 ;;
+esac
 mkdir -p "$(dirname "$file")"
 file="$(cd "$(dirname "$file")" && pwd)/$(basename "$file")"
 
-cd "$(dirname "$0")/../../../subsystems/dsl"
+cd "$(dirname "$0")/../../../subsystems/$subsystem"
 static=()
 [[ "$(uname)" != Linux ]] || static=(-- -C target-feature=+crt-static)
-cargo rustc --release -p dsl-host-kernel --bin dsl-process ${static[@]+"${static[@]}"}
-built=target/release/dsl-process
+cargo rustc --release -p "$subsystem-host-kernel" --bin "$subsystem-process" ${static[@]+"${static[@]}"}
+built="target/release/$subsystem-process"
 if [[ "$(uname)" = Linux ]]; then
     library="$(grep -aoE 'GNU C Library [^,]* version [0-9]+\.[0-9]+' "$built" | head -n 1 | grep -oE '[0-9]+\.[0-9]+$' || true)"
     if [[ -z "$library" || "$(printf '%s\n' 2.36 "$library" | sort -V | head -n 1)" != 2.36 ]]; then
-        echo "build-guest-process.sh: dsl-process has the C library ${library:-of no known version} inside it, and starts in a distribution only with glibc 2.36 or newer: build it on a newer Linux" >&2
+        echo "build-guest-process.sh: $subsystem-process has the C library ${library:-of no known version} inside it, and starts only with glibc 2.36 or newer: build it on a newer Linux" >&2
         exit 1
     fi
     told="$(dirname "$file")/glibc"

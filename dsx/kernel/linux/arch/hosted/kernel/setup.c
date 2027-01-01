@@ -30,6 +30,7 @@
 #include <asm/archrandom.h>
 #include <asm/door.h>
 #include <asm/host.h>
+#include <asm/labels.h>
 #include <asm/pgtable.h>
 #include <asm/records.h>
 #include <asm/sections.h>
@@ -152,9 +153,14 @@ size_t hosted_random(unsigned long *words, size_t count)
  * it. It would act when the pieces are most of the zone. The zone here is as large as the host's
  * memory and most of it is whole blocks that nobody used, so it never would. Compaction for an
  * allocation that finds no block of its size does not need this.
+ *
+ * Every processor keeps a slab of each kind of object that it makes. With many processors the allocator
+ * would choose slabs of up to 32 KiB, so that it takes a lock less often, and most of each would wait
+ * for objects that never come. They are of 8 KiB at most, unless one object is larger.
  */
 static const char hosted_defaults[] __initconst =
-	"sysctl.vm.percpu_pagelist_high_fraction=1048576 sysctl.vm.compaction_proactiveness=0 ";
+	"sysctl.vm.percpu_pagelist_high_fraction=1048576 sysctl.vm.compaction_proactiveness=0 "
+	"slab_max_order=1 ";
 
 #ifdef CONFIG_HOSTED_WASM
 /* The module's linker keeps a word of its own behind the kernel's data, for every later instance. */
@@ -183,6 +189,9 @@ void __init setup_arch(char **command_line)
 	/* A process is given no address below the first one its compartment has. */
 	if (dac_mmap_min_addr < hosted_user_start)
 		dac_mmap_min_addr = hosted_user_start;
+
+	if (IS_ENABLED(CONFIG_HOSTED_SELINUX_AND_APPARMOR))
+		hosted_labels_start();
 
 	/*
 	 * A host may give a process fewer addresses than the most of its processor. As many bits
@@ -265,6 +274,7 @@ void __init setup_arch(char **command_line)
 		panic("hosted: the host's range for the kernel's mappings is too small");
 
 	/* The records of the pages, before anything looks at one. */
+	hosted_used_start(max_pfn);
 	if (hosted_records_start(max_pfn))
 		panic("hosted: the host has no room for the records of the kernel's pages");
 	sparse_init();
@@ -312,14 +322,14 @@ asmlinkage __visible void __init hosted_begin(const struct hosted_host *host)
 	hosted_vmemmap_end = host->vmalloc_start +
 			     ALIGN(PHYS_PFN(ALIGN(host->memory_size + host->file_room,
 						  1UL << SECTION_SIZE_BITS)) *
-				   sizeof(struct page), PMD_SIZE);
+				   sizeof(struct page), SZ_2M);
 	/*
 	 * The compartments share the tables of whole GiB (mm/shown.c). What is before and behind
 	 * them there, the records and the host's tables, each has by its own.
 	 */
-	hosted_vmalloc_start = hosted_host->inside ? ALIGN(hosted_vmemmap_end, PUD_SIZE) :
+	hosted_vmalloc_start = hosted_host->inside ? ALIGN(hosted_vmemmap_end, HOSTED_SHOWN_WHOLE) :
 						     hosted_vmemmap_end;
-	hosted_vmalloc_end = hosted_host->inside ? ALIGN_DOWN(host->vmalloc_end, PUD_SIZE) :
+	hosted_vmalloc_end = hosted_host->inside ? ALIGN_DOWN(host->vmalloc_end, HOSTED_SHOWN_WHOLE) :
 						   host->vmalloc_end;
 #endif
 	hosted_irq_pending = host->pending;

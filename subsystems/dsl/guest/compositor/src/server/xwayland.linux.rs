@@ -1,27 +1,32 @@
-//! X11 apps, through the distribution's own Xwayland without a root window: one window of the
+//! X11 apps, through Xwayland without a root window: one window of the
 //! host for each X window, and the window manager's side of X here.
 //!
-//! The X server runs only while an X11 app does. This program listens on the display itself,
+//! The X server runs only while an X11 app does. This program has the display's socket from systemd,
 //! starts the server when an app connects, hands it the socket, and ends it with the last app.
+//!
+//! The server is the distribution's own where that can draw with the GPU, which takes the libraries of the
+//! same distribution. Everywhere else it is DSL's ([`OWN`], `guest/x11/`), so an app opens its window
+//! whether or not the user installed an X server, and none meets one that lacks its libraries.
 
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::linux::net::SocketAddrExt;
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{SocketAddr, UnixListener};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
-use dsl_windows_protocol::types::envelope::Body;
-use dsl_windows_protocol::types::{window_call::Call, AppDescribed, Edge};
+use dsl_base_protocol::{X_SERVER, X_SERVER_FOLDER};
+use dsx_guest_windows::types::envelope::Body;
+use dsx_guest_windows::types::{window_call::Call, AppDescribed, Edge};
 use smithay::reexports::calloop::generic::Generic;
 use smithay::reexports::calloop::{Interest, Mode, PostAction, RegistrationToken};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::reexports::wayland_server::{Client, Resource};
+use smithay::reexports::wayland_server::{Client, DisplayHandle, Resource};
 use smithay::utils::{Logical, Rectangle, Size};
 use smithay::wayland::selection::SelectionTarget;
 use smithay::wayland::xwayland_shell::{XWaylandShellHandler, XWaylandShellState};
@@ -35,14 +40,19 @@ use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, PropMode};
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
+use super::mixed::has_renderer;
 use super::windows::{scale_of, Role, Window};
 use super::xdnd::Drags;
 use super::State;
 
 /// The name the X server is started by, and which smithay looks for.
 const SERVER: &str = "Xwayland";
-/// Says to the starter which descriptors are the display's sockets.
-const SOCKETS: &str = "DSL_X11_SOCKETS";
+/// Says to the starter which descriptor is the display's socket.
+const SOCKET: &str = "DSL_X11_SOCKET";
+/// Says to the starter that the distribution's own server is not to be used.
+const NOT_THE_DISTRIBUTIONS: &str = "DSL_X11_OWN";
+/// Where the folder of the X server that DSL brings is, which the host shows the guest.
+const OWN: &str = "/run/dsl/parts/x11";
 /// What Xwayland draws with the GPU through, by the names it has them loaded by when it first needs
 /// them, and in place of the second the third. No package of it asks for them, and without them it
 /// aborts at its start.
@@ -58,23 +68,49 @@ pub fn start_as_server() -> Option<io::Error> {
     if Path::new(&name).file_name()? != SERVER {
         return None;
     }
-    let sockets = std::env::var(SOCKETS).unwrap_or_default();
-    let Some(server) = real_server() else {
-        return Some(io::Error::new(
-            io::ErrorKind::NotFound,
-            "the distribution has no Xwayland",
-        ));
+    let socket = std::env::var(SOCKET).unwrap_or_default();
+    let distributions = match std::env::var_os(NOT_THE_DISTRIBUTIONS) {
+        Some(_) => None,
+        None => distributions_server(),
     };
-    let gpu = draws_with_the_gpu(&server);
+    let own = Some(own_server()).filter(|own| own.is_file());
+    // Where the host draws, the apps' own driver shows what they draw with the GPU (`x11_over`). The
+    // server then never starts the host's renderer for windows that apps draw with the CPU.
+    let may_draw = |server: &Path| !has_renderer() && draws_with_the_gpu(server);
+    let Some((server, gpu)) = choose(distributions, own, may_draw) else {
+        return Some(io::ErrorKind::NotFound.into());
+    };
     let mut command = Command::new(server);
     command.args(args.filter(|arg| arg != "-verbose"));
     if !gpu {
         command.arg("-shm");
     }
-    for socket in sockets.split(',').filter(|socket| !socket.is_empty()) {
+    if !socket.is_empty() {
         command.arg("-listenfd").arg(socket);
     }
-    Some(command.env_remove(SOCKETS).exec())
+    // The kernel lets only the display's user and root reach its sockets, and `sudo` runs an app as root.
+    // By itself the server would turn root away.
+    command.arg("-ac");
+    command.env_remove(SOCKET).env_remove(NOT_THE_DISTRIBUTIONS);
+    Some(command.exec())
+}
+
+/// Which server runs, and whether it may draw with the GPU: the distribution's when it can, then DSL's, and
+/// the distribution's without the GPU where DSL's is not there.
+fn choose(
+    distributions: Option<PathBuf>,
+    own: Option<PathBuf>,
+    draws_with_the_gpu: impl Fn(&Path) -> bool,
+) -> Option<(PathBuf, bool)> {
+    if let Some(server) = (distributions.as_ref()).filter(|server| draws_with_the_gpu(server)) {
+        return Some((server.clone(), true));
+    }
+    own.or(distributions).map(|server| (server, false))
+}
+
+/// The X server that DSL brings, for a distribution that has none.
+fn own_server() -> PathBuf {
+    Path::new(OWN).join(X_SERVER_FOLDER).join(X_SERVER)
 }
 
 /// Whether the distribution has what `server` draws with the GPU through. Otherwise it is to draw into
@@ -96,7 +132,7 @@ fn what_is_loaded(program: &Path, libraries: &[&str]) -> String {
         .arg("-version")
         .env("LD_TRACE_LOADED_OBJECTS", "1")
         .env("LD_PRELOAD", libraries.join(" "))
-        .env_remove(SOCKETS)
+        .env_remove(SOCKET)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output();
@@ -115,7 +151,7 @@ fn is_loaded(loaded: &str, library: &str) -> bool {
 }
 
 /// The distribution's Xwayland, which is any but this program under that name.
-fn real_server() -> Option<PathBuf> {
+fn distributions_server() -> Option<PathBuf> {
     let own = fs::canonicalize("/proc/self/exe").ok();
     std::env::split_paths(&std::env::var_os("PATH")?)
         .map(|folder| folder.join(SERVER))
@@ -126,86 +162,57 @@ fn real_server() -> Option<PathBuf> {
         })
 }
 
-/// A display's place among the X displays: its lock and its sockets, removed at the end.
+/// The display that X11 apps are given, on which systemd listened before this program ran.
 struct Display {
     number: u32,
-    sockets: Vec<UnixListener>,
+    socket: UnixListener,
 }
 
 impl Display {
-    fn lock(number: u32) -> PathBuf {
-        format!("/tmp/.X{number}-lock").into()
-    }
-
-    fn socket(number: u32) -> PathBuf {
-        format!("/tmp/.X11-unix/X{number}").into()
-    }
-
-    fn open(number: u32) -> io::Result<Display> {
-        let lock = Self::lock(number);
-        let mut tried = false;
-        let mut file = loop {
-            match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&lock)
-            {
-                Ok(file) => break file,
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists && !tried => {
-                    // Another X server's, unless that one is gone.
-                    let holder = fs::read_to_string(&lock)?;
-                    let holder = holder.trim();
-                    if !holder.is_empty() && Path::new("/proc").join(holder).exists() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::AddrInUse,
-                            format!("display :{number} is process {holder}'s"),
-                        ));
-                    }
-                    fs::remove_file(&lock)?;
-                    tried = true;
-                }
-                Err(error) => return Err(error),
+    /// Turns away the apps that wait, as there is no server for them, and tells each `why`: a library of X11
+    /// writes that where the user started the app.
+    fn refuse(&self, why: &str) {
+        while let Ok((mut app, _)) = self.socket.accept() {
+            if let Err(error) = tell_why(&mut app, why) {
+                eprintln!("dsl-compositor: an X11 app is not told why it cannot connect: {error}");
             }
-        };
-        writeln!(file, "{:>10}", std::process::id())?;
-        let mut display = Display {
-            number,
-            sockets: Vec::new(),
-        };
-        let place = Self::socket(number);
-        if let Some(folder) = place.parent() {
-            if fs::create_dir(folder).is_ok() {
-                // Every user's X servers put their sockets here.
-                fs::set_permissions(folder, fs::Permissions::from_mode(0o1777))?;
-            }
-        }
-        let _ = fs::remove_file(&place);
-        display.sockets.push(UnixListener::bind(&place)?);
-        // Some apps look for the other kind of address first. Another distribution may have
-        // it, where the two share a network; the first is enough then.
-        let address = SocketAddr::from_abstract_name(place.as_os_str().as_bytes())?;
-        if let Ok(socket) = UnixListener::bind_addr(&address) {
-            display.sockets.push(socket);
-        }
-        for socket in &display.sockets {
-            socket.set_nonblocking(true)?;
-        }
-        Ok(display)
-    }
-
-    /// Turns away the apps that wait, as there is no server for them.
-    fn refuse(&self) {
-        for socket in &self.sockets {
-            while socket.accept().is_ok() {}
         }
     }
 }
 
-impl Drop for Display {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(Self::socket(self.number));
-        let _ = fs::remove_file(Self::lock(self.number));
+/// How long an app may take to say its first words, which its library writes as it connects.
+const FIRST_WORDS: Duration = Duration::from_secs(1);
+
+/// Answers the first words of an app as an X server does that does not take it.
+fn tell_why(app: &mut UnixStream, why: &str) -> io::Result<()> {
+    app.set_read_timeout(Some(FIRST_WORDS))?;
+    let mut words = [0; 4096];
+    let read = app.read(&mut words)?;
+    match words[..read].first() {
+        Some(order) => app.write_all(&refusal(*order, why)),
+        None => Ok(()),
     }
+}
+
+/// The answer of an X server to an app that may not connect. `order` is the app's first byte, which says in
+/// which order it reads numbers.
+fn refusal(order: u8, why: &str) -> Vec<u8> {
+    // The length is said in one byte. The library writes the text as it is.
+    let mut text = format!("DSL: {why}\n").into_bytes();
+    text.truncate(usize::from(u8::MAX));
+    let length = text.len() as u8;
+    text.resize(text.len().next_multiple_of(4), 0);
+    let number = |number: u16| match order {
+        b'B' => number.to_be_bytes(),
+        _ => number.to_le_bytes(),
+    };
+    let mut answer = vec![0, length];
+    // The version of the protocol, and how long the text is in units of four bytes.
+    for word in [11, 0, (text.len() / 4) as u16] {
+        answer.extend(number(word));
+    }
+    answer.extend(text);
+    answer
 }
 
 /// This program's own connection to the X server, for what the window manager does not ask.
@@ -338,11 +345,15 @@ struct Server {
 #[derive(Default)]
 pub struct X11 {
     display: Option<Display>,
-    listening: Vec<RegistrationToken>,
+    listening: Option<RegistrationToken>,
     /// An app connected, and the server starts once the host said how its monitors are.
     called: bool,
     server: Option<Server>,
+    /// The distribution's own server ended before it was ready, so DSL's is started from now on.
+    not_the_distributions: bool,
     pub wm: Option<X11Wm>,
+    /// Those of the servers before, until each has heard that its connection ended.
+    ended: Vec<X11Wm>,
     asker: Option<Asker>,
     pub drags: Option<Drags>,
     drag_events: Option<RegistrationToken>,
@@ -381,6 +392,39 @@ fn kept_open(socket: &UnixListener, kept: bool) {
     }
 }
 
+/// Starts the X server through the starter in `path`, which hands it the open `socket` too. smithay has
+/// the server listen at a display of smithay's choice as well, and removes the socket there is at any
+/// that has no lock. So it is told which one: never the first, a name of the user's own display.
+fn spawn_server(
+    display: &DisplayHandle,
+    path: &OsStr,
+    socket: RawFd,
+    not_the_distributions: bool,
+) -> io::Result<(XWayland, Client)> {
+    let socket = socket.to_string();
+    let own_alone = not_the_distributions.then_some((NOT_THE_DISTRIBUTIONS, OsStr::new("1")));
+    let spawn = |own: u32| {
+        XWayland::spawn(
+            display,
+            own,
+            [("PATH", path), (SOCKET, OsStr::new(&socket))]
+                .into_iter()
+                .chain(own_alone),
+            false,
+            Stdio::null(),
+            Stdio::inherit(),
+            |_| {},
+        )
+    };
+    let is_taken = |tried: &io::Result<_>| {
+        (tried.as_ref()).is_err_and(|error: &io::Error| error.kind() == io::ErrorKind::AddrInUse)
+    };
+    (1..33)
+        .map(spawn)
+        .find(|tried| !is_taken(tried))
+        .unwrap_or_else(|| Err(io::ErrorKind::AddrInUse.into()))
+}
+
 fn process_handle(pid: u32) -> Option<OwnedFd> {
     // SAFETY: the call takes numbers only and returns a new descriptor or an error.
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
@@ -402,49 +446,40 @@ fn starter() -> io::Result<PathBuf> {
 }
 
 impl State {
-    /// Takes the display apps are given (`DISPLAY`) and waits for the first X11 app.
-    pub fn listen_for_x11(&mut self) {
-        let number = std::env::var("DISPLAY")
-            .ok()
-            .and_then(|name| {
-                let name = name.rsplit_once(':')?.1;
-                name.split('.').next()?.parse().ok()
-            })
-            .unwrap_or(0);
-        match Display::open(number) {
-            Ok(display) => {
-                self.x11.display = Some(display);
-                self.wait_for_x11_app();
-            }
-            Err(error) => eprintln!("dsl-compositor: X11 apps cannot connect: {error}"),
-        }
+    /// Waits for the first X11 app on `socket`, the display that apps are given (`DISPLAY`).
+    pub fn listen_for_x11(&mut self, socket: UnixListener) {
+        let name = std::env::var("DISPLAY").unwrap_or_default();
+        let Ok(number) = name.trim_start_matches(':').parse() else {
+            eprintln!("dsl-compositor: X11 apps cannot connect: {name:?} is no display");
+            return;
+        };
+        self.x11.display = Some(Display { number, socket });
+        self.wait_for_x11_app();
     }
 
     fn wait_for_x11_app(&mut self) {
         let Some(display) = &self.x11.display else {
             return;
         };
-        for socket in &display.sockets {
-            let waits = socket.try_clone().map(|socket| {
-                self.handle.insert_source(
-                    Generic::new(socket, Interest::READ, Mode::Level),
-                    |_, _, state| {
-                        state.x11_called();
-                        Ok(PostAction::Continue)
-                    },
-                )
-            });
-            match waits {
-                Ok(Ok(token)) => self.x11.listening.push(token),
-                Ok(Err(error)) => eprintln!("dsl-compositor: X11 apps cannot connect: {error}"),
-                Err(error) => eprintln!("dsl-compositor: X11 apps cannot connect: {error}"),
-            }
+        let waits = display.socket.try_clone().map(|socket| {
+            self.handle.insert_source(
+                Generic::new(socket, Interest::READ, Mode::Level),
+                |_, _, state| {
+                    state.x11_called();
+                    Ok(PostAction::Continue)
+                },
+            )
+        });
+        match waits {
+            Ok(Ok(token)) => self.x11.listening = Some(token),
+            Ok(Err(error)) => eprintln!("dsl-compositor: X11 apps cannot connect: {error}"),
+            Err(error) => eprintln!("dsl-compositor: X11 apps cannot connect: {error}"),
         }
     }
 
     /// The first X11 app connected. It waits in the display's own queue.
     fn x11_called(&mut self) {
-        for token in self.x11.listening.drain(..) {
+        if let Some(token) = self.x11.listening.take() {
             self.handle.remove(token);
         }
         self.x11.called = true;
@@ -463,21 +498,25 @@ impl State {
             Ok(server) => self.x11.server = Some(server),
             Err(error) => {
                 eprintln!("dsl-compositor: the X server does not start: {error}");
-                if let Some(display) = &self.x11.display {
-                    display.refuse();
-                }
+                self.refuse_x11(&format!("the X server does not start: {error}"));
                 self.wait_for_x11_app();
             }
         }
     }
 
+    fn refuse_x11(&self, why: &str) {
+        if let Some(display) = &self.x11.display {
+            display.refuse(why);
+        }
+    }
+
     fn spawn_x11(&mut self) -> io::Result<Server> {
-        real_server().ok_or_else(|| {
-            io::Error::new(
+        if !own_server().is_file() && distributions_server().is_none() {
+            return Err(io::Error::new(
                 io::ErrorKind::NotFound,
-                "the distribution has no Xwayland; its package is usually called xwayland",
-            )
-        })?;
+                "DSL is not completely installed. Repair it, or install the package xwayland here",
+            ));
+        }
         let display = self
             .x11
             .display
@@ -488,29 +527,14 @@ impl State {
             path.push(":");
             path.push(rest);
         }
-        let sockets: Vec<String> = display
-            .sockets
-            .iter()
-            .map(|socket| socket.as_raw_fd().to_string())
-            .collect();
-        for socket in &display.sockets {
-            kept_open(socket, true);
-        }
-        let started = XWayland::spawn(
+        kept_open(&display.socket, true);
+        let started = spawn_server(
             &self.display,
-            None,
-            [
-                ("PATH".to_owned(), path),
-                (SOCKETS.to_owned(), sockets.join(",").into()),
-            ],
-            false,
-            Stdio::null(),
-            Stdio::inherit(),
-            |_| {},
+            &path,
+            display.socket.as_raw_fd(),
+            self.x11.not_the_distributions,
         );
-        for socket in &display.sockets {
-            kept_open(socket, false);
-        }
+        kept_open(&display.socket, false);
         let (process, client) = started?;
         // smithay's own source would turn without end for a server that ended before it was
         // ready, so the pipe is watched here.
@@ -539,8 +563,17 @@ impl State {
             Ok(None) | Err(_) => {
                 eprintln!("dsl-compositor: the X server ended before it was ready");
                 server.ready = None;
-                if let Some(display) = &self.x11.display {
-                    display.refuse();
+                let may_be_the_distributions =
+                    !self.x11.not_the_distributions && distributions_server().is_some();
+                if may_be_the_distributions && own_server().is_file() {
+                    // The apps that wait are let in by DSL's own.
+                    self.x11.not_the_distributions = true;
+                } else {
+                    // SAFETY: takes nothing and cannot fail.
+                    let unit = crate::units::compositor(unsafe { libc::getuid() });
+                    self.refuse_x11(&format!(
+                        "the X server ended at its start. `sudo journalctl -u {unit}` says why"
+                    ));
                 }
                 self.end_x11();
                 return PostAction::Remove;
@@ -566,6 +599,8 @@ impl State {
         }
         self.scale_x11();
         self.clips_for_x11();
+        // An app that never opens a window has the server end too.
+        self.end_x11_unless_used();
         PostAction::Remove
     }
 
@@ -610,6 +645,11 @@ impl State {
                 window.scale = scale;
             }
         }
+    }
+
+    /// Whether `xwm` manages the windows of the X server that runs, and not of one before it.
+    fn manages_x11(&self, xwm: XwmId) -> bool {
+        self.x11.wm.as_ref().is_some_and(|one| one.id() == xwm)
     }
 
     pub fn passes_input(&self, window: &X11Surface) -> bool {
@@ -668,7 +708,9 @@ impl State {
             self.handle.remove(token);
         }
         self.x11.asker = None;
-        self.x11.wm = None;
+        // It may be called from what it was told of just now, and what it still hears before its
+        // connection is seen to end asks for it.
+        self.x11.ended.extend(self.x11.wm.take());
         self.x11.through.clear();
         if let Some(server) = self.x11.server.take() {
             if let Some(token) = server.ready {
@@ -791,6 +833,9 @@ impl State {
 
     fn x11_call(&mut self, window: &X11Surface, call: Call) {
         if let Some(id) = self.x11_window(window) {
+            if matches!(call, Call::Maximize(_)) {
+                self.learn_maximize(id);
+            }
             self.call(id, call);
         }
     }
@@ -831,18 +876,21 @@ impl XWaylandShellHandler for State {
 }
 
 impl XwmHandler for State {
-    fn xwm_state(&mut self, _: XwmId) -> &mut X11Wm {
-        self.x11
-            .wm
-            .as_mut()
-            .expect("only the window manager calls this")
+    fn xwm_state(&mut self, xwm: XwmId) -> &mut X11Wm {
+        (self.x11.wm.iter_mut())
+            .chain(&mut self.x11.ended)
+            .find(|one| one.id() == xwm)
+            .expect("only a window manager whose connection is open calls this")
     }
 
     fn new_window(&mut self, _: XwmId, _: X11Surface) {}
 
     fn new_override_redirect_window(&mut self, _: XwmId, _: X11Surface) {}
 
-    fn map_window_request(&mut self, _: XwmId, window: X11Surface) {
+    fn map_window_request(&mut self, xwm: XwmId, window: X11Surface) {
+        if !self.manages_x11(xwm) {
+            return;
+        }
         if let Err(error) = window.set_mapped(true) {
             eprintln!("dsl-compositor: an X11 window is not shown: {error}");
             return;
@@ -852,8 +900,10 @@ impl XwmHandler for State {
         self.x11_shown(window);
     }
 
-    fn mapped_override_redirect_window(&mut self, _: XwmId, window: X11Surface) {
-        self.x11_shown(window);
+    fn mapped_override_redirect_window(&mut self, xwm: XwmId, window: X11Surface) {
+        if self.manages_x11(xwm) {
+            self.x11_shown(window);
+        }
     }
 
     fn unmapped_window(&mut self, _: XwmId, window: X11Surface) {
@@ -903,9 +953,10 @@ impl XwmHandler for State {
         &mut self,
         _: XwmId,
         window: X11Surface,
-        _: Rectangle<i32, Logical>,
+        now: Rectangle<i32, Logical>,
         _: Option<u32>,
     ) {
+        self.overs.sized(window.window_id(), now.size);
         if window.is_override_redirect() {
             if let Some(id) = self.x11_window(&window) {
                 self.announce(id);
@@ -995,9 +1046,14 @@ impl XwmHandler for State {
         self.x11_cleared(target);
     }
 
-    fn disconnected(&mut self, _: XwmId) {
+    fn disconnected(&mut self, xwm: XwmId) {
         // The window manager that calls this is not dropped under itself.
-        self.handle.insert_idle(State::end_x11);
+        self.handle.insert_idle(move |state| {
+            if state.manages_x11(xwm) {
+                state.end_x11();
+            }
+            state.x11.ended.retain(|one| one.id() != xwm);
+        });
     }
 }
 
@@ -1037,6 +1093,42 @@ mod tests {
             wanted_size((10, 20).into(), Some(0), Some(90_000)),
             (1, 32_767).into()
         );
+    }
+
+    #[test]
+    fn l_fr4_a_distribution_without_an_x_server_uses_dsls() {
+        let place = |name: &str| Some(PathBuf::from(name));
+        let of = |distributions, own, gpu| choose(distributions, own, |_: &Path| gpu);
+        let own = Some((PathBuf::from("own"), false));
+        assert_eq!(of(None, place("own"), true), own);
+        // The distribution's only for what DSL's cannot do.
+        assert_eq!(of(place("theirs"), place("own"), false), own);
+        let theirs = |gpu| Some((PathBuf::from("theirs"), gpu));
+        assert_eq!(of(place("theirs"), place("own"), true), theirs(true));
+        assert_eq!(of(place("theirs"), None, false), theirs(false));
+        assert_eq!(of(None, None, true), None);
+        assert!(own_server().ends_with("x-server/Xwayland"));
+    }
+
+    #[test]
+    fn l_fr4_an_x11_app_that_cannot_connect_is_told_why() {
+        let folder = std::env::temp_dir().join(format!("dsl-refuse-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir(&folder).unwrap();
+        let socket = UnixListener::bind(folder.join("X")).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let mut app = UnixStream::connect(folder.join("X")).unwrap();
+        app.write_all(b"l\0\x0b\0\0\0\0\0\0\0\0\0").unwrap();
+        Display { number: 9, socket }.refuse("no server");
+        let mut answer = Vec::new();
+        app.read_to_end(&mut answer).unwrap();
+        assert_eq!(answer[..8], [0, 15, 11, 0, 0, 0, 4, 0]);
+        assert_eq!(&answer[8..], b"DSL: no server\n\0");
+        assert_eq!(refusal(b'B', "no server")[2..8], [0, 11, 0, 0, 0, 4]);
+        // One that is longer than can be said is cut.
+        let long = refusal(b'l', &"x".repeat(999));
+        assert_eq!((long[1], long.len()), (255, 8 + 256));
+        fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

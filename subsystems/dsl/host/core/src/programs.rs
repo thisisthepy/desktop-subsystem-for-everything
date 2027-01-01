@@ -22,8 +22,7 @@ use dsl_base_protocol::types::WindowsPrograms;
 use dsl_run_protocol::types::RunProgram;
 use dsx_process::terminal::quote_argument;
 
-use crate::integration::shares::Chosen;
-use crate::integration::shell_folder::Places;
+use crate::integration::shell_folder::{shown_at, Places};
 use crate::own_settings;
 
 #[cfg(windows)]
@@ -38,7 +37,7 @@ const LONGEST_LINE: usize = 32_767;
 
 /// Where the host shows the distributions' files.
 #[cfg_attr(not(windows), allow(dead_code))]
-const SHOWN_AT: &str = r"\\dsx";
+pub(crate) const SHOWN_AT: &str = r"\\dsx";
 
 type Key = [u8; 32];
 
@@ -78,7 +77,7 @@ impl Programs {
             String::new()
         } else {
             let hosts = std::env::var_os("PATH").unwrap_or_default();
-            path(&Places::of(&Chosen::read(&self.state, id)), &hosts)
+            path(&Places::of(&self.state, id), &hosts)
         };
         let key = self.new_key(id)?.to_vec();
         Ok(Some(WindowsPrograms { key, path }))
@@ -136,7 +135,7 @@ struct Line {
 /// Reads what the distribution `id` asks for. `places` is what it sees of the host.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn line(asked: &RunProgram, places: &Places, id: &str) -> Result<Line, String> {
-    let shown_at = format!(r"{SHOWN_AT}\{id}");
+    let shown_at = shown_at(id);
     let host = |place: &str| places.host(place, &shown_at);
     let mut line = quote_argument(&asked.name);
     for argument in &asked.arguments {
@@ -268,6 +267,8 @@ mod tests {
         assert_eq!(programs.asks(&next).as_deref(), Some("a"));
     }
 
+    // Only Windows shows a distribution's own files by a path.
+    #[cfg(windows)]
     #[test]
     fn l_fr18_the_folder_and_the_paths_become_the_hosts() {
         let mut asked = asked();
@@ -287,6 +288,8 @@ mod tests {
         );
     }
 
+    // Only Windows shows a distribution's own files by a path.
+    #[cfg(windows)]
     #[test]
     fn l_fr18_a_variable_the_user_chose_is_passed_with_its_paths_changed() {
         let mut asked = asked();

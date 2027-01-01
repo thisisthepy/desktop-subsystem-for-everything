@@ -1298,8 +1298,11 @@ impl CaptionLayout {
 }
 
 /// What the point (`x`, `y`) of the client area is in a window whose app draws the whole of it:
-/// the edge at the top the window is sized by, as in every window (`layout`), the app's maximise
-/// button at `maximize`, which the desktop is told of, and otherwise the app's.
+/// the app's maximise button at `maximize`, which the desktop is told of, and otherwise the
+/// app's. Only its first row is the edge the window is sized by, as it is over the host's own
+/// buttons in every window (`layout`): the app has buttons near the top that the host knows
+/// nothing of, and a deeper edge took their upper part, where the pointer left the app and came
+/// back a few rows further down. The edges at the sides lie outside the client area.
 pub fn own_frame_hit(
     layout: &CaptionLayout,
     maximize: Option<Bounds>,
@@ -1308,8 +1311,12 @@ pub fn own_frame_hit(
 ) -> CaptionHit {
     let on_button =
         maximize.is_some_and(|at| x >= at.left && x < at.right && y >= at.top && y < at.bottom);
-    if on_button && y >= layout.resize_border.min(1) as i32 {
-        return CaptionHit::Button(CaptionButton::Maximize);
+    if y >= layout.resize_border.min(1) as i32 {
+        return if on_button {
+            CaptionHit::Button(CaptionButton::Maximize)
+        } else {
+            CaptionHit::Client
+        };
     }
     match layout.hit(x, y) {
         edge @ (CaptionHit::Top | CaptionHit::TopLeft | CaptionHit::TopRight) => edge,
@@ -2775,8 +2782,8 @@ mod tests {
             bottom: 40,
         };
         let hit = |x, y| own_frame_hit(&layout, Some(button), x, y);
-        assert_eq!(hit(2, 2), CaptionHit::TopLeft);
-        assert_eq!(hit(400, 7), CaptionHit::Top);
+        assert_eq!(hit(2, 0), CaptionHit::TopLeft);
+        assert_eq!(hit(400, 0), CaptionHit::Top);
         assert_eq!(hit(400, 8), CaptionHit::Client, "the app's title bar");
         assert_eq!(hit(720, 0), CaptionHit::Top, "one row, as over any buttons");
         assert_eq!(hit(720, 1), CaptionHit::Button(CaptionButton::Maximize));
@@ -2784,6 +2791,24 @@ mod tests {
         // Where the host would have its own buttons there are none.
         assert_eq!(hit(790, 16), CaptionHit::Client);
         assert_eq!(own_frame_hit(&layout, None, 720, 16), CaptionHit::Client);
+    }
+
+    /// The pointer goes down over a button of the app's and back up: the app has it all the way.
+    #[test]
+    fn l_fr4_the_pointer_stays_the_apps_over_the_whole_of_a_button_near_the_top() {
+        for (dpi, caption, border) in [(96, 32, 8), (144, 48, 12), (192, 64, 16)] {
+            let layout = CaptionLayout::new(8 * dpi, caption, dpi, border);
+            // GTK's buttons begin 6 units below the top and are 34 high; some apps' at once.
+            for top in [1, 6 * dpi as i32 / 96] {
+                let bottom = top + 34 * dpi as i32 / 96;
+                for y in (top..bottom).chain((top..bottom).rev()) {
+                    for x in [2, 30, 4 * dpi as i32, 8 * dpi as i32 - 2] {
+                        let hit = own_frame_hit(&layout, None, x, y);
+                        assert_eq!(hit, CaptionHit::Client, "{x}, {y} at {dpi}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -66,6 +66,13 @@ pub(crate) fn goes_back(
     false
 }
 
+/// No ARM64 thread waits in its processor's place, so none has to: the kernel's code there never says so
+/// (`asm/carries.h`), as it has no way back behind the one that leaves the compartment.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) fn goes_on(_thread: &mut Thread) -> bool {
+    false
+}
+
 /// The parts the thread's extended state has: an ARM64 thread's records say it themselves.
 pub(crate) fn features(_thread: &Thread) -> u64 {
     0

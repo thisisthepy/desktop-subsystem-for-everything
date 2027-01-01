@@ -87,7 +87,7 @@ pub fn place(path: &str, mounts: &str) -> String {
 
 /// Where a path that was typed leads, when it is a file or folder that is there or can be made
 /// there. The links on the way are followed, and the last name stays: it may be a link's own.
-fn whole(path: &str) -> Option<String> {
+pub fn whole(path: &str) -> Option<String> {
     let path = Path::new(path);
     let whole = match (path.parent(), path.file_name()) {
         (Some(folder), Some(name)) => folder.canonicalize().ok()?.join(name),

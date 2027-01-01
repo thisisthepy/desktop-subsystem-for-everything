@@ -22,6 +22,10 @@ dsl-cuda-calls = { path = "../../guest/cuda/calls" }
 
 [target.'cfg(windows)'.dependencies]
 dsx-base = { path = "../../../../dsx/base" }
+# How NVIDIA's libraries are fetched, and what says which file it is.
+dsx-api = { path = "../../../../dsx/api" }
+serde_json = "1"
+sha2 = "0.11"
 # The files a program of the guest lends.
 dsx-files = { path = "../../../../dsx/files" }
 dsx-memory = { path = "../../../../dsx/memory" }
@@ -31,9 +35,11 @@ windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
     "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
 ] }
@@ -45,5 +51,9 @@ dsl-cuda-calls = { path = "../../guest/cuda/calls" }
 [dev-dependencies]
 # The guest's libraries themselves, so that a test goes the whole way.
 dsl-guest-cuda = { path = "../../guest/cuda" }
+dsl-guest-cuda-blas = { path = "../../guest/cuda/blas" }
+dsl-guest-cuda-dnn = { path = "../../guest/cuda/dnn" }
+dsl-guest-cuda-math = { path = "../../guest/cuda/math" }
+dsl-guest-cuda-runtime = { path = "../../guest/cuda/runtime" }
 dsl-guest-nvml = { path = "../../guest/cuda/nvml" }
 dsl-cuda-link = { path = "../../guest/cuda/link" }

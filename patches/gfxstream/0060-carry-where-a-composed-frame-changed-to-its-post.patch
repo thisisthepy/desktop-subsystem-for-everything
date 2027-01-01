@@ -1,0 +1,71 @@
+diff --git a/host/FrameBuffer.cpp b/host/FrameBuffer.cpp
+index 4e5a9ab..8e4d91d 100644
+--- a/host/FrameBuffer.cpp
++++ b/host/FrameBuffer.cpp
+@@ -2449,6 +2449,17 @@ bool FrameBuffer::dsaCompositionAwaitsPicture(const ComposeLayer* layers, size_t
+     return false;
+ }
+ 
++bool FrameBuffer::dsaTakeComposeDamage(uint32_t target, int32_t rect[4]) {
++    AutoLock mutex(m_lock);
++    auto it = m_dsaComposeDamage.find(target);
++    if (it == m_dsaComposeDamage.end()) {
++        return false;
++    }
++    memcpy(rect, it->second.data(), sizeof(int32_t) * 4);
++    m_dsaComposeDamage.erase(it);
++    return true;
++}
++
+ AsyncResult FrameBuffer::composeWithCallback(uint32_t bufferSize, void* buffer,
+                                              Post::CompletionCallback callback) {
+     ComposeDevice* p = (ComposeDevice*)buffer;
+@@ -2471,6 +2482,23 @@ AsyncResult FrameBuffer::composeWithCallback(uint32_t bufferSize, void* buffer,
+         if (dsaCompositionAwaitsPicture(p2->layer, count, p2->targetHandle)) {
+             return AsyncResult::FAIL_AND_CALLBACK_NOT_SCHEDULED;
+         }
++        // DSA: after the layers the request may carry where the frame differs from the one
++        // posted before it (the hwcomposer's WireComposeDamage); kept for the post.
++        struct Damage {
++            uint32_t magic;
++            int32_t rect[4];
++        };
++        const size_t layersEnd = sizeof(ComposeDevice_v2) + count * sizeof(ComposeLayer);
++        Damage damage{};
++        if (count == p2->numLayers && bufferSize >= layersEnd + sizeof(Damage)) {
++            memcpy(&damage, static_cast<const uint8_t*>(buffer) + layersEnd, sizeof(Damage));
++        }
++        if (damage.magic == 0x4d445344u) {
++            m_dsaComposeDamage[p2->targetHandle] = {damage.rect[0], damage.rect[1],
++                                                    damage.rect[2], damage.rect[3]};
++        } else {
++            m_dsaComposeDamage.erase(p2->targetHandle);
++        }
+     }
+ 
+     switch (p->version) {
+diff --git a/host/FrameBuffer.h b/host/FrameBuffer.h
+index cbe1c4a..b92d9ad 100644
+--- a/host/FrameBuffer.h
++++ b/host/FrameBuffer.h
+@@ -450,6 +450,11 @@ class FrameBuffer : public android::base::EventNotificationSupport<FrameBufferCh
+     // DSA: whether one of these layers reads a YUV ColorBuffer that holds no finished upload,
+     // which a composition must not show (dsx_yuv_pictures.h). Counts it. Called with m_lock.
+     bool dsaCompositionAwaitsPicture(const ComposeLayer* layers, size_t count, uint32_t target);
++    // DSA: where the frame last composed into ColorBuffer `target` differs from the frame posted
++    // before it, as the guest said in the request's damage trailer (left, top, right, bottom
++    // from the target's top left), taken once. False when the guest did not say: the whole
++    // frame may differ.
++    bool dsaTakeComposeDamage(uint32_t target, int32_t rect[4]);
+ 
+     ~FrameBuffer();
+ 
+@@ -818,6 +823,8 @@ class FrameBuffer : public android::base::EventNotificationSupport<FrameBufferCh
+ 
+     android::base::Thread* m_perfThread;
+     android::base::Lock m_lock;
++    // DSA: the damage each ColorBuffer's last composition carried (dsaTakeComposeDamage).
++    std::unordered_map<uint32_t, std::array<int32_t, 4>> m_dsaComposeDamage;
+     android::base::ReadWriteLock m_contextStructureLock;
+     android::base::Lock m_colorBufferMapLock;
+     uint64_t mFrameNumber;

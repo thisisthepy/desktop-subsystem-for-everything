@@ -3,6 +3,7 @@
 #
 #   kernel (Linux, x86_64) fetches the pinned source, compiles and links the kernel, and keeps the
 #     logs, the linker's map and the list of what nothing defines, also when the build fails
+#     With kernel_source it keeps the source too, which a release has beside its packages
 #   boot (Windows and Linux, x86_64) starts the kernel with DSG's own program, as a host process,
 #     and checks its version line and that it stopped where its machine layer ends
 name: DSG kernel test
@@ -21,9 +22,31 @@ on:
         required: false
         default: false
 
+  # Another workflow runs it as one of its jobs.
+  workflow_call:
+    inputs:
+      keep_going:
+        type: boolean
+        required: false
+        default: false
+      list_undefined:
+        type: boolean
+        required: false
+        default: false
+      without_boot:
+        description: "Only build the kernel, and do not start it"
+        type: boolean
+        required: false
+        default: false
+      kernel_source:
+        description: "Also keep the source of the kernel"
+        type: boolean
+        required: false
+        default: false
+
 concurrency:
   # A run in progress always finishes, and only the newest waiting run stays.
-  group: dsg-kernel-${{ github.ref }}
+  group: dsg-kernel-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
 permissions:
@@ -86,6 +109,15 @@ jobs:
           uv run --no-project python dsx/kernel/xnu/tests/first_program.py \
             .scratch/xnu/work/out/first-program
 
+      # The kernel is made of files of many makers, whose notices go wherever it goes.
+      - name: Write the licences of every file of the kernel
+        run: |
+          for source in src:xnu libpthread:libpthread; do
+            uv run --no-project python subsystems/dsg/userland/tools/licences.py \
+              ".scratch/xnu/work/${source%:*}" ".scratch/xnu/work/out/licences/${source#*:}.txt"
+          done
+          ls -l .scratch/xnu/work/out/licences
+
       # Most files are found in the cache when little changed: a count near zero says that ccache
       # keeps nothing of the kernel's again.
       - name: Say what the compiler's cache did
@@ -124,6 +156,20 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+      - name: Pack the kernel's source
+        if: inputs.kernel_source
+        run: bash .github/scripts/kernel/source-bundle-xnu.sh "$RUNNER_TEMP/kernel-source.tar.gz"
+
+      - name: Upload the kernel's source
+        if: inputs.kernel_source
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsg-kernel-source-x86_64
+          path: ${{ runner.temp }}/kernel-source.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
       # Saved when the build failed too: what it compiled before the error is not compiled again
       # by the run that fixes it.
       - name: Keep the compiler's cache
@@ -136,6 +182,7 @@ jobs:
   boot:
     name: Start the kernel (${{ matrix.name }})
     needs: kernel
+    if: ${{ !inputs.without_boot }}
     strategy:
       fail-fast: false
       matrix:
@@ -247,6 +294,14 @@ jobs:
           [ "${held:-262144}" -lt 262144 ] || { echo "::error::the addresses take memory: ${held:-unknown} KiB"; failed=1; }
           [ "$code" = 2 ] || { echo "::error::it ended with $code and not with 2, as a panic does"; failed=1; }
           [ "$failed" = 0 ]
+
+      # The release's program has no test in it, and starts what is beside it.
+      - name: Test DSG's own code
+        if: ${{ !cancelled() }}
+        working-directory: subsystems/dsg
+        run: |
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace
 
       - name: Test that the kernel's addresses cost the host nothing
         if: ${{ !cancelled() }}

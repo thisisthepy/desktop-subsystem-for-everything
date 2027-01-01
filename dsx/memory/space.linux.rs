@@ -425,6 +425,8 @@ impl AddressSpace {
             | Change::Noted { guest, pages, .. }
             | Change::Unmap { guest, pages }
             | Change::ReadOnly { guest, pages }
+            | Change::Unwritten { guest, pages }
+            | Change::Taken { guest, pages }
             | Change::Bring { guest, pages, .. }
             | Change::Home { guest, pages, .. } => (guest, pages),
             Change::Whole { guest, .. } => (guest, 1),
@@ -792,9 +794,10 @@ impl AddressSpace {
                 // Every page of the pool is reached through the pool's file: there are no pieces.
                 Change::Give { .. } | Change::Take { .. } => {}
                 // No code of the kernel's runs beside the program here.
-                Change::Noted { .. } | Change::Whole { .. } => {
-                    return Err(ErrorKind::InvalidData.into())
-                }
+                Change::Noted { .. }
+                | Change::Unwritten { .. }
+                | Change::Taken { .. }
+                | Change::Whole { .. } => return Err(ErrorKind::InvalidData.into()),
             }
         }
         self.close()?;

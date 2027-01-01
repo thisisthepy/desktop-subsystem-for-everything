@@ -7,6 +7,7 @@
 //! - [`program_lists`]: reading those lists and picking the one that counts.
 //! - [`download`]: a file a signed list names, taken only when it is the one the list
 //!   describes.
+//! - [`publish`]: the program list of a release, written and signed by the project.
 //! - [`setup`]: how the setup program of a new version ended.
 //!
 //! A subsystem keeps what is its own guest's: the list of its guest's images and the rules
@@ -17,6 +18,7 @@
 pub mod download;
 pub mod program;
 pub mod program_lists;
+pub mod publish;
 pub mod setup;
 
 use std::fmt;

@@ -3,7 +3,6 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use dsl_base_protocol::files::{EXPORT_BYTES, EXPORT_DONE, EXPORT_FAILED, EXPORT_LINK};
@@ -13,6 +12,7 @@ use dsx_transport::{Closer, Connection};
 
 use crate::channels::{self, Caller};
 use crate::integration::listen;
+use crate::systems::kernel_of;
 
 /// Whoever asked for a tarball, which is owed to them up to its last frame: the service does not end
 /// while some of it is on its way.
@@ -48,24 +48,20 @@ impl Last {
 /// Whoever asked for one hears its end once the guest is done with the distribution: what they do next
 /// may be to start it, or to export it again.
 #[derive(Default)]
-pub struct Exports(Mutex<BTreeMap<String, Export>>, AtomicBool);
+pub struct Exports(Mutex<BTreeMap<String, Export>>);
 
 impl Exports {
     fn waiting(&self) -> MutexGuard<'_, BTreeMap<String, Export>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// `to` gets the tarball of the distribution `id`, which the guest is asked for after this. It is
-    /// closed when the guest is gone already.
+    /// `to` gets the tarball of the distribution `id`, which the guest is asked for after this.
     pub fn wait(&self, id: &str, connection: Box<dyn Connection>, owed: Owed) {
         let to = Asker {
             connection,
             _owed: owed,
         };
-        let mut waiting = self.waiting();
-        if !self.1.load(Ordering::Relaxed) {
-            waiting.insert(id.to_owned(), Export::Waits(to));
-        }
+        self.waiting().insert(id.to_owned(), Export::Waits(to));
     }
 
     /// The guest is done with `id`. Gives what whoever waits for its tarball is to hear: that it is
@@ -120,19 +116,20 @@ impl Exports {
         let _ = to.connection.send(&last);
     }
 
-    /// The guest is gone, and writes none. What it wrote whole before is whole.
-    pub fn over(&self) {
-        let all = {
-            let mut waiting = self.waiting();
-            // With the lock held, by which whoever waits from now on knows.
-            self.1.store(true, Ordering::Relaxed);
-            std::mem::take(&mut *waiting)
-        };
-        for (_, export) in all {
-            if let Export::Written(mut to, last) = export {
-                let _ = to.connection.send(&last);
+    /// The kernel `kernel` is gone, and writes none any more. Whoever waits for one hears so as what this
+    /// gives is dropped. What was written whole before is whole, and that is still to be said.
+    #[must_use]
+    pub fn over(&self, kernel: &str) -> Vec<Last> {
+        let mut gone = Vec::new();
+        let mut waiting = self.waiting();
+        for (id, export) in std::mem::take(&mut *waiting) {
+            if kernel_of(&id) != kernel {
+                waiting.insert(id, export);
+            } else if let Export::Written(to, last) = export {
+                gone.push(Last(to, last));
             }
         }
+        gone
     }
 
     /// Takes the guest's connections until the closer is used. Gives the link for the kernel's program.
@@ -200,7 +197,7 @@ mod tests {
         assert_eq!(command.recv(None).unwrap(), [EXPORT_BYTES, 1]);
         // The guest is done with it, and gone, before its last frame is passed on.
         assert!(exports.ended("a", "").is_none());
-        exports.over();
+        assert!(exports.over("a").is_empty());
         let (ends, ended) = std::sync::mpsc::channel();
         let ending = std::thread::spawn(move || {
             answers.end();
@@ -282,12 +279,16 @@ mod tests {
         guest.send(b"b").unwrap();
         guest.send(&[EXPORT_DONE]).unwrap();
         exports.pass(Box::new(theirs));
-        exports.over();
-        assert_eq!(command.recv(None).unwrap(), [EXPORT_DONE]);
-
-        // One that is asked for as the guest is gone hears so.
-        let (mut command, service) = connection_pair();
+        // One that waits for another kernel goes on waiting.
+        let (mut other, service) = connection_pair();
         exports.wait("c", Box::new(service), owed());
-        assert!(command.recv(None).is_err());
+        exports.over("b").into_iter().for_each(Last::say);
+        assert_eq!(command.recv(None).unwrap(), [EXPORT_DONE]);
+        let quiet = other.recv(Some(Duration::ZERO));
+        assert_eq!(quiet, Err(dsx_transport::TransportError::Timeout));
+
+        // One whose own kernel is gone hears so.
+        assert!(exports.over("c").is_empty());
+        assert!(other.recv(None).is_err());
     }
 }

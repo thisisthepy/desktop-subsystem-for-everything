@@ -341,12 +341,46 @@ impl<W: Write + Seek> Writer<W> {
         names.map(|name| show(name)).collect()
     }
 
+    /// What the file that such a program finds at `path` holds. `None` when no plain file is there, or a longer
+    /// one than `most`. `written` reads what this disk is written to.
+    pub fn read_back(
+        &mut self,
+        path: &[u8],
+        written: &mut (impl Read + Seek),
+        most: u64,
+    ) -> io::Result<Option<Vec<u8>>> {
+        self.out.flush()?;
+        let Some(inode) = self.at(path).map(|at| &self.inodes[at]) else {
+            return Ok(None);
+        };
+        if inode.mode & 0o170_000 != 0o100_000 || inode.size > most {
+            return Ok(None);
+        }
+        let mut bytes = Vec::new();
+        written.seek(SeekFrom::Start(u64::from(inode.place) * BLOCK as u64))?;
+        // A hole at its end may not be written yet.
+        let data = written.chain(io::repeat(0));
+        data.take(inode.size).read_to_end(&mut bytes)?;
+        Ok(Some(bytes))
+    }
+
+    /// The names of the path without links at which such a program finds the file at `path`.
+    pub fn real(&self, path: &[u8]) -> Option<Vec<Vec<u8>>> {
+        self.follow(path).map(|(_, names)| names)
+    }
+
     fn at(&self, path: &[u8]) -> Option<usize> {
+        self.follow(path).map(|(at, _)| at)
+    }
+
+    /// The inode that is found at `path`, and the names that lead to it without a link.
+    fn follow(&self, path: &[u8]) -> Option<(usize, Vec<Vec<u8>>)> {
         let split = |path: &[u8]| -> Vec<Vec<u8>> {
             let names = path.split(|byte| *byte == b'/').rev();
             names.map(<[u8]>::to_vec).collect()
         };
         let (mut left, mut at, mut links) = (split(path), 0, 0);
+        let mut names = Vec::new();
         while let Some(name) = left.pop() {
             let next = match name.as_slice() {
                 b"" | b"." => continue,
@@ -357,6 +391,10 @@ impl<W: Write + Seek> Writer<W> {
             let target = &self.inodes[next].target;
             if target.is_empty() {
                 at = next;
+                match name.as_slice() {
+                    b".." => drop(names.pop()),
+                    _ => names.push(name),
+                }
                 continue;
             }
             links += 1;
@@ -365,10 +403,11 @@ impl<W: Write + Seek> Writer<W> {
             }
             if target[0] == b'/' {
                 at = 0;
+                names.clear();
             }
             left.extend(split(target));
         }
-        Some(at)
+        Some((at, names))
     }
 
     /// Writes the parts of a file in blocks of its own, and gives the first. What is between them is not
@@ -944,6 +983,47 @@ mod tests {
         ] {
             assert_eq!(found(none), None, "{none}");
         }
+    }
+
+    #[test]
+    fn l_fr26_a_file_is_read_back_through_links_while_the_disk_is_made() {
+        let path = std::env::temp_dir().join(format!("dsx-erofs-back-{}", std::process::id()));
+        let out = std::fs::File::create(&path).unwrap();
+        let mut written = std::fs::File::open(&path).unwrap();
+        let mut image = Writer::new(io::BufWriter::new(out)).unwrap();
+        let said = b"[oobe]";
+        image
+            .add(b"usr/lib/own.conf", about(0o644), file(&mut &said[..]))
+            .unwrap();
+        for (name, leads) in [
+            (&b"etc/own.conf"[..], &b"../usr/lib/own.conf"[..]),
+            (b"etc/around", b"around"),
+            (b"etc/out", b"../../../usr/lib/own.conf"),
+        ] {
+            image.add(name, about(0o777), Kind::Link(leads)).unwrap();
+        }
+        let mut back = |path: &str, most| image.read_back(path.as_bytes(), &mut written, most);
+        assert_eq!(
+            back("/etc/own.conf", 6).unwrap().as_deref(),
+            Some(&said[..])
+        );
+        assert_eq!(
+            image.real(b"/etc/own.conf").unwrap().join(&b'/'),
+            b"usr/lib/own.conf"
+        );
+        assert_eq!(image.real(b"/etc/around"), None);
+        let mut back = |path: &str, most| image.read_back(path.as_bytes(), &mut written, most);
+        // What leads out of the disk leads nowhere but to its root.
+        assert_eq!(back("/etc/out", 6).unwrap().as_deref(), Some(&said[..]));
+        for (none, most) in [
+            ("/etc/own.conf", 5),
+            ("/etc/around", 9),
+            ("/etc", 9),
+            ("/no", 9),
+        ] {
+            assert_eq!(back(none, most).unwrap(), None, "{none}");
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

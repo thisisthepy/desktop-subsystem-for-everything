@@ -9,7 +9,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::{symlink, FileTypeExt, OpenOptionsExt};
 use std::path::Path;
 
-use dsl_base_protocol::settings::{self as rules, host_name_of, FILE, MOST};
+use dsl_base_protocol::settings::{self as rules, FILE, MOST};
 use dsl_base_protocol::types::Settings;
 use dsl_integration::root::{path_of, Root};
 use dsl_integration::tree::Tree;
@@ -98,32 +98,43 @@ fn text(layers: Layers) -> Result<Option<String>, String> {
     Ok(None)
 }
 
-/// The word that has systemd take the name that was set, whatever `/etc/hostname` says.
-pub fn host_name_word(settings: &Settings) -> Option<String> {
-    let name = settings.host_name.as_ref()?;
-    Some(format!("systemd.hostname={name}"))
+/// The word that has systemd take the distribution's name, whatever `/etc/hostname` says.
+pub fn host_name_word(name: &str) -> String {
+    format!("systemd.hostname={name}")
 }
 
-/// Writes `/etc/hosts` and `/etc/resolv.conf` of the distribution `id`, whose files are at `root`,
-/// over whatever is there, unless its settings leave them to the user. That is as WSL does it at
+/// Writes the name `name` to `/etc/hostname` and `/etc/hosts` of the distribution `id`, whose files
+/// are at `root`, and `/etc/resolv.conf`, over whatever is there, unless its settings leave the last
+/// two to the user. That is as WSL does it at
 /// each start. The host's own names need no line in `/etc/hosts`: the host answers what the
 /// distribution asks its DNS server. One that cannot be written is said, and in nobody's way.
-pub fn write_files(id: &str, root: &Path, settings: &Settings) {
-    let etc = Root::open(root).and_then(|tree| tree.at("/etc", libc::O_PATH | libc::O_DIRECTORY));
-    let done = etc.and_then(|etc| {
-        let etc = path_of(&etc);
-        if settings.hosts_file != Some(false) {
-            let text = hosts(id, &host_name_of(id, settings));
-            replace_file(&Path::new(&etc).join("hosts"), &text)?;
+pub fn write_files(id: &str, root: &Path, settings: &Settings, name: &str) {
+    let done = write_name(id, root, settings, name).and_then(|()| {
+        if settings.resolv_conf == Some(false) {
+            return Ok(());
         }
-        if settings.resolv_conf != Some(false) {
-            lead_to_resolv(&Path::new(&etc).join("resolv.conf"))?;
-        }
-        Ok(())
+        let etc = Root::open(root)?.at("/etc", libc::O_PATH | libc::O_DIRECTORY)?;
+        lead_to_resolv(&Path::new(&path_of(&etc)).join("resolv.conf"))
     });
     if let Err(why) = done {
         eprintln!("dsl-init: {id} has other names of hosts than it should: {why}");
     }
+}
+
+/// Has the files of the distribution `id` that say its name say `name`, also while it runs. `/etc/hostname`
+/// is written where there is one: DSL's own is there in every distribution that nobody took it from.
+pub fn write_name(id: &str, root: &Path, settings: &Settings, name: &str) -> io::Result<()> {
+    // The path is that of the open folder, so it stays open.
+    let etc = Root::open(root)?.at("/etc", libc::O_PATH | libc::O_DIRECTORY)?;
+    let etc = path_of(&etc);
+    let own = Path::new(&etc).join("hostname");
+    if fs::symlink_metadata(&own).is_ok() {
+        replace_file(&own, &format!("{name}\n"))?;
+    }
+    if settings.hosts_file != Some(false) {
+        replace_file(&Path::new(&etc).join("hosts"), &hosts(id, name))?;
+    }
+    Ok(())
 }
 
 fn hosts(id: &str, name: &str) -> String {
@@ -238,13 +249,12 @@ fn remove(path: &Path) -> io::Result<()> {
 
 /// What DSL adds to the distribution `id` for its settings. A file of the user's own at one of
 /// these places in `/etc` is seen before it.
-pub fn additions(id: &str, settings: &Settings) -> Vec<Addition> {
+pub fn additions(id: &str, settings: &Settings, name: &str) -> Vec<Addition> {
     let file = |path: &str, text: String| Addition::File {
         path: path.to_owned(),
         bytes: text.into_bytes(),
         mode: 0o644,
     };
-    let name = host_name_of(id, settings);
     let mut additions = vec![
         file(ID, format!("{id}\n")),
         file("/etc/hostname", format!("{name}\n")),
@@ -272,12 +282,27 @@ pub fn leave_out(entries: &mut Vec<Entry>, settings: &Settings) {
         entries
             .retain(|entry| !matches!(entry, Entry::File { path, .. } if path.starts_with(RESOLV)));
     }
+    if settings.cuda_runtime == Some(false) {
+        entries.retain(|entry| match entry {
+            Entry::File { path, .. }
+            | Entry::Link { path, .. }
+            | Entry::Overlaid { path, .. }
+            | Entry::OverlaidLink { path, .. } => !crate::cuda::is_instead(path),
+            Entry::Mask { .. } | Entry::Hidden { .. } => true,
+        });
+        for entry in entries {
+            if let Entry::File { path, text } = entry {
+                crate::cuda::without_instead(path, text);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::units;
+    use dsl_base_protocol::settings::host_name_of;
     use std::path::PathBuf;
 
     fn layers(name: &str) -> [PathBuf; 3] {
@@ -321,7 +346,8 @@ mod tests {
     }
 
     fn entries(settings: &Settings) -> Vec<Entry> {
-        let mut entries = units::entries(&[], &additions("a-1.2", settings));
+        let name = host_name_of("a-1.2", settings, None);
+        let mut entries = units::entries(&[], &additions("a-1.2", settings, &name));
         leave_out(&mut entries, settings);
         entries
     }
@@ -349,11 +375,11 @@ mod tests {
         // What the user wrote in `/etc` stays, and nothing is made there.
         let [place, root, _] = layers("etc");
         let etc = root.join("etc");
-        write_files("a", &root, &off);
+        write_files("a", &root, &off, "pc");
         assert_eq!(fs::read_dir(&etc).unwrap().count(), 0);
         fs::write(etc.join("hosts"), "mine").unwrap();
         fs::write(etc.join("resolv.conf"), "mine").unwrap();
-        write_files("a", &root, &off);
+        write_files("a", &root, &off, "pc");
         for name in ["hosts", "resolv.conf"] {
             assert_eq!(fs::read_to_string(etc.join(name)).unwrap(), "mine");
         }
@@ -369,7 +395,7 @@ mod tests {
         // A link leads this program nowhere.
         symlink(&outside, etc.join("hosts")).unwrap();
         fs::write(etc.join("resolv.conf"), "mine").unwrap();
-        write_files("a-1.2", &root, &Settings::default());
+        write_files("a-1.2", &root, &Settings::default(), "a-1-2");
         let hosts = || fs::read_to_string(etc.join("hosts")).unwrap();
         assert!(hosts().contains("127.0.1.1\ta-1-2\n"), "{}", hosts());
         assert_eq!(fs::read_to_string(&outside).unwrap(), "outside");
@@ -384,11 +410,11 @@ mod tests {
             fs::symlink_metadata(etc.join(name)).unwrap().ino()
         };
         let before = number("hosts");
-        write_files("a-1.2", &root, &Settings::default());
+        write_files("a-1.2", &root, &Settings::default(), "a-1-2");
         assert_eq!(link(), Path::new("/run/systemd/resolve/resolv.conf"));
         assert_eq!(number("hosts"), before);
         fs::write(etc.join("hosts"), "mine").unwrap();
-        write_files("a-1.2", &root, &Settings::default());
+        write_files("a-1.2", &root, &Settings::default(), "a-1-2");
         assert!(hosts().starts_with("# DSL"));
         fs::remove_dir_all(place).unwrap();
     }
@@ -449,16 +475,34 @@ mod tests {
     }
 
     #[test]
+    fn l_fr19_the_files_of_names_say_the_computers_name_also_after_it_changed() {
+        let [place, root, _] = layers("named");
+        let etc = root.join("etc");
+        let text = |name: &str| fs::read_to_string(etc.join(name)).unwrap();
+        // One of the user's from before is written over at a start, as WSL does it.
+        fs::write(etc.join("hostname"), "before\n").unwrap();
+        for name in ["ANA-PC", "other"] {
+            write_name("a", &root, &Settings::default(), name).unwrap();
+            assert_eq!(text("hostname"), format!("{name}\n"));
+            assert!(text("hosts").contains(&format!("127.0.1.1\t{name}\n")));
+        }
+        fs::remove_dir_all(place).unwrap();
+    }
+
+    #[test]
     fn l_fr19_the_host_name_and_the_command_are_the_distributions() {
-        let mut settings = Settings::default();
-        assert_eq!(host_name_of("a-1.2", &settings), "a-1-2");
-        assert_eq!(host_name_word(&settings), None);
-        settings.host_name = Some("work".into());
-        settings.boot_command = Some("echo $HOME > /tmp/it".into());
-        assert_eq!(host_name_of("a-1.2", &settings), "work");
-        let word = host_name_word(&settings);
-        assert_eq!(word.as_deref(), Some("systemd.hostname=work"));
+        let settings = Settings {
+            host_name: Some("work".into()),
+            boot_command: Some("echo $HOME > /tmp/it".into()),
+            ..Settings::default()
+        };
+        assert_eq!(host_name_word("work"), "systemd.hostname=work");
         let made = entries(&settings);
+        let name = made.iter().find_map(|entry| match entry {
+            Entry::Overlaid { path, text, .. } if path == "/etc/hostname" => Some(text.as_slice()),
+            _ => None,
+        });
+        assert_eq!(name, Some(b"work\n".as_slice()));
         let command = made.iter().find_map(|entry| match entry {
             Entry::File { path, text } if path == BOOT => Some(text.as_str()),
             _ => None,

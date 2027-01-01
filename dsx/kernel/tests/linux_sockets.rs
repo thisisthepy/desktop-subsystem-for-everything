@@ -100,7 +100,7 @@ fn place(name: &str) -> PathBuf {
 
 #[test]
 fn fr49_a_guest_reaches_a_program_of_the_host_over_a_unix_socket() {
-    let at = place("reach");
+    let at = place("reach-listener");
     let listener = UnixListener::bind(&at).unwrap();
     let program = Program {
         name: "camera".into(),

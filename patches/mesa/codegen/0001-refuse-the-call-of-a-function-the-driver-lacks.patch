@@ -1,0 +1,104 @@
+diff --git a/src/gfxstream/codegen/scripts/cereal/dispatch.py b/src/gfxstream/codegen/scripts/cereal/dispatch.py
+index c0e283d..cc8c72c 100644
+--- a/src/gfxstream/codegen/scripts/cereal/dispatch.py
++++ b/src/gfxstream/codegen/scripts/cereal/dispatch.py
+@@ -116,6 +116,52 @@ def inferProcAddressFuncType(vulkanApi):
+         return "instance"
+     return "device"
+ 
++# What stands in a VulkanDispatch for a function that the driver lacks.
++missingFunctionDecls = """
++// What takes the place of a function that a driver lacks. The guest decides which calls it sends,
++// whatever the host offered it, so one of them may be for such a function. The call alone fails,
++// with an error where it answers one, and the renderer goes on.
++using MissingFunctionSay = void (*)(const char* name);
++inline std::atomic<MissingFunctionSay> missing_function_say{nullptr};
++
++template <auto Entry, typename Function = decltype(Entry)>
++struct MissingFunction;
++
++template <auto Entry, typename Result, typename... Arguments>
++struct MissingFunction<Entry, Result(VKAPI_PTR* VulkanDispatch::*)(Arguments...)> {
++    // Taken by the first call, which says it.
++    static inline std::atomic<const char*> name{nullptr};
++
++    static VKAPI_ATTR Result VKAPI_CALL refuse(Arguments...) {
++        const char* first = name.exchange(nullptr);
++        const MissingFunctionSay say = missing_function_say.load();
++        if (first && say) say(first);
++        if constexpr (std::is_same_v<Result, VkResult>) {
++            return VK_ERROR_EXTENSION_NOT_PRESENT;
++        } else if constexpr (!std::is_void_v<Result>) {
++            return Result{};
++        }
++    }
++};
++
++template <auto Entry>
++void refuse_if_missing(VulkanDispatch* table, const char* name) {
++    if (table->*Entry) return;
++    MissingFunction<Entry>::name.store(name);
++    table->*Entry = &MissingFunction<Entry>::refuse;
++}
++
++// Whether the driver has the function, also in a table where refuse_missing_functions() ran.
++template <auto Entry>
++bool driver_has(const VulkanDispatch* table) {
++    return table->*Entry && table->*Entry != &MissingFunction<Entry>::refuse;
++}
++
++// Gives every entry of the table that is empty a function that refuses the call. |say| is told the
++// name of each that is called, once for each time a table without it was filled.
++void refuse_missing_functions(VulkanDispatch* table, MissingFunctionSay say);
++"""
++
+ # VulkanDispatch defines a struct, VulkanDispatch,
+ # that is populated by function pointers from the Vulkan
+ # loader. No attempt is made to do something different
+@@ -219,6 +265,7 @@ bool vulkan_dispatch_check_%s_%s(
+ 
+     def onEnd(self):
+         self.cgenHeader.line("};")
++        self.cgenHeader.line(missingFunctionDecls)
+         self.module.appendHeader(self.cgenHeader.swapCode())
+ 
+         # Getting dispatch tables from the loader
+@@ -301,6 +348,24 @@ void init_vulkan_dispatch_from_device(
+         self.syncFeature(self.cgenImpl, "")
+         self.cgenImpl.endBlock()
+ 
++        # Refusing the calls of functions that are not there
++        self.cgenImpl.line("""
++void refuse_missing_functions(
++    VulkanDispatch* out,
++    MissingFunctionSay say)""")
++
++        self.cgenImpl.beginBlock()
++
++        self.cgenImpl.stmt("missing_function_say.store(say)")
++
++        for vulkanApi, typeDecl, feature in apis:
++            self.syncFeature(self.cgenImpl, feature)
++            self.cgenImpl.stmt("refuse_if_missing<&VulkanDispatch::%s>(out, \"%s\")" % \
++                (vulkanApi.name, vulkanApi.name))
++
++        self.syncFeature(self.cgenImpl, "")
++        self.cgenImpl.endBlock()
++
+         # Check Vulkan 1.0 / 1.1 functions
+ 
+         def emit_check_impl(cgen, dispatchVar, feature, featureToCheck, apiName):
+diff --git a/src/gfxstream/codegen/scripts/cerealgenerator.py b/src/gfxstream/codegen/scripts/cerealgenerator.py
+index c06aa45..76c4af3 100644
+--- a/src/gfxstream/codegen/scripts/cerealgenerator.py
++++ b/src/gfxstream/codegen/scripts/cerealgenerator.py
+@@ -435,6 +435,9 @@ using gfxstream::aemu::BumpPool;
+ #undef VK_ANDROID_external_memory_android_hardware_buffer
+ """
+         dispatchHeaderDefs = f"""
++#include <atomic>
++#include <type_traits>
++
+ {self.hostCommonExtraVulkanHeaders}
+ #include "goldfish_vk_private_defs.h"
+ namespace gfxstream {{

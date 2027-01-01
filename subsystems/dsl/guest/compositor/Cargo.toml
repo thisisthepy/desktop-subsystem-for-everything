@@ -15,7 +15,12 @@ name = "dsl-compositor"
 path = "src/main.rs"
 
 [dependencies]
-dsl-windows-protocol = { path = "../../protocol/windows" }
+dsl-base-protocol = { path = "../../protocol/base" }
+dsx-guest-windows = { path = "../../../../dsx/protocol/guest_windows" }
+# Where a file of the host's is, by the distribution's mounts.
+dsl-run = { path = "../run" }
+# A folder as a stream.
+dsx-files = { path = "../../../../dsx/files" }
 # PNG, as the core writes it.
 dsx-base = { path = "../../../../dsx/base" }
 # The control protocol's messages, which the windows' definition uses.
@@ -29,3 +34,12 @@ libc = "0.2"
 smithay = { version = "0.7", default-features = false, features = ["desktop", "wayland_frontend", "xwayland", "renderer_gl"] }
 # What the window manager side does not ask the X server: who is still connected, and shapes.
 x11rb = { version = "0.13", features = ["res", "shape"] }
+# The protocol of DSL's own Vulkan driver (../graphics/dsl-x11-window-v1.xml), as code. Both are what
+# smithay's protocols are made with.
+wayland-backend = "0.3"
+wayland-scanner = "0.31"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# An app, as the tests play it.
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client"] }

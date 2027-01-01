@@ -41,6 +41,19 @@ const NO_PLACE_LEFT: i32 = 0xC035_000Eu32 as i32;
 /// processor each, and the others share.
 const REST: Duration = Duration::from_millis(2);
 
+/// How long it rests before another thread may have it if that came seldom of late ([`Soon`]).
+///
+/// The hypervisor keeps about 560 KiB for a processor until the partition goes, also when the processor itself
+/// went before. So one that is made for a few quick turns costs for as long as the program works. A thread that
+/// left its code for something that is answered at once is back before this is over.
+const SHORT_REST: Duration = Duration::from_micros(100);
+
+/// How many threads may take a processor after [`SHORT_REST`] within a [`WHILE`]: about as many as cost what it
+/// takes to make one. Each of them makes a wake about 0.1 ms later, so threads that go on waking each other are
+/// to have their own soon, and those that do so a few times share.
+const SOON: u32 = 10;
+const WHILE: Duration = Duration::from_secs(1);
+
 /// What [`Processor::holder`] is when no thread's registers are there.
 const NOBODY: u32 = u32::MAX;
 /// What [`Processor::clock`] is before its counter was set: no [`Hypervisor::clock`] is as large.
@@ -108,6 +121,10 @@ pub struct Processor {
     pub inside: AtomicBool,
     /// The last telling to forget where the page tables led that it followed.
     pub forgot: AtomicU64,
+    /// What the kernel's code in the compartment had taken away by itself ([`Visits::took`]) when it forgot last.
+    ///
+    /// [`Visits::took`]: crate::partition::Visits::took
+    pub forgot_took: AtomicU64,
     /// It remembers a way that the page tables do not have any more.
     pub outdated: AtomicBool,
     /// The [`Hypervisor::clock`] its counter was set for, or [`UNSET`].
@@ -250,10 +267,57 @@ impl<S> Seats<S> {
     }
 }
 
+/// How often a thread took a processor that rested for less than [`REST`] in the [`WHILE`] that began at
+/// `from`, in nanoseconds from the moment the partition was made.
+#[derive(Default)]
+struct Soon {
+    count: u32,
+    from: u64,
+}
+
+impl Soon {
+    /// Whether one more may at `now`.
+    fn may(&mut self, now: u64) -> bool {
+        if now.saturating_sub(self.from) > WHILE.as_nanos() as u64 {
+            *self = Soon {
+                count: 0,
+                from: now,
+            };
+        }
+        self.count < SOON
+    }
+}
+
+/// What the one who looks for a processor that is not its own knows of the others who did.
+#[derive(Default)]
+struct Looks {
+    soon: Soon,
+    /// Somebody makes a processor now, and does not look meanwhile.
+    making: bool,
+}
+
+/// How many threads the host runs at once.
+fn at_once() -> usize {
+    #[cfg(test)]
+    if let Some(count) = AT_ONCE.get() {
+        return count;
+    }
+    std::thread::available_parallelism().map_or(1, usize::from)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What a test has [`at_once`] say.
+    pub(crate) static AT_ONCE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
 pub struct Processors {
     start: Instant,
     /// The most processors the hypervisor gives the partition.
     most: u32,
+    /// How many threads the host runs at once. With as many processors one more is made only while all of them
+    /// are used: a thread that the host has wait may have what the others wait for.
+    at_once: usize,
     /// Whether a processor answers only the host thread that made it.
     bound: bool,
     /// Whether a processor that is made forgets the ways of the page tables before it runs.
@@ -264,7 +328,7 @@ pub struct Processors {
     made: [OnceLock<Box<Processor>>; ROOM],
     count: AtomicU32,
     /// Held by the one who looks for a processor that is not its own.
-    looking: Mutex<()>,
+    looking: Mutex<Looks>,
     /// How many wait for any processor to rest, because every one that can be is used.
     waiting: AtomicU32,
     rested: Condvar,
@@ -283,12 +347,13 @@ impl Processors {
         Self {
             start: Instant::now(),
             most: H::most().min(ROOM as u32),
+            at_once: at_once(),
             bound: H::BOUND,
             forgets_first: H::FORGETS_FIRST,
             live: AtomicU32::new(0),
             made: [const { OnceLock::new() }; ROOM],
             count: AtomicU32::new(0),
-            looking: Mutex::new(()),
+            looking: Mutex::default(),
             waiting: AtomicU32::new(0),
             rested: Condvar::new(),
             later_ones_remember: H::LATER_ONES_REMEMBER,
@@ -321,7 +386,7 @@ impl Processors {
         self.start.elapsed().as_nanos() as u64
     }
 
-    fn looking(&self) -> MutexGuard<'_, ()> {
+    fn looking(&self) -> MutexGuard<'_, Looks> {
         self.looking.lock().unwrap_or_else(|held| held.into_inner())
     }
 
@@ -430,6 +495,17 @@ impl Processors {
             .find(|(_, one)| one.owner.load(Ordering::SeqCst) == me)
     }
 
+    /// How many processors no thread used for this long.
+    pub fn idle_for(&self, long: Duration) -> usize {
+        let now = self.now();
+        let idle = |one: &&Processor| {
+            let holder = one.holder.load(Ordering::SeqCst);
+            let rested = now.saturating_sub(one.since.load(Ordering::Relaxed));
+            (holder == NOBODY || holder & USED == 0) && rested >= long.as_nanos() as u64
+        };
+        self.all().filter(idle).count()
+    }
+
     /// Whether no thread used a processor for this long.
     pub fn unused_for(&self, long: Duration) -> bool {
         let last = self.all().map(|one| one.since.load(Ordering::Relaxed));
@@ -457,6 +533,25 @@ impl Processors {
         // partition may have none with that index to stop.
         for seat in seats.places().seats.iter().flatten() {
             seat.at.store(NOBODY, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    /// Every processor that is nobody's has the registers of processor `like` from now on, and nothing of
+    /// the threads that ended on it. No other thread takes one meanwhile.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn blank<H: Hypervisor>(&self, hypervisor: &H, like: u32) -> Result<(), Error> {
+        let nobodys: Vec<u32> = (0..)
+            .zip(self.all())
+            .filter(|(index, one)| *index != like && one.holder.load(Ordering::SeqCst) == NOBODY)
+            .map(|(index, _)| index)
+            .collect();
+        if nobodys.is_empty() {
+            return Ok(());
+        }
+        let blank = hypervisor.save(like)?;
+        for index in nobodys {
+            hypervisor.put(index, &blank)?;
         }
         Ok(())
     }
@@ -503,6 +598,10 @@ impl Processors {
             false => self.find(hypervisor, seats, seat)?,
         };
         seat.at.store(index, Ordering::SeqCst);
+        let processor = self.processor(index);
+        if H::FORGETS_FOR_ANOTHER && processor.ran.load(Ordering::SeqCst) {
+            processor.outdated.store(true, Ordering::Relaxed);
+        }
         // Whoever took the old processor put the registers here, or holds the lock until then.
         let registers = seat.kept().registers.take();
         if let Some(registers) = registers {
@@ -525,22 +624,50 @@ impl Processors {
         let mut refused = false;
         let found = loop {
             let full = refused || self.made() == self.most as usize;
-            let rest = if full { 0 } else { REST.as_nanos() as u64 };
-            if let Some((index, processor, holder)) = self.resting(rest, |_| true) {
+            let now = self.now();
+            // While somebody makes one, whichever comes to rest first is had sooner than another one.
+            let shares = full || looking.making || self.made() >= self.at_once;
+            let rest = match shares {
+                true => Duration::ZERO,
+                false if looking.soon.may(now) => SHORT_REST,
+                false => REST,
+            };
+            if let Some((index, processor, holder)) = self.resting(rest.as_nanos() as u64, |_| true)
+            {
+                let rested = now.saturating_sub(processor.since.load(Ordering::Relaxed));
                 match self.take_from(hypervisor, index, processor, holder, seats, seat) {
-                    Ok(true) => break Ok(index),
+                    Ok(true) => {
+                        if !shares && holder != NOBODY && rested < REST.as_nanos() as u64 {
+                            looking.soon.count += 1;
+                        }
+                        break Ok(index);
+                    }
                     Ok(false) => continue,
                     Err(error) => break Err(error),
                 }
             }
-            if !full {
-                match self.make(hypervisor, seat) {
+            if !full && !looking.making {
+                looking.soon = Soon::default();
+                looking.making = true;
+                drop(looking);
+                let index = self.made() as u32;
+                let made = hypervisor.make(index);
+                looking = self.looking();
+                looking.making = false;
+                if made.is_ok() {
+                    self.add(index, seat);
+                }
+                // Those who waited meanwhile may have one made themselves now.
+                if self.waiting.load(Ordering::SeqCst) != 0 {
+                    self.rested.notify_all();
+                }
+                match made {
                     // The host has nothing left for one more. The threads share those there are.
                     Err(_) if self.made() != 0 => {
                         refused = true;
                         continue;
                     }
-                    made => break made,
+                    made => break made.map(|()| index),
                 }
             }
             if !waits {
@@ -619,7 +746,9 @@ impl Processors {
             .zip(self.all())
             .find(|(_, one)| one.owner.load(Ordering::SeqCst) == GONE);
         let Some((index, processor)) = gone else {
-            let index = self.make(hypervisor, seat)?;
+            let index = self.made() as u32;
+            hypervisor.make(index)?;
+            self.add(index, seat);
             self.processor(index)
                 .owner
                 .store(this_thread(), Ordering::SeqCst);
@@ -697,10 +826,9 @@ impl Processors {
         }
     }
 
-    /// One more processor, for `seat`. Only the one who looks makes one.
-    fn make<H: Hypervisor>(&self, hypervisor: &H, seat: &Seat<H::Saved>) -> Result<u32, Error> {
-        let index = self.made() as u32;
-        hypervisor.make(index)?;
+    /// Processor `index`, which was just made after the last one, is there for `seat`. Only the one who looks
+    /// adds one.
+    fn add<S>(&self, index: u32, seat: &Seat<S>) {
         // Where no code ran yet, or runs first after this, nothing was used that this one could remember.
         let late =
             self.later_ones_remember && (self.all()).any(|one| one.ran.load(Ordering::SeqCst));
@@ -714,6 +842,7 @@ impl Processors {
                 since: AtomicU64::new(0),
                 inside: AtomicBool::new(false),
                 forgot: AtomicU64::new(0),
+                forgot_took: AtomicU64::new(0),
                 outdated: AtomicBool::new(self.forgets_first),
                 clock: AtomicU64::new(UNSET),
                 #[cfg(feature = "counts")]
@@ -726,7 +855,6 @@ impl Processors {
             })
         });
         self.count.store(index + 1, Ordering::SeqCst);
-        Ok(index)
     }
 
     /// The last pass that is wanted now. Code that begins to run after this makes it.
@@ -819,4 +947,27 @@ fn this_thread() -> u64 {
         static THIS: u64 = NEXT.fetch_add(1, Ordering::Relaxed);
     }
     THIS.with(|this| *this)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Threads that wake each other all the time have one more processor soon, and those that do seldom go on
+    /// sharing.
+    #[test]
+    fn nfr4_a_few_quick_turns_share_and_many_do_not() {
+        let lasts = WHILE.as_nanos() as u64;
+        let mut soon = Soon::default();
+        for time in 0..u64::from(SOON) {
+            assert!(soon.may(time));
+            soon.count += 1;
+        }
+        assert!(!soon.may(lasts / 2));
+        assert!(soon.may(2 * lasts), "that was a while ago");
+        for time in 3..100 {
+            assert!(soon.may(time * lasts * 2));
+            soon.count += 1;
+        }
+    }
 }

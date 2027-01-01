@@ -18,6 +18,8 @@
 //! the smaller number, and the host runs a call only after every such call of other threads that
 //! did not wait for its end ([`Producer::push`] with `waits` false).
 
+use crate::generate::EACH;
+use std::collections::BTreeMap;
 use std::io;
 use std::sync::atomic::{fence, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -36,6 +38,54 @@ pub const LONGEST: usize = 64 << 10;
 
 /// How long a side looks before it sleeps, as a system call's channel does.
 pub const SPIN: Duration = Duration::from_micros(20);
+
+/// The longest the guest's side looks for the end of a call of a library that computes for the program
+/// (cuBLAS, cuDNN). Such a call prepares work for the device and never waits for it. Many take a few
+/// tens of microseconds: longer than [`SPIN`], and shorter than to sleep and be woken.
+pub const WORK: Duration = Duration::from_micros(100);
+
+/// How long a thread's last calls of each function took, which says how long to look for the next one.
+///
+/// A call is looked for up to [`WORK`] only while most of the last calls of its function ended within
+/// that, so that one which took long now and then changes nothing. A function whose calls take longer, as
+/// the making of a plan does, is slept for. So is every one while the computer has more to do than
+/// processors, for a call that has to wait for one takes longer too.
+#[derive(Debug, Default)]
+pub struct Looks(BTreeMap<u32, [Duration; LAST]>);
+
+/// How many calls of a function are remembered: an odd number, which has a middle.
+const LAST: usize = 5;
+
+impl Looks {
+    /// Whether a call is of a library that computes. The driver's and the runtime's may wait for the
+    /// device, and are always looked for as shortly.
+    fn computes(number: u32) -> bool {
+        /// The first such library, by its place.
+        const FIRST: u32 = 2;
+        number / EACH >= FIRST
+    }
+
+    /// How long to look for the end of call `number`.
+    pub fn before(&self, number: u32) -> Duration {
+        let short =
+            |last: &[Duration; LAST]| last.iter().filter(|&&took| took <= WORK).count() > LAST / 2;
+        if self.0.get(&number).is_some_and(short) {
+            WORK
+        } else {
+            SPIN
+        }
+    }
+
+    /// Call `number` was over after `took`.
+    pub fn after(&mut self, number: u32, took: Duration) {
+        if Self::computes(number) {
+            // Those that were not there yet are as long as can be.
+            let last = self.0.entry(number).or_insert([Duration::MAX; LAST]);
+            last.rotate_left(1);
+            last[LAST - 1] = took;
+        }
+    }
+}
 
 /// What wakes the other side, and is slept on.
 pub trait Bell {
@@ -154,12 +204,12 @@ impl Region {
     }
 }
 
-/// Looks for `ready` for [`SPIN`].
-fn soon(ready: impl Fn() -> bool) -> bool {
+/// Looks for `ready` for as long as `look`.
+fn soon(look: Duration, ready: impl Fn() -> bool) -> bool {
     if ready() {
         return true;
     }
-    let until = Instant::now() + SPIN;
+    let until = Instant::now() + look;
     loop {
         for _ in 0..32 {
             std::hint::spin_loop();
@@ -252,16 +302,16 @@ impl Producer {
     fn make_room(&self, bell: &impl Bell, size: usize) -> io::Result<()> {
         let end = self.head + size as u64;
         if end > RING as u64 {
-            self.reach(bell, end - RING as u64)?;
+            self.reach(bell, SPIN, end - RING as u64)?;
         }
         Ok(())
     }
 
-    /// Waits until the host is done with everything before `place`.
-    pub fn reach(&self, bell: &impl Bell, place: u64) -> io::Result<()> {
+    /// Waits until the host is done with everything before `place`, looking for `look` first.
+    pub fn reach(&self, bell: &impl Bell, look: Duration, place: u64) -> io::Result<()> {
         let words = self.region.words();
         let there = || words.tail.0.load(Ordering::Acquire) >= place;
-        if soon(there) {
+        if soon(look, there) {
             return Ok(());
         }
         loop {
@@ -282,8 +332,8 @@ impl Producer {
     }
 
     /// Waits for everything written, and gives what the last call answered.
-    pub fn finish(&self, bell: &impl Bell) -> io::Result<&[u8]> {
-        self.reach(bell, self.head)?;
+    pub fn finish(&self, bell: &impl Bell, look: Duration) -> io::Result<&[u8]> {
+        self.reach(bell, look, self.head)?;
         // SAFETY: the answer's part of the memory, which the host writes only during a call that
         // waits, and there is none now.
         let reply = unsafe { std::slice::from_raw_parts(self.region.reply(), REPLY) };
@@ -358,7 +408,7 @@ impl Consumer {
     fn waiting(&self, bell: &impl Bell) -> io::Result<Option<u64>> {
         let words = self.region.words();
         let waiting = || words.head.0.load(Ordering::Acquire).wrapping_sub(self.tail);
-        if !soon(|| waiting() != 0) {
+        if !soon(SPIN, || waiting() != 0) {
             loop {
                 words.asleep.0.store(1, Ordering::SeqCst);
                 fence(Ordering::SeqCst);
@@ -514,11 +564,11 @@ mod tests {
             let data = vec![count as u8; (count as usize * 977) % LONGEST];
             producer.push(&ours, &tickets, 5, waits, &data).unwrap();
             if waits {
-                let reply = producer.finish(&ours).unwrap();
+                let reply = producer.finish(&ours, SPIN).unwrap();
                 assert_eq!(reply[..8], (count * 2).to_le_bytes());
             }
         }
-        producer.reach(&ours, producer.place()).unwrap();
+        producer.reach(&ours, SPIN, producer.place()).unwrap();
         drop(ours);
         assert_eq!(host.join().unwrap(), 2000);
     }
@@ -549,6 +599,35 @@ mod tests {
             let entry = consumer.next(&Never, &mut room).unwrap().unwrap();
             assert_eq!(entry.ticket, ticket);
             consumer.finished(&entry, &Never).unwrap();
+        }
+    }
+
+    #[test]
+    fn lnfr2_a_function_is_looked_for_while_most_of_its_calls_are_short() {
+        let (short, long) = (Duration::from_micros(40), Duration::from_millis(3));
+        let mut looks = Looks::default();
+        let mut next = |number, took| {
+            let look = looks.before(number);
+            looks.after(number, took);
+            look
+        };
+        let layer = 3 * EACH + 5;
+        // The first makes a plan. How long the next ones take is known after some.
+        let first = [long, short, short, short, short].map(|took| next(layer, took));
+        assert_eq!(first, [SPIN, SPIN, SPIN, SPIN, WORK]);
+        // One that takes long now and then changes nothing.
+        for took in [long, short, short, long, short, WORK] {
+            assert_eq!(next(layer, took), WORK);
+        }
+        // Those that are long again and again are not looked for longer.
+        let more = [long; 5].map(|took| next(layer, took));
+        assert_eq!(more[3..], [SPIN; 2]);
+        assert!((0..100).all(|_| next(layer, long) == SPIN));
+        // Each function by itself.
+        assert_eq!(next(2 * EACH + 5, short), SPIN);
+        // The driver's and the runtime's may wait for the device.
+        for number in [5, EACH + 5] {
+            assert!((0..10).all(|_| next(number, short) == SPIN));
         }
     }
 

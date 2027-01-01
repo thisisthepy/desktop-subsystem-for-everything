@@ -7,7 +7,7 @@ use std::io;
 use std::mem;
 use std::ptr;
 
-use super::{going_on, hosts_flags, leaves, note, FaultKind, Goes, Last};
+use super::{going_on, hosts_flags, leaves, note, FaultKind, Goes, Last, Seen};
 
 /// The last two are the end of a program that stops itself: an instruction made for that, which
 /// also fills the room between functions, and a library's abort.
@@ -135,6 +135,13 @@ extern "C" fn taken(signal: c_int, info: *mut libc::siginfo_t, context: *mut c_v
     };
     // One that a program sent is no fault of the code it met.
     let own = signal != libc::SIGABRT && !(signal == libc::SIGTRAP && code <= 0);
+    let registers = crate::interrupt::frame(context);
+    let seen = || Seen {
+        registers,
+        code: signal as u64,
+        why: Some(code as u32 as u64),
+        region: None,
+    };
     match own
         .then(|| {
             note(
@@ -142,7 +149,7 @@ extern "C" fn taken(signal: c_int, info: *mut libc::siginfo_t, context: *mut c_v
                 sp(context),
                 kind,
                 address,
-                flags(context),
+                seen,
                 true,
                 |entry, address| ask(signal, context, entry, address),
             )

@@ -19,8 +19,24 @@ unsigned long hosted_pieces_again(void);
  * False when it does not, or the page is for something else: the caller copies then.
  */
 bool hosted_page_filled(void *to, const void *from);
+/*
+ * In a program's compartment: the next page of the piece that its process has room for (mm/own.c), for
+ * hosted_page_filled_here(). NULL for none.
+ */
+struct page *hosted_page_of_room(void);
+/*
+ * As hosted_page_filled(), with what the program has at its address `from`, which is `page` of the kernel's memory,
+ * and by the kernel's code in the compartment alone. False, with the new page as it was, where that is not to be
+ * had so.
+ */
+bool hosted_page_filled_here(void *to, unsigned long from, const void *page);
 /* Whether the task fills such a page by copying `count` bytes to `to`. */
 bool hosted_page_fills(const void *to, unsigned long count);
+/*
+ * The task took the page at `page` to fill it so. It is new, and nothing is behind it in the kernel's memory:
+ * whoever writes to it there has it brought first.
+ */
+void hosted_page_to_fill(void *page);
 
 /*
  * Whether the bytes of the page at `page` went with the process that had them, which the host or its
@@ -136,6 +152,11 @@ void hosted_own_pieces_end(struct mm_struct *mm);
  * lock that is taken with interrupts off.
  */
 void hosted_room_ends(struct mm_struct *mm, bool ending);
+/*
+ * As the process of `mm` takes the piece from page `pfn` on, none of whose pages is given yet: what is known of its
+ * room there is of a time before, when it had the same piece.
+ */
+void hosted_room_anew(struct mm_struct *mm, unsigned long pfn);
 
 /* Lets go of the pages of `mm` that were lent and still held, as it ends: see mm/own.c. */
 void hosted_held_end(struct mm_struct *mm);

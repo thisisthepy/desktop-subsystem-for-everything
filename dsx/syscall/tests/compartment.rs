@@ -721,6 +721,8 @@ fn fr48_a_stop_finds_a_thread_whose_processor_another_one_has() {
     let mut other = compartment
         .thread(CODE_AT, DATA_AT + 0x1000)
         .expect("a thread");
+    // It is put on a processor once something is to be had of its registers.
+    other.frame().unwrap();
     assert_eq!(compartment.processors(), 1);
 
     compartment.stop(waits.place()).unwrap();
@@ -861,7 +863,11 @@ fn fr49_every_processor_of_every_compartment_counts_with_the_host() {
         println!("{unknown} of {readings} readings were of a counter that nothing was known of");
         assert!(
             unknown < readings / 2,
-            "nothing was known of the counter at {unknown} of {readings} readings"
+            "nothing was known of the counter at {unknown} of {readings} readings, the last time as {}, with \
+             {} counts to wait at {} a second",
+            counter::untold().map_or("nobody looked".into(), |why| why.to_string()),
+            counter.slack,
+            counter.frequency
         );
     }
 }
@@ -930,9 +936,32 @@ fn fr48_a_stop_after_a_rest_finds_a_thread_whose_processor_another_one_had() {
             })
             .collect()
     };
-    // Each in quick turns, so with a processor each. The later ones take those of the first.
-    let mut first = some();
-    assert!(compartment.processors() > 1);
+    // While another thread runs on the first processor, so on others. The later ones take those of the first.
+    // jmp to itself
+    let mut turns = Pages::new(2);
+    turns.bytes_mut()[..2].copy_from_slice(&[0xEB, 0xFE]);
+    let (at, len) = (turns.bytes_mut().as_mut_ptr(), turns.len());
+    // SAFETY: the pages outlive the compartment's use of them, which ends with this test.
+    unsafe { compartment.attach(DATA_AT + 0x10_0000, at, len, Access::READ_EXECUTE) }.unwrap();
+    let (says, place) = std::sync::mpsc::channel();
+    let mut first = std::thread::scope(|scope| {
+        let runs = scope.spawn(|| {
+            let mut busy = compartment
+                .thread(DATA_AT + 0x10_0000, DATA_AT + 0x1000)
+                .expect("a thread");
+            busy.get(&[Reg::Rip]).unwrap();
+            says.send(busy.place()).unwrap();
+            busy.run().unwrap()
+        });
+        let place = place.recv().unwrap();
+        while compartment.processors() < 2 {
+            drop(some());
+        }
+        let first = some();
+        compartment.stop(place).unwrap();
+        assert_eq!(runs.join().unwrap(), Exit::Stopped);
+        first
+    });
     std::thread::sleep(A_WHILE);
     let mut later = some();
 

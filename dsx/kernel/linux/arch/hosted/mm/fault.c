@@ -92,7 +92,8 @@ int hosted_user_fault(unsigned long address, unsigned int access, bool own)
 		if (!(vma->vm_flags & needs))
 			break;
 		/* To leave now has nobody wait for what the fault holds, and no part of it is done twice. */
-		fresh = own && brings_new_page(vma, address, access);
+		fresh = own && (brings_new_page(vma, address, access) ||
+				hosted_space_has(vma, address, access & HOSTED_ACCESS_WRITE));
 		if (own && hosted_is_inside() && !fresh) {
 			mmap_read_unlock(mm);
 			hosted_go_outside();
@@ -180,7 +181,7 @@ int hosted_user_fault(unsigned long address, unsigned int access, bool own)
 		 */
 		if (unused || ((attached || (access & HOSTED_ACCESS_WRITE) ||
 				!hosted_space_shown(vma, address)) &&
-			       !hosted_space_given(vma, address)))
+			       !hosted_space_given(vma, address, told)))
 				hosted_space_around(vma, address,
 					    told && hosted_page_attached(mm, address, access));
 		if (access & HOSTED_ACCESS_WRITE)

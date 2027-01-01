@@ -230,6 +230,7 @@ pub struct EntryPoints {
     pub init: unsafe extern "C" fn(u32, u32) -> c_int,
     pub teardown: unsafe extern "C" fn(),
     pub serve_stream: unsafe extern "C" fn(StreamReadFn, StreamWriteFn, *mut c_void) -> c_int,
+    pub serve_app_stream: unsafe extern "C" fn(StreamReadFn, StreamWriteFn, *mut c_void) -> c_int,
     pub process_pipe: unsafe extern "C" fn(StreamReadFn, StreamWriteFn, *mut c_void) -> c_int,
     pub on_process_create: unsafe extern "C" fn() -> u64,
     pub on_process_destroy: unsafe extern "C" fn(u64),
@@ -249,6 +250,7 @@ pub struct EntryPoints {
         *mut c_void,
     ) -> c_int,
     pub forget_display: unsafe extern "C" fn(u32),
+    pub set_display_top: unsafe extern "C" fn(u32, u32) -> c_int,
     /// The embedder is about to close a texture's handle it gave for a display.
     pub let_go_texture: unsafe extern "C" fn(u32, *mut c_void),
     pub get_adapter_luid: unsafe extern "C" fn(*mut u8) -> c_int,
@@ -404,6 +406,11 @@ macro_rules! linked {
                 write: $crate::StreamWriteFn,
                 user: *mut c_void,
             ) -> c_int;
+            fn dsx_gfx_serve_app_stream(
+                read: $crate::StreamReadFn,
+                write: $crate::StreamWriteFn,
+                user: *mut c_void,
+            ) -> c_int;
             fn dsx_gfx_process_pipe(
                 read: $crate::StreamReadFn,
                 write: $crate::StreamWriteFn,
@@ -433,6 +440,7 @@ macro_rules! linked {
                 context: *mut c_void,
             ) -> c_int;
             fn dsx_gfx_forget_display(display_id: u32);
+            fn dsx_gfx_set_display_top(display_id: u32, rows: u32) -> c_int;
             fn dsx_gfx_let_go_texture(display_id: u32, texture: *mut c_void);
             fn dsx_gfx_get_adapter_luid(luid: *mut u8) -> c_int;
             fn dsx_gfx_get_memory_stats(stats: *mut $crate::MemoryStats) -> c_int;
@@ -486,6 +494,7 @@ macro_rules! linked {
             init: dsx_gfx_init,
             teardown: dsx_gfx_teardown,
             serve_stream: dsx_gfx_serve_stream,
+            serve_app_stream: dsx_gfx_serve_app_stream,
             process_pipe: dsx_gfx_process_pipe,
             on_process_create: dsx_gfx_on_process_create,
             on_process_destroy: dsx_gfx_on_process_destroy,
@@ -494,6 +503,7 @@ macro_rules! linked {
             set_display_dmabuf_callbacks: dsx_gfx_set_display_dmabuf_callbacks,
             set_display_iosurface_callbacks: dsx_gfx_set_display_iosurface_callbacks,
             forget_display: dsx_gfx_forget_display,
+            set_display_top: dsx_gfx_set_display_top,
             let_go_texture: dsx_gfx_let_go_texture,
             get_adapter_luid: dsx_gfx_get_adapter_luid,
             get_memory_stats: dsx_gfx_get_memory_stats,

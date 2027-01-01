@@ -7,12 +7,15 @@
 
 use crate::handles::Handles;
 use crate::serve::Library;
-use crate::{half_at, put_word, word_at, Bytes, Memory, Program, WHOLE};
+use crate::{half_at, put_word, word_at, Bytes, Memory, Opened, Program, WHOLE};
+use dsl_cuda_calls::generate::EACH;
 use dsl_cuda_calls::wire::{Malformed, Pointed, Reader, Writer};
+use dsl_cuda_calls::{Family, Shared, COMING, LATER, LOOK, NONE, PACKAGES};
+use dsl_cuda_calls::{OF_BLAS, OF_DNN, OF_FFT, OF_LINKER, OF_RUNTIME, OF_SOLVER, OF_SPARSE};
 use std::alloc::{alloc, dealloc, Layout};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::CStr;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 /// What the definition of the calls makes.
 #[allow(
@@ -30,6 +33,39 @@ mod calls {
 
 use calls::{name, HANDLE, INVALID, UNSUPPORTED};
 pub use calls::{Api, Kind, HASH};
+
+#[path = "blas.rs"]
+mod blas;
+#[path = "dnn.rs"]
+mod dnn;
+#[path = "math.rs"]
+mod math;
+#[path = "runtime.rs"]
+mod runtime;
+
+use math::{fft, solver, sparse};
+
+/// A library that stands on the driver's, once the program asked for it.
+#[derive(Default)]
+struct Joined<A> {
+    api: OnceLock<A>,
+    none: A,
+}
+
+impl<A> Joined<A> {
+    /// Its functions: none before the program asked for it.
+    fn api(&self) -> &A {
+        self.api.get().unwrap_or(&self.none)
+    }
+
+    fn is_open(&self) -> bool {
+        self.api.get().is_some()
+    }
+
+    fn open(&self, api: A) {
+        let _ = self.api.set(api);
+    }
+}
 
 /// `CUresult`, those this code says or looks for.
 const OUT_OF_MEMORY: i32 = 2;
@@ -50,7 +86,21 @@ pub struct Process {
     nodes: Mutex<BTreeMap<u64, &'static Function>>,
     said: Mutex<BTreeSet<String>>,
     proof: Mutex<Proof>,
+    names: Mutex<Names>,
+    runtime: runtime::Runtime,
+    blas: Joined<blas::Api>,
+    dnn: Joined<dnn::Api>,
+    fft: Joined<fft::Api>,
+    sparse: Joined<sparse::Api>,
+    solver: Joined<solver::Api>,
+    /// Its functions are called by the other libraries alone.
+    linker: Joined<()>,
 }
+
+/// What the program shared, by what it is and its address or handle: the context it was in, and
+/// the name others find it by. It goes with the memory or the event, so that a name never leads to
+/// what came to its place.
+type Names = BTreeMap<(u32, u64), (u64, [u8; dsl_cuda_calls::HANDLE])>;
 
 /// What became of the driver's proof to a program's CUDA runtime that it is NVIDIA's.
 ///
@@ -178,6 +228,26 @@ impl Drop for Room {
     }
 }
 
+/// Room that a function wants on the host for one call.
+struct Beside(Option<Vec<u128>>);
+
+impl Beside {
+    /// As many bytes, or none for a program that gave none. None at all when there is not so much.
+    fn new(given: bool, len: usize) -> Option<Self> {
+        if !given {
+            return Some(Self(None));
+        }
+        let mut room = Vec::new();
+        room.try_reserve_exact(len.div_ceil(16).max(1)).ok()?;
+        Some(Self(Some(room)))
+    }
+
+    fn as_ptr<T>(&mut self) -> *mut T {
+        let at = self.0.as_mut().map(|room| room.as_mut_ptr().cast());
+        at.unwrap_or(std::ptr::null_mut())
+    }
+}
+
 /// What a linker writes to and reads from while it is there.
 struct Linker {
     /// The options and their values, whose addresses the library keeps.
@@ -213,6 +283,14 @@ impl Process {
             nodes: Mutex::new(BTreeMap::new()),
             said: Mutex::new(BTreeSet::new()),
             proof: Mutex::default(),
+            names: Mutex::default(),
+            runtime: runtime::Runtime::default(),
+            blas: Joined::default(),
+            dnn: Joined::default(),
+            fft: Joined::default(),
+            sparse: Joined::default(),
+            solver: Joined::default(),
+            linker: Joined::default(),
         })
     }
 
@@ -222,6 +300,33 @@ impl Process {
         if let Some(line) = line {
             self.program.say(&line);
         }
+    }
+
+    /// What `gone` says of something shared is not there any more.
+    fn unshare(&self, gone: impl Fn((u32, u64), u64) -> bool) {
+        locked(&self.names).retain(|&of, (context, name)| {
+            let gone = gone(of, *context);
+            if gone {
+                self.program.unshare(name);
+            }
+            !gone
+        });
+    }
+
+    /// After a call that went well, whose first argument is `first`.
+    fn ended(&self, call: &str, first: u64) {
+        if locked(&self.names).is_empty() {
+            return;
+        }
+        let what = match call {
+            "cuMemFree_v2" | "cuMemFree" => Shared::Memory,
+            "cuEventDestroy_v2" | "cuEventDestroy" => Shared::Event,
+            "cuCtxDestroy_v2" | "cuCtxDestroy" => {
+                return self.unshare(|_, context| context == first);
+            }
+            _ => return,
+        };
+        self.unshare(|of, _| of == (what as u32, first));
     }
 
     fn say_once(&self, name: &str) {
@@ -266,13 +371,28 @@ impl Library for State {
             "cuCtxDetach",
         ];
         let device = half_at(from.rest(), 0) as i32;
+        let first = word_at(from.rest(), 0);
         // SAFETY: the library's functions are what their names say, as who loaded it said.
-        let result = unsafe { calls::run(self, call, from, to) }?;
-        let line = locked(&self.process.proof).after(name(call), device as u32, result);
+        let result = unsafe {
+            match call / EACH {
+                0 => calls::run(self, call, from, to),
+                1 => runtime::calls::run(self, call, from, to),
+                2 => blas::calls::run(self, call, from, to),
+                3 => dnn::calls::run(self, call, from, to),
+                4 => fft::run(self, call, from, to),
+                5 => sparse::run(self, call, from, to),
+                6 => solver::run(self, call, from, to),
+                _ => Err(Malformed),
+            }
+        }?;
+        let line = locked(&self.process.proof).after(called(call), device as u32, result);
         if let Some(line) = line {
             self.process.program.say(&line);
         }
-        if result == 0 && LAST.iter().any(|last| name(call).starts_with(last)) {
+        if result == 0 {
+            self.process.ended(called(call), first);
+        }
+        if result == 0 && LAST.iter().any(|last| called(call).starts_with(last)) {
             self.context_may_be_gone(device);
         }
         Ok(result)
@@ -288,8 +408,21 @@ impl Library for State {
             "Release",
             "Unload",
         ];
-        let name = name(call);
+        let name = called(call);
         name == "reach" || WAITS.iter().any(|waits| name.contains(waits))
+    }
+}
+
+/// The name of a call of any of the libraries.
+fn called(call: u32) -> &'static str {
+    match call / EACH {
+        0 => name(call),
+        1 => runtime::calls::name(call),
+        2 => blas::calls::name(call),
+        3 => dnn::calls::name(call),
+        4 => fft::name(call),
+        5 => sparse::name(call),
+        _ => solver::name(call),
     }
 }
 
@@ -344,6 +477,7 @@ impl State {
             if retain((&raw mut context).cast(), device) == 0 {
                 release(device);
                 self.process.handles.empty(Kind::CUcontext, context);
+                self.process.unshare(|_, of| of == context);
             }
         }
     }
@@ -594,6 +728,25 @@ unsafe extern "C" fn shared_of(block: i32) -> usize {
 #[allow(non_snake_case)]
 mod checks {
     use super::*;
+
+    /// Memory that a program wants to give away as a file is, to this driver, memory that a handle
+    /// of the host's may lead to.
+    pub fn CUmemAllocationProp(_state: &State, one: &mut [u8]) -> Result<(), i32> {
+        /// `CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR` and `CU_MEM_HANDLE_TYPE_WIN32`.
+        const FILE: u32 = 1;
+        const HANDLE: u32 = 2;
+        /// The attributes of an object that has no name and is for this user: their length alone.
+        static PLAIN: [u64; 6] = [48, 0, 0, 0, 0, 0];
+        match half_at(one, 4) {
+            0 => Ok(()),
+            FILE => {
+                one[4..8].copy_from_slice(&HANDLE.to_le_bytes());
+                put_word(one, 16, PLAIN.as_ptr() as u64);
+                Ok(())
+            }
+            _ => Err(UNSUPPORTED),
+        }
+    }
 
     /// `CUmemorytype`.
     const HOST: u32 = 1;
@@ -1881,6 +2034,173 @@ mod own {
         let create: unsafe extern "C" fn(*mut u8, u32, i32) -> i32 =
             std::mem::transmute(table.add(1).read() as usize);
         create(pctx.as_ptr(), flags, device)
+    }
+
+    pub unsafe fn package(
+        state: &mut State,
+        which: u32,
+        version: &mut Pointed,
+        step: u32,
+        said: &mut Pointed,
+        _room: usize,
+        size: &mut Pointed,
+    ) -> i32 {
+        let process = Arc::clone(&state.process);
+        let Some((family, library)) = Family::of_package(which) else {
+            return INVALID;
+        };
+        let package = &PACKAGES[which as usize];
+        let is_open = match library {
+            OF_RUNTIME => process.runtime.is_open(),
+            OF_BLAS => process.blas.is_open(),
+            OF_DNN => process.dnn.is_open(),
+            OF_FFT => process.fft.is_open(),
+            OF_SPARSE => process.sparse.is_open(),
+            OF_SOLVER => process.solver.is_open(),
+            OF_LINKER => process.linker.is_open(),
+            _ => return INVALID,
+        };
+        if is_open {
+            return 0;
+        }
+        let version = version
+            .bytes()
+            .and_then(|text| CStr::from_bytes_until_nul(text).ok());
+        let version = version.map(CStr::to_string_lossy).unwrap_or_default();
+        let opened = process
+            .program
+            .open_package(package, &version, step != LOOK);
+        let (result, line) = match opened {
+            Opened::Here(mut find) => {
+                // Some functions have another name in the libraries of CUDA 13.
+                let mut runtimes = |name| match family {
+                    Family::Cuda12 => find(name),
+                    Family::Cuda13 => find(runtime::calls::in13(name)),
+                };
+                match library {
+                    OF_RUNTIME => process.runtime.open(&mut runtimes),
+                    OF_BLAS => process.blas.open(blas::Api::load(&mut *find)),
+                    OF_DNN => process.dnn.open(dnn::Api::load(&mut *find)),
+                    OF_FFT => process.fft.open(fft::Api::load(&mut *find)),
+                    OF_SPARSE => process.sparse.open(sparse::Api::load(&mut *find)),
+                    OF_SOLVER => process.solver.open(solver::Api::load(&mut *find)),
+                    _ => process.linker.open(()),
+                }
+                (0, String::new())
+            }
+            Opened::Later(line) => (LATER, line),
+            Opened::Coming(percent) => (COMING, percent.to_string()),
+            Opened::None(line) => (NONE, line),
+        };
+        copy_bytes(line.as_bytes(), said, size);
+        result
+    }
+
+    /// The bytes of a name, which are as many as they say.
+    fn bytes(given: &mut Pointed) -> Option<[u8; dsl_cuda_calls::HANDLE]> {
+        given.bytes()?.try_into().ok()
+    }
+
+    pub unsafe fn share(
+        state: &mut State,
+        what: u32,
+        of: u64,
+        handle: &mut Pointed,
+        _size: usize,
+    ) -> i32 {
+        let Some(what) = Shared::from_word(what.into()) else {
+            return INVALID;
+        };
+        let Some(to) = handle
+            .bytes_mut()
+            .filter(|to| to.len() == dsl_cuda_calls::HANDLE)
+        else {
+            return INVALID;
+        };
+        let had = locked(&state.process.names)
+            .get(&(what as u32, of))
+            .copied();
+        if let Some((_, name)) = had {
+            to.copy_from_slice(&name);
+            return 0;
+        }
+        let mut known = [0u8; dsl_cuda_calls::HANDLE];
+        let result = match what {
+            Shared::Memory => get!(state.cuIpcGetMemHandle)(known.as_mut_ptr(), of),
+            Shared::Event if !state.has(Kind::CUevent, of) => HANDLE,
+            Shared::Event => get!(state.cuIpcGetEventHandle)(known.as_mut_ptr(), of),
+            Shared::Allocation if !state.has(Kind::CUmemGenericAllocationHandle, of) => HANDLE,
+            // `CU_MEM_HANDLE_TYPE_WIN32`: a handle of this process.
+            Shared::Allocation => {
+                get!(state.cuMemExportToShareableHandle)(known.as_mut_ptr() as u64, of, 2, 0)
+            }
+        };
+        if result != 0 {
+            return result;
+        }
+        let Some(name) = state.process.program.share(what, &known) else {
+            return OPERATING_SYSTEM;
+        };
+        // Memory without an address is known by the file, for as long as there is one.
+        if what != Shared::Allocation {
+            let context = state.current().unwrap_or(0);
+            locked(&state.process.names).insert((what as u32, of), (context, name));
+        }
+        to.copy_from_slice(&name);
+        0
+    }
+
+    /// What `handle` leads to, as the driver takes it.
+    fn found(state: &State, what: Shared, handle: &mut Pointed) -> Result<[u8; 64], i32> {
+        let name = bytes(handle).ok_or(INVALID)?;
+        state.process.program.shared(what, &name).ok_or(HANDLE)
+    }
+
+    pub unsafe fn open_shared_memory(
+        state: &mut State,
+        at: &mut Pointed,
+        handle: &mut Pointed,
+        _size: usize,
+        flags: u32,
+    ) -> i32 {
+        /// `CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS`. The driver of this host takes nothing else, where
+        /// the one of Linux takes 0 as well. For memory of the same device they are the same.
+        const LAZY: u32 = 1;
+        match found(state, Shared::Memory, handle) {
+            Ok(known) => {
+                get!(state.cuIpcOpenMemHandle_v2)(at.as_ptr(), Bytes::new(&known), flags | LAZY)
+            }
+            Err(error) => error,
+        }
+    }
+
+    pub unsafe fn open_shared_event(
+        state: &mut State,
+        event: &mut Pointed,
+        handle: &mut Pointed,
+        _size: usize,
+    ) -> i32 {
+        match found(state, Shared::Event, handle) {
+            Ok(known) => get!(state.cuIpcOpenEventHandle)(event.as_ptr(), Bytes::new(&known)),
+            Err(error) => error,
+        }
+    }
+
+    pub unsafe fn import_memory(
+        state: &mut State,
+        memory: &mut Pointed,
+        handle: &mut Pointed,
+        _size: usize,
+    ) -> i32 {
+        let import = get!(state.cuMemImportFromShareableHandle);
+        let handle = match found(state, Shared::Allocation, handle) {
+            Ok(known) => word_at(&known, 0),
+            Err(error) => return error,
+        };
+        let result = import(memory.as_ptr(), handle, 2);
+        // The library has its own hold on the memory now.
+        state.process.program.close(handle);
+        result
     }
 
     pub unsafe fn integrity(

@@ -9,6 +9,7 @@ namespace Dsl.Setup
     using System.Windows;
     using System.Windows.Interop;
     using System.Windows.Threading;
+    using Dsx.Setup;
     using WixToolset.BootstrapperApplicationApi;
     using ErrorEventArgs = WixToolset.BootstrapperApplicationApi.ErrorEventArgs;
     using StartupEventArgs = WixToolset.BootstrapperApplicationApi.StartupEventArgs;
@@ -57,6 +58,9 @@ namespace Dsl.Setup
         private bool applied;
         private bool installed;
         private bool newerInstalled;
+
+        /// <summary>A version of DSL is there that this one takes the place of.</summary>
+        private bool updates;
         private bool autoClose;
         private bool restartRequired;
         private bool restartAccepted;
@@ -81,6 +85,12 @@ namespace Dsl.Setup
         /// <summary>Where DSL's programs are: one copy for every user of the computer.</summary>
         internal static string ProgramFolder =>
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "DSL");
+
+        /// <summary>DSX's settings app, which some packages do not have.</summary>
+        private static string SettingsProgram => Path.Combine(ProgramFolder, "settings", "DsxSettings.exe");
+
+        /// <summary>When the settings app opens after this run.</summary>
+        internal SettingsOpening SettingsOpening { get; private set; }
 
         /// <summary>The folder of this user's distributions.</summary>
         internal static string DistributionsFolder =>
@@ -172,6 +182,11 @@ namespace Dsl.Setup
             if (exitCode == ErrorSuccess && this.restartRequired)
             {
                 exitCode = this.restartAccepted ? ErrorSuccessRebootInitiated : ErrorSuccessRebootRequired;
+            }
+
+            if (this.SettingsOpening == SettingsOpening.Now)
+            {
+                this.OpenSettings();
             }
 
             this.hiddenWindow?.Dispose();
@@ -468,9 +483,10 @@ namespace Dsl.Setup
 
         protected override void OnDetectRelatedBundle(DetectRelatedBundleEventArgs args)
         {
-            if (args.RelationType == RelationType.Upgrade && this.engine.CompareVersions(args.Version, this.Version) > 0)
+            if (args.RelationType == RelationType.Upgrade)
             {
-                this.newerInstalled = true;
+                this.updates = true;
+                this.newerInstalled |= this.engine.CompareVersions(args.Version, this.Version) > 0;
             }
 
             base.OnDetectRelatedBundle(args);
@@ -790,6 +806,22 @@ namespace Dsl.Setup
                 return;
             }
 
+            if (status >= 0)
+            {
+                this.SettingsOpening = !File.Exists(SettingsProgram)
+                    ? SettingsOpening.Never
+                    : SettingsAfterSetup.Decide(
+                        this.command.Display == Display.Full,
+                        this.PlannedAction == LaunchAction.Install,
+                        this.updates,
+                        this.restartRequired,
+                        SettingsOpener.IsPerson());
+                if (this.SettingsOpening == SettingsOpening.AfterRestart)
+                {
+                    this.OpenSettingsAtSignIn();
+                }
+            }
+
             // A stop that came too late is said on the screen, even when the window was to close
             // by itself: closing in silence would leave the user believing it was cancelled.
             if (tooLate && this.command.Display == Display.Full && !this.restartAccepted)
@@ -812,7 +844,8 @@ namespace Dsl.Setup
 
             if (status >= 0)
             {
-                if (this.PlannedAction == LaunchAction.Install && !this.HasDistribution())
+                // The settings app asks which distribution to have. Without it, setup installs the default one.
+                if (this.PlannedAction == LaunchAction.Install && this.SettingsOpening == SettingsOpening.Never && !this.HasDistribution())
                 {
                     this.InstallUbuntu(promptRestart);
                     return;
@@ -914,6 +947,31 @@ namespace Dsl.Setup
             }
 
             return true;
+        }
+
+        private void OpenSettings()
+        {
+            try
+            {
+                SettingsOpener.Open(SettingsProgram);
+                this.Log("opened the settings app");
+            }
+            catch (Exception e)
+            {
+                this.Log("could not open the settings app: " + e.Message);
+            }
+        }
+
+        private void OpenSettingsAtSignIn()
+        {
+            try
+            {
+                SettingsOpener.OpenAtSignIn(SettingsProgram, "DslSetupSettings");
+            }
+            catch (Exception e)
+            {
+                this.Log("could not have the settings app open after the restart: " + e.Message);
+            }
         }
 
         /// <summary>Opens a shell in Ubuntu, in a window of the user's terminal.</summary>

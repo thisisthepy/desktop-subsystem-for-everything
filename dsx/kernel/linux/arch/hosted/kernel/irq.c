@@ -20,6 +20,9 @@
 #include <asm/program.h>
 #include <asm/ptrace.h>
 #include <asm/refused.h>
+#include <asm/inside.h>
+#include <asm/shown.h>
+#include <asm/spent.h>
 #include <asm/stack.h>
 
 /*
@@ -76,6 +79,12 @@ static void hosted_irq_handle(unsigned long waiting, struct pt_regs *regs)
 	irq_enter();
 	before = set_irq_regs(regs);
 
+	/*
+	 * Whoever takes mappings of the kernel's away asks each processor whose thread may be in a compartment, and
+	 * takes the answer for one that remembers none of them.
+	 */
+	if ((waiting & HOSTED_IRQ_CALL) && hosted_is_inside())
+		hosted_shown_visit();
 	if (waiting & HOSTED_IRQ_STOP)
 		hosted_stop_this_cpu();
 	if (waiting & HOSTED_IRQ_TIMER)
@@ -122,6 +131,10 @@ static void hosted_irq_handle(unsigned long waiting, struct pt_regs *regs)
 		hosted_pieces_interrupt();
 	if (waiting & HOSTED_IRQ_GOES)
 		hosted_goes_interrupt();
+#ifdef CONFIG_HOSTED_TEST_SPENT
+	if (waiting & HOSTED_IRQ_TASKS)
+		hosted_tasks_interrupt();
+#endif
 
 	set_irq_regs(before);
 	irq_exit();

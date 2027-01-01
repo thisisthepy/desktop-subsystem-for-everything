@@ -428,10 +428,10 @@ fn x_fr38_what_belongs_with_a_piece_comes_by_itself_and_holds_up_nobody() {
 fn x_fr36_who_reads_what_is_on_its_way_waits_for_that_and_asks_no_more() {
     let both = both("joins");
     both.from.hold(8, false);
-    let went = Arc::new(Mutex::new(Vec::new()));
-    let told = Arc::clone(&went);
-    both.by
-        .on_stream(move |one| told.lock().unwrap().push(*one));
+    let (told, went) = std::sync::mpsc::channel();
+    both.by.on_stream(move |one| {
+        let _ = told.send(*one);
+    });
     assert_eq!(both.wait(5, &mut 0), Ok(1));
     let mut asked = 0;
     assert_eq!(both.ready(9, &mut asked), Ok(None));
@@ -443,7 +443,7 @@ fn x_fr36_who_reads_what_is_on_its_way_waits_for_that_and_asks_no_more() {
     assert!([3, 5, 8, 9, 10]
         .iter()
         .all(|&piece| both.from.times(piece) == 1));
-    let went = went.lock().unwrap();
+    // It is told of once it ended, which is after its last piece is there.
     let first = went.iter().find(|one| one.pieces == 4).unwrap();
     // The one that waited for piece 9 joined it, and the next one too unless piece 10 was there already.
     assert_eq!(first.waited, 1, "{first:?}");

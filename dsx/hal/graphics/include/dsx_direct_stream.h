@@ -33,6 +33,8 @@ struct DirectStream {
     // Writes up to `count` bytes. Returns how many it wrote, or a value below 1 on failure.
     int (*write)(void* user, const void* buffer, size_t count) = nullptr;
     void* user = nullptr;
+    // It is an app's, which uses its own pictures alone and shows none (dsx_app_pictures.h).
+    bool ofApp = false;
 };
 
 // Writes all of `size` bytes, as many writes as that takes. False once a write fails.

@@ -3,8 +3,12 @@
 
 #[path = "server/clips.linux.rs"]
 pub mod clips;
+#[path = "server/devices.linux.rs"]
+pub mod devices;
 #[path = "server/direct.linux.rs"]
 pub mod direct;
+#[path = "server/drawn.linux.rs"]
+mod drawn;
 #[path = "server/frames.linux.rs"]
 pub mod frames;
 #[path = "server/input.linux.rs"]
@@ -13,6 +17,8 @@ pub mod input;
 pub mod link;
 #[path = "server/memory.linux.rs"]
 pub mod memory;
+#[path = "server/mixed.linux.rs"]
+pub mod mixed;
 #[path = "server/pen.linux.rs"]
 pub mod pen;
 #[path = "server/pictures.linux.rs"]
@@ -21,6 +27,8 @@ pub mod pictures;
 pub mod text_input;
 #[path = "server/windows.linux.rs"]
 pub mod windows;
+#[path = "server/x11_over.linux.rs"]
+pub mod x11_over;
 #[path = "server/xdnd.linux.rs"]
 pub mod xdnd;
 #[path = "server/xwayland.linux.rs"]
@@ -28,13 +36,14 @@ pub mod xwayland;
 
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
-use std::os::unix::net::UnixStream;
+use std::os::fd::{FromRawFd, RawFd};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use dsl_windows_protocol::types::envelope::Body;
-use dsl_windows_protocol::types::{BufferFormats, Monitors};
+use dsx_guest_windows::types::envelope::Body;
+use dsx_guest_windows::types::{BufferFormats, Monitors};
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::allocator::{Format, Fourcc, Modifier};
 use smithay::backend::renderer::utils::on_commit_buffer_handler;
@@ -55,12 +64,13 @@ use smithay::reexports::wayland_server::{Client, Display, DisplayHandle, Resourc
 use smithay::utils::Transform;
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
-    get_parent, with_states, CompositorClientState, CompositorHandler, CompositorState,
+    add_blocker, add_pre_commit_hook, get_parent, with_states, BufferAssignment,
+    CompositorClientState, CompositorHandler, CompositorState, SurfaceAttributes,
 };
 use smithay::wayland::content_type::ContentTypeState;
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::dmabuf::{
-    DmabufFeedbackBuilder, DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier,
+    get_dmabuf, DmabufFeedbackBuilder, DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier,
 };
 use smithay::wayland::fractional_scale::{
     with_fractional_scale, FractionalScaleHandler, FractionalScaleManagerState,
@@ -77,7 +87,6 @@ use smithay::wayland::shell::xdg::dialog::XdgDialogState;
 use smithay::wayland::shell::xdg::XdgShellState;
 use smithay::wayland::shm::{ShmHandler, ShmState};
 use smithay::wayland::single_pixel_buffer::SinglePixelBufferState;
-use smithay::wayland::socket::ListeningSocketSource;
 use smithay::wayland::tablet_manager::TabletManagerState;
 use smithay::wayland::viewporter::ViewporterState;
 use smithay::wayland::xdg_activation::XdgActivationState;
@@ -89,13 +98,14 @@ use self::frames::{buffer_image, KeptSurfaces, SHM_FORMATS};
 use self::link::{Host, Key, Link, LinkEvent};
 use self::pictures::{Pictures, Screen};
 use self::windows::Window;
-use crate::clock::Clock;
+use crate::clock::{period_of, Clock};
+use crate::units::X11_FOLDER;
 
 /// A monitor of the host, as the apps see it.
 pub struct Screenful {
     pub output: Output,
     global: GlobalId,
-    pub about: dsl_windows_protocol::types::Monitor,
+    pub about: dsx_guest_windows::types::Monitor,
 }
 
 /// The globals that only have to live.
@@ -115,6 +125,7 @@ struct Globals {
     tablets: TabletManagerState,
     icons: XdgToplevelIconManager,
     text_input: GlobalId,
+    x11_over: GlobalId,
 }
 
 pub struct State {
@@ -127,6 +138,8 @@ pub struct State {
     /// Keeps the connection to it while there are apps.
     link: Link,
     linked: bool,
+    /// An app was there, so this program ends when none is.
+    has_served: bool,
     /// The host said how its monitors are, or has nobody to say it.
     answered: bool,
     /// How many apps are connected, and those that wait to be until the host answered: an app
@@ -135,6 +148,8 @@ pub struct State {
     apps_waiting: Vec<UnixStream>,
     /// It reads the apps' own memory, which it is lent with this.
     pub loans: Option<Key>,
+    /// The host's desktop shows buffers of the GPU, or did not say yet.
+    pub host_takes_gpu: bool,
     pub pictures: Option<Pictures>,
     pub kept: KeptSurfaces,
     /// The apps' GPU buffers, with the images they are.
@@ -149,6 +164,8 @@ pub struct State {
     /// The host puts the popups on the screen itself, and never says where a window is.
     pub host_places_popups: bool,
     pub apps: crate::apps::Apps,
+    /// The apps that the kernel was told the user sees no window of.
+    away: crate::away::Away,
 
     compositor: CompositorState,
     shm: ShmState,
@@ -168,10 +185,14 @@ pub struct State {
     pub pointer: PointerHandle<State>,
     pub touch: TouchHandle<State>,
     pub input: input::Input,
+    /// Where the maximize button is in the title bars the apps draw.
+    maximize: crate::maximize::Buttons,
     pub text: text_input::TextInputs,
     pub clips: clips::Clips,
     pub pen: pen::Pen,
     pub x11: xwayland::X11,
+    /// What apps of X11 draw with the GPU.
+    pub overs: x11_over::Overs,
 }
 
 /// What this program keeps of an app's connection.
@@ -188,108 +209,168 @@ impl ClientData for AppClient {
     }
 }
 
-/// The distribution this program runs in, as the host named it.
+/// The distribution this program runs in, by its id: the host knows the apps of its start menu by that.
+/// Its host name may be another's too. The guest's first program writes the file.
 fn distribution() -> String {
-    std::env::var("DSL_DISTRIBUTION").unwrap_or_default()
+    let id = std::fs::read_to_string("/run/dsl/id").unwrap_or_default();
+    id.trim().to_owned()
 }
 
-/// Runs until it is told to end.
-pub fn run() -> Result<(), Box<dyn Error>> {
+/// The Wayland display and the X display that apps connect to. systemd listens there for as long as the
+/// distribution runs, and hands over both sockets when an app connects.
+fn displays() -> Result<(UnixListener, UnixListener), Box<dyn Error>> {
+    let count = std::env::var("LISTEN_FDS").unwrap_or_default();
+    let count: RawFd = (count.parse()).map_err(|_| "systemd gave no display to serve")?;
+    let (mut wayland, mut x11) = (None, None);
+    // The first descriptor that systemd passes is 3.
+    for fd in 3..3 + count {
+        // SAFETY: a descriptor that systemd passed, which nothing else in this program has.
+        let socket = unsafe { UnixListener::from_raw_fd(fd) };
+        // The X server is given the one that is its own, and no program any other.
+        // SAFETY: a plain call on an open descriptor.
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        socket.set_nonblocking(true)?;
+        let place = socket.local_addr()?;
+        let is_x11 = (place.as_pathname()).is_some_and(|path| path.starts_with(X11_FOLDER));
+        *(if is_x11 { &mut x11 } else { &mut wayland }) = Some(socket);
+    }
+    let missing = "systemd gave only one of the two displays";
+    Ok((wayland.ok_or(missing)?, x11.ok_or(missing)?))
+}
+
+/// Turns away the apps that wait, whom nobody will serve. Otherwise systemd would start this program for
+/// them again and again.
+fn refuse(displays: [&UnixListener; 2]) {
+    for display in displays {
+        while display.accept().is_ok() {}
+    }
+}
+
+impl State {
+    /// What apps find, with a monitor of its own until the host says which there are.
+    fn new(
+        events: &EventLoop<'static, State>,
+        display: &Display<State>,
+        link: link::Link,
+    ) -> Result<State, Box<dyn Error>> {
+        let dh = display.handle();
+        let mut seats = SeatState::new();
+        let mut seat: Seat<State> = seats.new_wl_seat(&dh, "host");
+        // The host says which keys there are; until then they are a plain keyboard's.
+        let keyboard = seat.add_keyboard(XkbConfig::default(), 500, 30)?;
+        let pointer = seat.add_pointer();
+        let touch = seat.add_touch();
+
+        let globals = Globals {
+            activation: XdgActivationState::new::<State>(&dh),
+            dialogs: XdgDialogState::new::<State>(&dh),
+            decoration: XdgDecorationState::new::<State>(&dh),
+            viewporter: ViewporterState::new::<State>(&dh),
+            fractional_scale: FractionalScaleManagerState::new::<State>(&dh),
+            single_pixel: SinglePixelBufferState::new::<State>(&dh),
+            content_type: ContentTypeState::new::<State>(&dh),
+            presentation: PresentationState::new::<State>(&dh, libc::CLOCK_MONOTONIC as u32),
+            relative_pointer: RelativePointerManagerState::new::<State>(&dh),
+            pointer_constraints: PointerConstraintsState::new::<State>(&dh),
+            cursor_shape: CursorShapeManagerState::new::<State>(&dh),
+            tablets: TabletManagerState::new::<State>(&dh),
+            icons: XdgToplevelIconManager::new::<State>(&dh),
+            text_input: text_input::global(&dh),
+            x11_over: x11_over::global(&dh),
+        };
+        let mut state = State {
+            handle: events.handle(),
+            signal: events.get_signal(),
+            display: dh.clone(),
+            host: None,
+            link,
+            linked: false,
+            has_served: false,
+            answered: false,
+            apps_connected: Arc::default(),
+            apps_waiting: Vec::new(),
+            loans: None,
+            host_takes_gpu: true,
+            pictures: None,
+            kept: HashMap::new(),
+            buffers: HashMap::new(),
+            clock: Clock::new(Instant::now()),
+            ticking: false,
+            refreshes: 0,
+            windows: BTreeMap::new(),
+            next_window: 1,
+            monitors: Vec::new(),
+            host_places_popups: false,
+            apps: crate::apps::Apps::of_this_system(),
+            away: crate::away::Away::default(),
+            maximize: crate::maximize::Buttons::kept(),
+            compositor: CompositorState::new_v6::<State>(&dh),
+            shm: ShmState::new::<State>(&dh, SHM_FORMATS),
+            dmabuf: DmabufState::new(),
+            dmabuf_global: None,
+            _outputs: OutputManagerState::new_with_xdg_output::<State>(&dh),
+            xdg_shell: XdgShellState::new::<State>(&dh),
+            kde_decoration: KdeDecorationState::new::<State>(&dh, KdeDefault::Server),
+            data_device: DataDeviceState::new::<State>(&dh),
+            primary: PrimarySelectionState::new::<State>(&dh),
+            xwayland_shell: XWaylandShellState::new::<State>(&dh),
+            globals,
+            seats,
+            seat,
+            keyboard,
+            pointer,
+            touch,
+            input: input::Input::default(),
+            text: text_input::TextInputs::default(),
+            clips: clips::Clips::default(),
+            pen: pen::Pen::default(),
+            x11: xwayland::X11::default(),
+            overs: x11_over::Overs::default(),
+        };
+        state.set_layout(crate::keymap::plain_layout());
+        // An app that starts before the host said what monitors it has finds one all the same.
+        state.set_monitors(Monitors {
+            host_places_popups: false,
+            monitors: vec![dsx_guest_windows::types::Monitor {
+                name: "host".to_owned(),
+                area: Some(windows::rect(0, 0, 1920, 1080)),
+                work_area: Some(windows::rect(0, 0, 1920, 1080)),
+                scale_120: 120,
+                refresh_mhz: 60_000,
+                main: true,
+            }],
+        });
+        Ok(state)
+    }
+}
+
+/// Runs as the user `uid` until the last app has gone. systemd has the displays then, and starts this
+/// program again for the next app, also for one that connected meanwhile.
+pub fn run(uid: u32) -> Result<(), Box<dyn Error>> {
+    let (wayland, x11) = displays()?;
+    let ready = devices::hold().and_then(|()| devices::become_user(uid));
+    ready.inspect_err(|_| refuse([&wayland, &x11]))?;
     let mut events: EventLoop<'static, State> = EventLoop::try_new()?;
     let handle = events.handle();
     let display: Display<State> = Display::new()?;
-    let dh = display.handle();
-
-    let mut seats = SeatState::new();
-    let mut seat: Seat<State> = seats.new_wl_seat(&dh, "host");
-    // The host says which keys there are; until then they are a plain keyboard's.
-    let keyboard = seat.add_keyboard(XkbConfig::default(), 500, 30)?;
-    let pointer = seat.add_pointer();
-    let touch = seat.add_touch();
-
-    let socket = ListeningSocketSource::with_name(
-        &std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "wayland-0".to_owned()),
-    )?;
-    let globals = Globals {
-        activation: XdgActivationState::new::<State>(&dh),
-        dialogs: XdgDialogState::new::<State>(&dh),
-        decoration: XdgDecorationState::new::<State>(&dh),
-        viewporter: ViewporterState::new::<State>(&dh),
-        fractional_scale: FractionalScaleManagerState::new::<State>(&dh),
-        single_pixel: SinglePixelBufferState::new::<State>(&dh),
-        content_type: ContentTypeState::new::<State>(&dh),
-        presentation: PresentationState::new::<State>(&dh, libc::CLOCK_MONOTONIC as u32),
-        relative_pointer: RelativePointerManagerState::new::<State>(&dh),
-        pointer_constraints: PointerConstraintsState::new::<State>(&dh),
-        cursor_shape: CursorShapeManagerState::new::<State>(&dh),
-        tablets: TabletManagerState::new::<State>(&dh),
-        icons: XdgToplevelIconManager::new::<State>(&dh),
-        text_input: text_input::global(&dh),
-    };
     let (sender, receiver) = channel::channel();
     let link = link::start(distribution(), sender)?;
-    let mut state = State {
-        handle: handle.clone(),
-        signal: events.get_signal(),
-        display: dh.clone(),
-        host: None,
-        link,
-        linked: false,
-        answered: false,
-        apps_connected: Arc::default(),
-        apps_waiting: Vec::new(),
-        loans: None,
-        pictures: None,
-        kept: HashMap::new(),
-        buffers: HashMap::new(),
-        clock: Clock::new(Instant::now()),
-        ticking: false,
-        refreshes: 0,
-        windows: BTreeMap::new(),
-        next_window: 1,
-        monitors: Vec::new(),
-        host_places_popups: false,
-        apps: crate::apps::Apps::of_this_system(),
-        compositor: CompositorState::new_v6::<State>(&dh),
-        shm: ShmState::new::<State>(&dh, SHM_FORMATS),
-        dmabuf: DmabufState::new(),
-        dmabuf_global: None,
-        _outputs: OutputManagerState::new_with_xdg_output::<State>(&dh),
-        xdg_shell: XdgShellState::new::<State>(&dh),
-        kde_decoration: KdeDecorationState::new::<State>(&dh, KdeDefault::Server),
-        data_device: DataDeviceState::new::<State>(&dh),
-        primary: PrimarySelectionState::new::<State>(&dh),
-        xwayland_shell: XWaylandShellState::new::<State>(&dh),
-        globals,
-        seats,
-        seat,
-        keyboard,
-        pointer,
-        touch,
-        input: input::Input::default(),
-        text: text_input::TextInputs::default(),
-        clips: clips::Clips::default(),
-        pen: pen::Pen::default(),
-        x11: xwayland::X11::default(),
-    };
-    state.set_layout(crate::keymap::plain_layout());
-    // An app that starts before the host said what monitors it has finds one all the same.
-    state.set_monitors(Monitors {
-        host_places_popups: false,
-        monitors: vec![dsl_windows_protocol::types::Monitor {
-            name: "host".to_owned(),
-            area: Some(windows::rect(0, 0, 1920, 1080)),
-            work_area: Some(windows::rect(0, 0, 1920, 1080)),
-            scale_120: 120,
-            refresh_mhz: 60_000,
-            main: true,
-        }],
-    });
+    let mut state = State::new(&events, &display, link)?;
 
-    handle.insert_source(socket, |stream, _, state| {
-        state.apps_waiting.push(stream);
-        state.let_apps_in();
-    })?;
+    handle.insert_source(
+        Generic::new(
+            wayland,
+            Interest::READ,
+            smithay::reexports::calloop::Mode::Level,
+        ),
+        |_, socket, state| {
+            while let Ok((stream, _)) = socket.accept() {
+                state.apps_waiting.push(stream);
+            }
+            state.let_apps_in();
+            Ok(PostAction::Continue)
+        },
+    )?;
     handle.insert_source(
         Generic::new(
             display,
@@ -307,7 +388,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             state.link_event(event);
         }
     })?;
-    state.listen_for_x11();
+    state.listen_for_x11(x11);
     systemd_ready();
 
     events.run(None, &mut state, |state| {
@@ -315,6 +396,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         state.follow_apps();
         if let Err(error) = state.display.flush_clients() {
             eprintln!("dsl-compositor: {error}");
+        }
+        // Here every app that connected this time is counted.
+        if state.has_served && !state.linked {
+            state.signal.stop();
         }
     })?;
     Ok(())
@@ -375,9 +460,9 @@ impl State {
             || self.x11.is_used();
         if wanted != self.linked {
             self.linked = wanted;
-            // The next app finds the monitors as they are then.
             self.answered = false;
             self.link.want(wanted);
+            self.has_served |= wanted;
         }
     }
 
@@ -387,10 +472,6 @@ impl State {
             self.answered = true;
             self.let_apps_in();
         }
-    }
-
-    pub fn stop(&self) {
-        self.signal.stop();
     }
 
     fn link_event(&mut self, event: LinkEvent) {
@@ -404,6 +485,7 @@ impl State {
                 for window in self.windows.values_mut() {
                     window.host_restarted();
                 }
+                self.tell_away();
                 self.open_graphics();
                 for id in self.windows.keys().copied().collect::<Vec<_>>() {
                     self.announce(id);
@@ -434,8 +516,11 @@ impl State {
             Body::ImeCommit(commit) => self.ime_commit(commit),
             Body::ImeDeleteSurrounding(deletion) => self.ime_delete(deletion),
             Body::DisplayVsync(vsync) => {
-                self.clock
-                    .told(Instant::now(), vsync.since_vblank_ns, vsync.period_ns)
+                let rates = self.monitors.iter().map(|one| one.about.refresh_mhz);
+                let screens: Vec<Duration> =
+                    rates.filter(|rate| *rate > 0).map(period_of).collect();
+                let (since, period) = (vsync.since_vblank_ns, vsync.period_ns);
+                self.clock.told(Instant::now(), since, period, &screens)
             }
             Body::Monitors(monitors) => {
                 self.set_monitors(monitors);
@@ -480,6 +565,10 @@ impl State {
                 })
             })
             .collect();
+        let takes_gpu = !formats.is_empty();
+        if std::mem::replace(&mut self.host_takes_gpu, takes_gpu) != takes_gpu {
+            self.open_graphics();
+        }
         let Some(mut pictures) = self.pictures.take() else {
             return;
         };
@@ -589,6 +678,10 @@ impl State {
         if let Some((image, _)) = self.buffers.remove(&buffer.id()) {
             if let Some(pictures) = self.pictures.as_mut() {
                 pictures.close(image);
+                // The last one's end ends the renderer, so it does not wait for a next frame.
+                if let Err(error) = pictures.close_unused() {
+                    eprintln!("dsl-compositor: an app's buffer is not let go of: {error}");
+                }
             }
         }
     }
@@ -607,6 +700,33 @@ impl CompositorHandler for State {
             .get_data::<XWaylandClientData>()
             .expect("every connection is an app's or the X server's")
             .compositor_state
+    }
+
+    /// A buffer that the GPU still draws in is the surface's once the GPU is done, which the buffer
+    /// itself says: the app's driver put the fence of its work into it.
+    fn new_surface(&mut self, surface: &WlSurface) {
+        add_pre_commit_hook::<State, _>(surface, |state, _, surface| {
+            let buffer = with_states(surface, |states| {
+                let mut attributes = states.cached_state.get::<SurfaceAttributes>();
+                match &attributes.pending().buffer {
+                    Some(BufferAssignment::NewBuffer(buffer)) => get_dmabuf(buffer).cloned().ok(),
+                    _ => None,
+                }
+            });
+            let waits = buffer.and_then(|buffer| buffer.generate_blocker(Interest::READ).ok());
+            let (Some((blocker, ready)), Some(client)) = (waits, surface.client()) else {
+                return;
+            };
+            let waited = state.handle.insert_source(ready, move |_, _, state| {
+                let display = state.display.clone();
+                let client = state.client_compositor_state(&client);
+                client.blocker_cleared(state, &display);
+                Ok(())
+            });
+            if waited.is_ok() {
+                add_blocker(surface, blocker);
+            }
+        });
     }
 
     fn commit(&mut self, surface: &WlSurface) {
@@ -715,3 +835,7 @@ smithay::delegate_cursor_shape!(State);
 smithay::delegate_data_device!(State);
 smithay::delegate_primary_selection!(State);
 smithay::delegate_xwayland_shell!(State);
+
+#[cfg(test)]
+#[path = "server/tests.linux.rs"]
+mod tests;

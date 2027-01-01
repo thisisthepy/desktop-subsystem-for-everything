@@ -32,12 +32,22 @@ void hosted_entry_gone(void);
  * program's process hears of that without the host. False when the host is to be told as of any change.
  */
 bool hosted_space_not_written(struct mm_struct *mm, unsigned long start, unsigned long end);
+/*
+ * Has the program's process give back the pages of its own that `tlb` is about to free, once the host was told
+ * that they are gone from where they were. Those that the host has more to do with stay for it, as each is freed
+ * (mm/own.c).
+ */
+void hosted_pages_leave(struct mmu_gather *tlb);
 
 #define pte_needs_flush(was, is)			hosted_entry_changed(was, is)
 
 #else
 
 static inline void hosted_entry_gone(void)
+{
+}
+
+static inline void hosted_pages_leave(struct mmu_gather *tlb)
 {
 }
 
@@ -65,7 +75,7 @@ static inline void tlb_flush(struct mmu_gather *tlb)
 {
 	/* Nobody but an architecture's own code asks for need_flush_all, and this one does not. */
 	if (tlb->fullmm) {
-		hosted_gather_flush_all(tlb->mm);
+		hosted_gather_flush_all(tlb);
 		return;
 	}
 	if (!tlb->end)
@@ -78,7 +88,14 @@ static inline void tlb_flush(struct mmu_gather *tlb)
 		return;
 	}
 	hosted_walks_gone(tlb->mm, tlb->start, tlb->end);
-	hosted_gather_flush(tlb->mm, tlb->start, tlb->end);
+	/*
+	 * Tables that are empty go, and what was in them was told of with the mapping that it was of. No processor of a
+	 * program's reads these tables, so there is nothing to say. The range is that of whole tables besides, and may
+	 * begin before what the call names.
+	 */
+	if (tlb->freed_tables && !tlb->cleared_ptes && !hosted_gathers(tlb->mm))
+		return;
+	hosted_gather_flush(tlb, tlb->start, tlb->end);
 	if (tlb->active && tlb->active->nr)
 		hosted_pages_go();
 }

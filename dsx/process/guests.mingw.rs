@@ -9,7 +9,7 @@ use crate::kernel_place::Place;
 use crate::named::{Program, Running};
 use crate::start::KERNEL;
 use dsx_base::heap;
-use dsx_kernel::spaces::{KernelMaps, KernelPlace};
+use dsx_kernel::spaces::{KernelMaps, KernelPlace, Ring};
 use dsx_memory::file::Held;
 use dsx_memory::Pool;
 use std::path::{Path, PathBuf};
@@ -26,7 +26,7 @@ pub struct ThisHost {
     /// Where the kernel's memory is, when its code runs in the processes' compartments too.
     kernel: Place,
     /// What the kernel's processors sleep on ([`dsx_kernel::spaces::Spaces::kernel_rings`]).
-    rings: OnceLock<Vec<usize>>,
+    rings: OnceLock<Vec<Ring>>,
     /// Whether the processes may be another child's once their program ended.
     empties: AtomicBool,
 }
@@ -43,10 +43,15 @@ impl ThisHost {
         Ok(told)
     }
 
-    fn rings(&self) -> &[usize] {
+    fn rings(&self) -> &[Ring] {
         self.rings.get().map_or(&[], Vec::as_slice)
     }
 }
+
+/// The variable of the kernel's process that has the kernel branch as on another processor, by the numbers of
+/// `dsx_syscall::defences::Branches`: a test has the code of all of them run on one computer.
+#[cfg(target_arch = "x86_64")]
+const BRANCHES: &str = "DSX_BRANCHES";
 
 impl Host for ThisHost {
     type Process = Guest;
@@ -61,8 +66,8 @@ impl Host for ThisHost {
         _begins: Begins,
         program: Option<&Program>,
     ) -> std::io::Result<Guest> {
-        let start = |file: &Path, above: Option<&Above>| {
-            Waiting::start(
+        let start = |file: &Path, above: Option<&Above>, app: Option<&Program>| {
+            let waiting = Waiting::start(
                 above,
                 file,
                 pool,
@@ -71,18 +76,22 @@ impl Host for ThisHost {
                 self.rings(),
                 false,
             )?
-            .empties(self.empties.load(Ordering::Relaxed))
+            .empties(self.empties.load(Ordering::Relaxed));
+            match app {
+                Some(app) => waiting.of_app(app),
+                None => waiting,
+            }
             .begin(queue_at, queue_pages)
         };
         // Without the process it is to be a child of it would be shown apart from the others. It
         // is for the caller to say whether there may be another.
         if let Some((program, above)) = program.and_then(|it| Some((it, it.above.as_ref()?))) {
-            return Ok(start(&program.file, Some(above))?.counted(&self.ends));
+            return Ok(start(&program.file, Some(above), Some(program))?.counted(&self.ends));
         }
         let own = program.and_then(|program| {
             // It may have been taken away since it was named, or be kept from starting by the
             // host's own rules. The process is as good without it.
-            start(&program.file, None)
+            start(&program.file, None, Some(program))
                 .inspect_err(|why| {
                     eprintln!(
                         "a guest process runs from the program of every other, as {} did not \
@@ -94,13 +103,28 @@ impl Host for ThisHost {
         });
         let guest = match own {
             Some(guest) => guest,
-            None => start(&self.program, None)?,
+            None => start(&self.program, None, None)?,
         };
         Ok(guest.counted(&self.ends))
     }
 
     /// On x86-64 and on ARM64 (`HOSTED_INSIDE` in the kernel's Kconfig).
     const RUNS_KERNEL: bool = true;
+
+    /// An ARM64 processor's branches are the same in every image: what it needs is on the way into the kernel.
+    fn branches(&self) -> u32 {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let own = dsx_syscall::compartment::defences().branches;
+            let used = own.or_asked(std::env::var(BRANCHES).ok().as_deref());
+            if used != own {
+                eprintln!("the kernel branches as on another processor: {used:?}");
+            }
+            used as u32
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        0
+    }
 
     fn piece_there(pool: &Pool, piece: u64) -> u16 {
         // What is given as a whole to be read alone is none of what the kernel's code writes.
@@ -121,7 +145,7 @@ impl Host for ThisHost {
         inside
     }
 
-    fn kernel_rings(&self, rings: &[usize]) -> bool {
+    fn kernel_rings(&self, rings: &[Ring]) -> bool {
         self.kernel.is_inside() && self.rings.set(rings.to_vec()).is_ok()
     }
 
@@ -147,7 +171,7 @@ impl Host for ThisHost {
         let program = running.as_ref().map(|running| &running.program);
         let file = program.map_or(self.program.as_path(), |it| &it.file);
         let above = program.and_then(|it| it.above.as_deref());
-        let waiting = Waiting::start(
+        let mut waiting = Waiting::start(
             above,
             file,
             pool,
@@ -157,6 +181,9 @@ impl Host for ThisHost {
             true,
         )?
         .empties(self.empties.load(Ordering::Relaxed));
+        if let Some(program) = program {
+            waiting = waiting.of_app(program);
+        }
         // Also one that nobody takes runs from the program until it ended.
         waiting.keep(Box::new(running));
         let ends = self.ends.clone();
@@ -165,8 +192,8 @@ impl Host for ThisHost {
         }))
     }
 
-    fn processes_empty(&self) {
-        self.empties.store(true, Ordering::Relaxed);
+    fn processes_empty(&self, ready: bool) {
+        self.empties.store(ready, Ordering::Relaxed);
     }
 
     fn leaving(&self) -> bool {

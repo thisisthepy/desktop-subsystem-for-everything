@@ -35,6 +35,9 @@ pub struct PopupPlace {
     /// What the desktop may do to keep it on the monitor, as `xdg_positioner` numbers it: 1 and 2
     /// slide it across and down, 4 and 8 turn it to the other side.
     pub adjust: u32,
+    /// The part of the popup's picture that is placed, in its pixels, where the app draws a shadow
+    /// around it; `None` for all of it.
+    pub body: Option<Bounds>,
 }
 
 impl PopupPlace {
@@ -51,6 +54,7 @@ impl PopupPlace {
             gravity: PopupSide::BottomRight,
             offset: (0, 0),
             adjust: 0,
+            body: None,
         }
     }
 }
@@ -66,11 +70,21 @@ pub struct PlacedPopup {
     pub gravity: PopupSide,
     pub offset: (i32, i32),
     pub adjust: u32,
+    /// Left, top, width and height of what is placed in the popup's own surface, where that has a
+    /// shadow around it.
+    pub body: Option<(i32, i32, i32, i32)>,
 }
 
 /// `pixels` at a scale in 120ths, in the desktop's units.
 fn units_of(pixels: i32, scale: u32) -> i32 {
     (f64::from(pixels) * 120.0 / f64::from(scale.max(1))).round() as i32
+}
+
+/// A popup's `body` in its picture, in the desktop's units: left, top, width and height.
+pub fn body_units(body: Bounds, scale: u32) -> (i32, i32, i32, i32) {
+    let [left, top, right, bottom] =
+        [body.left, body.top, body.right, body.bottom].map(|at| units_of(at, scale));
+    (left, top, (right - left).max(1), (bottom - top).max(1))
 }
 
 /// Asks for a popup of `size` units as `place` says, over a parent at `scale` (in 120ths) whose
@@ -106,7 +120,10 @@ pub fn placed_popup(
         Bottom | BottomLeft | BottomRight => part[3] - bottom,
         _ => (part[1] + part[3] - top - bottom) / 2,
     };
+    let body = place.body.map(|body| body_units(body, scale));
+    let size = body.map_or(size, |(_, _, width, height)| (width, height));
     PlacedPopup {
+        body,
         size: (size.0.max(1), size.1.max(1)),
         beside: (left, top + band, right - left, bottom - top),
         anchor: place.anchor,
@@ -136,6 +153,7 @@ mod tests {
             gravity: PopupSide::BottomRight,
             offset: (0, 3),
             adjust: 9,
+            body: None,
         };
         // At 150%, under a title bar 32 units high.
         let placed = placed_popup(&place, (200, 300), (800, 600), 32, 180);
@@ -148,6 +166,24 @@ mod tests {
         // It slides across and turns up or down.
         assert_eq!(placed.adjust, 1 | 8);
         assert_eq!(placed.size, (200, 300));
+    }
+
+    #[test]
+    fn lfr4_a_desktop_places_the_menu_and_not_the_shadow_around_it() {
+        let place = PopupPlace {
+            body: Some(Bounds {
+                left: 30,
+                top: 24,
+                right: 330,
+                bottom: 474,
+            }),
+            ..PopupPlace::at((300, 150))
+        };
+        // At 150%, of a picture of 360 by 516 pixels.
+        let placed = placed_popup(&place, (240, 344), (800, 600), 0, 180);
+        assert_eq!(placed.size, (200, 300));
+        assert_eq!(placed.body, Some((20, 16, 200, 300)));
+        assert_eq!(placed.offset, (0, 0));
     }
 
     #[test]

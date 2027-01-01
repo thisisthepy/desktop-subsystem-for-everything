@@ -10,7 +10,7 @@ mod host;
 
 pub use host::give_back;
 #[cfg(windows)]
-pub use host::{wipe, Whose};
+pub use host::{clear_ahead, wipe, Whose};
 
 #[cfg(test)]
 mod tests {
@@ -79,6 +79,21 @@ mod tests {
             // SAFETY: a word of a stack that was used that deep, which stays readable.
             .filter(|&at| unsafe { (at as *const u64).read_volatile() } == mark)
             .count()
+    }
+
+    /// What a function has not written yet of its own place on the stack is what a call before it left there.
+    #[cfg(windows)]
+    #[test]
+    fn x_fr23_the_next_functions_find_nothing_of_the_calls_that_are_over() {
+        let mark = 0x7_1C3A_55E3;
+        let thread = std::thread::Builder::new().stack_size(1 << 20);
+        let looks = thread.spawn(move || {
+            let low = marked(mark, 12);
+            assert!(marks(mark, low, low + (6 << 10)) > 500);
+            clear_ahead();
+            assert_eq!(marks(mark, low, low + (6 << 10)), 0);
+        });
+        looks.unwrap().join().unwrap();
     }
 
     #[cfg(windows)]

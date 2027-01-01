@@ -9,6 +9,15 @@ use crate::priority::Speed;
 
 pub use crate::exit_code as code;
 
+/// How far a guest that nobody looks at has come to rest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Quiet {
+    /// It goes on with something, and is said to rest once that is over.
+    Soon,
+    /// It is done with what it did.
+    Rests,
+}
+
 /// One order, and the line that says it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Order {
@@ -16,8 +25,9 @@ pub enum Order {
     Rest,
     GoOn,
     /// No process of the guest holds a page of a file that it only reads, until it touches it
-    /// again, and the kernel's process gives back what it does not use.
-    LetGo,
+    /// again, and the kernel's process gives back what it does not use. Once the guest rests, what its
+    /// processes have of their own is put away too ([`Quiet`]).
+    LetGo(Quiet),
     /// The guest works this fast from now on.
     Work(Speed),
     /// The user opened the app whose processes go by this name, or without one a program that runs
@@ -36,7 +46,8 @@ impl Order {
         match self {
             Order::Rest => "rest\n".to_owned(),
             Order::GoOn => "go on\n".to_owned(),
-            Order::LetGo => "let go\n".to_owned(),
+            Order::LetGo(Quiet::Soon) => "let go before resting\n".to_owned(),
+            Order::LetGo(Quiet::Rests) => "let go\n".to_owned(),
             Order::Work(speed) => format!("work {}\n", speed.name()),
             Order::Opens(None) => "opens\n".to_owned(),
             Order::Opens(Some(name)) => format!("opens {name}\n"),
@@ -50,7 +61,8 @@ impl Order {
         match line.trim_end_matches(['\r', '\n']) {
             "rest" => Some(Order::Rest),
             "go on" => Some(Order::GoOn),
-            "let go" => Some(Order::LetGo),
+            "let go before resting" => Some(Order::LetGo(Quiet::Soon)),
+            "let go" => Some(Order::LetGo(Quiet::Rests)),
             "power off" => Some(Order::PowerOff),
             "end" => Some(Order::End),
             "opens" => Some(Order::Opens(None)),
@@ -114,9 +126,16 @@ impl KernelOrders {
     }
 
     /// Has no process of the guest hold a page of a file it only reads, until it touches it again,
-    /// and the kernel's process give back what it does not use.
+    /// and the kernel's process give back what it does not use: the guest rests, so what its processes have
+    /// of their own is put away too.
     pub fn let_go(&self) -> Result<(), String> {
-        self.give(Order::LetGo)
+        self.give(Order::LetGo(Quiet::Rests))
+    }
+
+    /// As [`KernelOrders::let_go`], for a guest that still goes on with something and is said to rest once
+    /// that is over: its processes keep what they have of their own until then.
+    pub fn let_go_before_resting(&self) -> Result<(), String> {
+        self.give(Order::LetGo(Quiet::Soon))
     }
 
     /// The user opened `app`: the kernel's process makes the app's process while the guest hears of
@@ -126,6 +145,12 @@ impl KernelOrders {
             return Err("that is no name of an app's".to_owned());
         }
         self.give(Order::Opens(Some(app.to_owned())))
+    }
+
+    /// The user opened an app in a guest whose processes go by no name: as [`KernelOrders::opens`], for the
+    /// program that every process of the guest runs from.
+    pub fn opens_one(&self) -> Result<(), String> {
+        self.give(Order::Opens(None))
     }
 
     /// Has the guest work at `speed`, by the priority the host gives its processes.
@@ -160,9 +185,11 @@ mod tests {
         orders.begin(input.clone());
         orders.freeze().unwrap();
         orders.clone().thaw().unwrap();
+        orders.let_go_before_resting().unwrap();
         orders.let_go().unwrap();
         orders.work(Speed::Frugal).unwrap();
         orders.opens("com.example.app").unwrap();
+        orders.opens_one().unwrap();
         assert!(
             orders.opens("app\nend").is_err(),
             "that would be two orders"
@@ -174,9 +201,11 @@ mod tests {
             [
                 Some(Order::Rest),
                 Some(Order::GoOn),
-                Some(Order::LetGo),
+                Some(Order::LetGo(Quiet::Soon)),
+                Some(Order::LetGo(Quiet::Rests)),
                 Some(Order::Work(Speed::Frugal)),
-                Some(Order::Opens(Some("com.example.app".to_owned())))
+                Some(Order::Opens(Some("com.example.app".to_owned()))),
+                Some(Order::Opens(None))
             ]
         );
         assert!(orders.end());
@@ -207,7 +236,8 @@ mod tests {
         for order in [
             Order::Rest,
             Order::GoOn,
-            Order::LetGo,
+            Order::LetGo(Quiet::Soon),
+            Order::LetGo(Quiet::Rests),
             Order::Work(Speed::Full),
             Order::Work(Speed::Usual),
             Order::Work(Speed::Frugal),

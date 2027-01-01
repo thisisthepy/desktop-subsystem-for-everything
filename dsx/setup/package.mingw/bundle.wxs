@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  setup.exe of a subsystem whose package is package.wxs, behind the setup screens every subsystem has
+  (setup-ui\ here, and window.mingw\).
+
+  Build variables (-d): Version, Name, UpgradeCode (the bundle's own, not the package's), Icon, MsiPath,
+  SetupUiDir (the built setup-ui\ program), Arch (the platform of the package it carries) and
+  NativeMachine (the number Windows has for a computer of that kind, and not for one that emulates it).
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+    <Bundle Name="$(Name)"
+            Manufacturer="ThisIsThePy"
+            Version="$(Version)"
+            UpgradeCode="$(UpgradeCode)"
+            IconSourceFile="$(Icon)"
+            Condition="NativeMachine = $(NativeMachine)">
+        <BootstrapperApplication SourceFile="$(SetupUiDir)\SubsystemSetup.exe">
+            <Payload SourceFile="$(SetupUiDir)\SubsystemSetup.exe.config" />
+            <Payload SourceFile="$(SetupUiDir)\mbanative.dll" />
+            <Payload SourceFile="$(SetupUiDir)\WixToolset.BootstrapperApplicationApi.dll" />
+        </BootstrapperApplication>
+
+        <Variable Name="PackageArchitecture" Type="string" Value="$(Arch)" />
+
+        <Chain>
+            <MsiPackage Id="SubsystemPackage" SourceFile="$(MsiPath)" Visible="no" />
+        </Chain>
+    </Bundle>
+</Wix>

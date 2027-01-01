@@ -31,8 +31,12 @@
 //! a child that ends is the next one's instead, once nothing of the first is left in it: from the child
 //! on whose process would have been followed by a made one, and in the place of that one, so there are
 //! never two. The kernel says of a child whether it ended by itself and as whom ([`Ahead::keeps`]). One
-//! that is made comes back only behind a child whose process cannot be kept. All that ends a guess ends
-//! this one too.
+//! is made behind a child whose process cannot be kept, such as one that answered for names. After
+//! [`LOST`] of those in a row it is made as the next child begins, as without this, until a child ends
+//! whose process could have been kept. All that ends a guess ends this one too.
+//!
+//! This is what a kernel does that is told nothing else. A maker with a process that did not empty itself
+//! is given no more of them in the same run.
 
 use crate::named::{Named, Running};
 use dsx_kernel::waits::{noted, Wait};
@@ -47,6 +51,10 @@ const STARTS: u32 = 2;
 /// As [`STARTS`], for one whose guesses nobody took.
 const MOST_STARTS: u32 = 16;
 
+/// How many children in a row leave no process for the next one, until one is made as a child begins.
+/// To begin with the end of the child, as behind the first of them, is late by all that the child ran.
+const LOST: u32 = 2;
+
 /// The maker of a process that takes a new program: no space has this number.
 const NOBODY: u64 = 0;
 
@@ -54,25 +62,27 @@ const NOBODY: u64 = 0;
 pub const VARIABLE: &str = "DSX_PROCESS_AHEAD";
 
 /// What is made ahead.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Mode {
     /// Nothing: each host process is made as the guest's first thread asks for it.
     Off,
     /// What the kernel begins, and no guess.
     Begun,
+    /// And the next child's as the last one begins.
     All,
     /// As [`Mode::All`], with the process of the child that just ended as the next one's.
+    #[default]
     TakenOver,
 }
 
 impl Mode {
-    /// What [`VARIABLE`] says: `off`, `begun`, `take-over`, or anything else for all that is made.
+    /// What [`VARIABLE`] says: `off`, `begun`, `made`, or anything else for what is done without it.
     pub fn of(said: Option<&str>) -> Self {
         match said {
             Some("off") => Mode::Off,
             Some("begun") => Mode::Begun,
-            Some("take-over") => Mode::TakenOver,
-            _ => Mode::All,
+            Some("made") => Mode::All,
+            _ => Mode::default(),
         }
     }
 
@@ -137,6 +147,10 @@ struct Run {
     taken: bool,
     /// The program waited for something with no child since it started the last one.
     waited: bool,
+    /// How many of the last ones in a row left no process that could be the next one's.
+    lost: u32,
+    /// The process of one of them did not empty itself: no other is asked to.
+    full: bool,
 }
 
 impl Run {
@@ -154,6 +168,8 @@ impl Default for Run {
             needed: STARTS,
             taken: false,
             waited: false,
+            lost: 0,
+            full: false,
         }
     }
 }
@@ -161,6 +177,8 @@ impl Default for Run {
 struct Known {
     maker: u64,
     name: Option<String>,
+    /// Its process could be the next child's.
+    leaves: bool,
 }
 
 /// How many host processes were made ahead.
@@ -198,15 +216,30 @@ impl<W> State<W> {
     /// The name of the child in `space`, if a process for the next one like it is to be there now that it
     /// ends, and none is.
     fn wants_next(&self, space: u64) -> Option<(u64, Option<String>)> {
-        let Known { maker, name } = self.known.get(&space)?;
-        let run = self.runs.get(maker)?;
+        let Known { maker, name, .. } = self.known.get(&space)?;
         let next = For::Next(*maker);
-        let wanted = !self.low
-            && run.follows()
-            && !run.waited
-            && self.is_own(*maker, name.as_deref())
-            && !self.ones.iter().any(|one| one.whom == next);
+        let wanted =
+            self.is_of_run(space) && !self.low && !self.ones.iter().any(|one| one.whom == next);
         wanted.then(|| (*maker, name.clone()))
+    }
+
+    /// Whether the child in `space` is one of those that its maker starts one after another.
+    fn is_of_run(&self, space: u64) -> bool {
+        let Some(Known { maker, name, .. }) = self.known.get(&space) else {
+            return false;
+        };
+        (self.runs.get(maker)).is_some_and(|run| run.follows() && !run.waited)
+            && self.is_own(*maker, name.as_deref())
+    }
+
+    /// The maker of the child that has the process for `whom`, or is to have it.
+    fn run_of(&mut self, whom: For) -> Option<&mut Run> {
+        let maker = match whom {
+            For::Next(maker) => maker,
+            For::Space(space) => self.known.get(&space)?.maker,
+            For::Opened => return None,
+        };
+        self.runs.get_mut(&maker)
     }
 
     fn add(&mut self, one: One<W>) -> u64 {
@@ -341,6 +374,7 @@ impl<W: Send + 'static> Ahead<W> {
             Known {
                 maker,
                 name: name.map(str::to_owned),
+                leaves: false,
             },
         );
         let fits = (state.ones.iter_mut()).find(|one| {
@@ -381,7 +415,11 @@ impl<W: Send + 'static> Ahead<W> {
             // One may be there once this child ends.
             expects = self.mode == Mode::TakenOver && run.follows();
             let follows = run.ended && run.follows();
-            let wanted = follows && answered && self.mode == Mode::All && !state.low;
+            let makes = match self.mode {
+                Mode::TakenOver => run.lost >= LOST,
+                mode => mode == Mode::All,
+            };
+            let wanted = follows && answered && makes && !state.low;
             if wanted && !state.ones.iter().any(|one| one.whom == next) {
                 begun.push(state.add(one(next)));
             }
@@ -512,10 +550,11 @@ impl<W: Send + 'static> Ahead<W> {
             return None;
         }
         let mut state = self.state();
-        let (whose, name) = state.wants_next(space)?;
-        if whose != maker {
-            return None;
-        }
+        let full = (state.runs.get(&maker)).is_none_or(|run| run.full);
+        let known = (state.known.get_mut(&space)).filter(|known| known.maker == maker && !full)?;
+        // Also when one is there already: from here on none needs to be made as a child begins.
+        known.leaves = true;
+        let (_, name) = state.wants_next(space)?;
         let number = state.add(One {
             number: 0,
             whom: For::Next(maker),
@@ -564,6 +603,9 @@ impl<W: Send + 'static> Ahead<W> {
             }
             stage => {
                 state.counts.wrong += u64::from(one.guessed);
+                if let Some(run) = state.run_of(one.whom) {
+                    run.full = true;
+                }
                 Some(stage)
             }
         };
@@ -616,6 +658,12 @@ impl<W: Send + 'static> Ahead<W> {
             return;
         }
         let mut state = self.state();
+        if state.is_of_run(space) {
+            let left = state.known.get(&space).is_some_and(|known| known.leaves);
+            if let Some(run) = state.run_of(For::Space(space)) {
+                run.lost = if left { 0 } else { run.lost.saturating_add(1) };
+            }
+        }
         // Its process does not go on: one is made for the next child instead, as with every program that
         // its maker starts so.
         let wanted = match self.mode {
@@ -930,6 +978,53 @@ mod tests {
         test.settled(0);
     }
 
+    /// Programs with threads, or children that others were forked from: none leaves a process. To make
+    /// one only as each ends would have every one of them wait for longer than before.
+    #[test]
+    fn x_fr23_children_that_leave_no_process_have_the_next_ones_made_as_they_begin() {
+        let test = Test::new(Mode::TakenOver);
+        for space in 10..13 {
+            test.child(space, MAKER, None);
+        }
+        test.settled(1);
+        // Two in a row left none.
+        test.ahead.begins(13, MAKER, None);
+        assert!(test.ahead.take(13, None).is_some());
+        assert_eq!(test.made(), 3, "none is made while the child runs");
+        test.settled(1);
+        // This one could leave its own. There is one already, and never two.
+        assert!(test.ahead.keeps(13, MAKER, || None).is_none());
+        test.ahead.closes(13);
+        assert_eq!(test.made(), 3);
+        // From here on it is as with children that all leave theirs.
+        for space in 14..20 {
+            assert!(test.ends(space, None));
+            test.settled(1);
+        }
+        let counts = test.ahead.counts();
+        assert_eq!((counts.made - counts.kept, counts.kept), (3, 6));
+    }
+
+    #[test]
+    fn x_fr23_a_maker_whose_childs_process_did_not_empty_itself_is_given_made_ones() {
+        let test = Test::new(Mode::TakenOver);
+        test.ends(10, None);
+        test.ahead.begins(11, MAKER, None);
+        let its = test.ahead.take(11, None).unwrap();
+        let number = test.ahead.keeps(11, MAKER, || None).unwrap();
+        assert!(test.ahead.empties(number, 7, its));
+        test.ahead.closes(11);
+        // The next child has it already as it fails.
+        test.ahead.begins(12, MAKER, None);
+        test.ahead.emptied(number, false);
+        assert!(test.ahead.take(12, None).is_none());
+        assert!(test.ahead.keeps(12, MAKER, || None).is_none());
+        test.ahead.closes(12);
+        test.settled(1);
+        assert!(test.child(13, MAKER, None), "none was made instead");
+        assert_eq!(test.ahead.counts().kept, 1);
+    }
+
     #[test]
     fn x_fr23_a_process_that_does_not_empty_itself_is_nobodys() {
         let test = Test::new(Mode::TakenOver);
@@ -1188,10 +1283,10 @@ mod tests {
 
     #[test]
     fn x_fr23_whoever_measures_turns_it_off() {
-        assert_eq!(Mode::of(None), Mode::All);
-        assert_eq!(Mode::of(Some("on")), Mode::All);
-        // Nobody has it who does not ask for it.
+        assert_eq!(Mode::of(None), Mode::TakenOver);
+        assert_eq!(Mode::of(Some("on")), Mode::TakenOver);
         assert_eq!(Mode::of(Some("take-over")), Mode::TakenOver);
+        assert_eq!(Mode::of(Some("made")), Mode::All);
         let test = Test::new(Mode::of(Some("off")));
         assert!(!test.ahead.begins(10, MAKER, None));
         assert!(test.ahead.take(10, None).is_none());

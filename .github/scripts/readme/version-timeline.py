@@ -19,7 +19,6 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 
 WIDTH = 860
-LEFT = 96
 RIGHT = 24
 TOP = 46
 ROW = 38
@@ -28,9 +27,9 @@ BAR = 18
 
 # Each subsystem's colours come from its logo (.github/assets/<name>-logo.svg).
 COLORS = {
-    "DSL": {"fg": "#3a1a06", "grid": "#f0dcc8", "band": "#f07a1f", "band_x": "#ffd9a8",
-            "line": "#b8571a", "ink": "#4a1c05", "band_d": "#ffa24d", "band_xd": "#6b2a08",
-            "line_d": "#ffd9a8"},
+    "DSL": {"fg": "#3a2204", "grid": "#efe4c6", "band": "#f5b00a", "band_x": "#fff0a6",
+            "line": "#8f5e0f", "ink": "#3a2204", "band_d": "#ffd43a", "band_xd": "#5c3d06",
+            "line_d": "#ffe38a"},
     "DSW": {"fg": "#0b2440", "grid": "#d5e0ea", "band": "#2f86f0", "band_x": "#a9cdf8",
             "line": "#1a4f80", "ink": "#061a33", "band_d": "#69b4ff", "band_xd": "#1d3f66",
             "line_d": "#7fa9d6"},
@@ -50,10 +49,12 @@ def svg(rows, product):
     start = dt.date(min(r["released"] for r in rows).year, 1, 1)
     end = dt.date(max(r["released"] for r in rows).year + 3, 1, 1)
     span = (end - start).days
-    plot = WIDTH - LEFT - RIGHT
+    # Room for the longest name, at the size it is written in.
+    left = max(96, 24 + 8 * max(len(r["label"]) for r in rows))
+    plot = WIDTH - left - RIGHT
 
     def x(day):
-        return LEFT + plot * (day - start).days / span
+        return left + plot * (day - start).days / span
 
     height = TOP + ROW * len(rows) + 40
     out = [
@@ -96,10 +97,10 @@ def svg(rows, product):
                    f'{r["released"]:%b %Y}</text>')
     ly = height - 12
     out += [
-        f'<circle cx="{LEFT + 6}" cy="{ly - 4}" r="5" fill="none" stroke="var(--line)" stroke-width="2"/>',
-        f'<text x="{LEFT + 16}" y="{ly}" class="m">release</text>',
-        f'<rect x="{LEFT + 80}" y="{ly - 10}" width="28" height="12" rx="6" fill="var(--band)"/>',
-        f'<text x="{LEFT + 114}" y="{ly}" class="m">supported by {product}</text>',
+        f'<circle cx="{left + 6}" cy="{ly - 4}" r="5" fill="none" stroke="var(--line)" stroke-width="2"/>',
+        f'<text x="{left + 16}" y="{ly}" class="m">release</text>',
+        f'<rect x="{left + 80}" y="{ly - 10}" width="28" height="12" rx="6" fill="var(--band)"/>',
+        f'<text x="{left + 114}" y="{ly}" class="m">supported by {product}</text>',
         "</svg>",
     ]
     return "\n".join(out) + "\n"

@@ -2,10 +2,11 @@
 //! into it, and runs that kernel's own threads in a compartment of its own.
 //!
 //! ```text
-//! dsw-kernel --symbols <file> [--memory <MiB>] [--options <words>] [--for <seconds>]
+//! dsw-kernel [--symbols <file>] [--memory <MiB>] [--options <words>] [--for <seconds>]
 //!            [--show <place>[:<structure>]]... [--trace <depth>] [--mark <place>:<structure>[-<field>,...]]...
 //!            [--reads <place>:<structure>]... [--no-disk] [--threads]
-//!                          starts the guest's system. A line on its input, such as an empty one, has it
+//!                          starts the guest's system. Without `--symbols` the kernel's file of symbols is got
+//!                          from its maker the first time, and kept. A line on its input, such as an empty one, has it
 //!                          say how it stands and go on. With `--for` it says ten times where it stands
 //!                          in that time, then how, and ends. `--show` has it say what is
 //!                          in a structure then, such as `KiInitialThread:_KTHREAD`,
@@ -29,6 +30,19 @@
 //!                          `--touches Function+0x10~0x40` has it say every address that the kernel reads or
 //!                          writes in that stretch of the function and what was there, but for what handles an interrupt meanwhile and what the
 //!                          stretch calls, until it leaves the stretch. Both are places of instructions
+//!                          `--until <program>[:<time>]` has it stand still as a program of that name comes,
+//!                          such as `csrss.exe:3` for the third one, and `--until-end <program>` just before
+//!                          the first one of that name ends. It then says of each program that comes and of whoever
+//!                          ends one, and with `--inside <program>`, as with `--for`, where that one's threads are
+//!                          `--picture <file>` leaves the last picture that the guest showed in that file (PNG), at the end
+//!                          and whenever it says how it stands
+//!                          `--do <seconds>:<what>` has the user do that then, so many seconds after each start, such as
+//!                          `90:key=enter`, `91:key=ctrl+a`, `92:move=640,400`, `93:click=640,400`, `94:click=640,400,secondary` or
+//!                          `95:wheel=-0.5`, in points of the guest's screen and notches of the wheel, or `96:by=-20,5` in the
+//!                          mouse's own counts. After `97:locks=caps` the user has that lock on, turned in another program,
+//!                          and it is turned in the guest with the next key. `98:finger=1,down,640,700` is the finger 1, which then
+//!                          moves (`move`) and leaves (`up`), and `99:pen=near,640,400` the pen, which also does `down`, `move`, `up` and
+//!                          `away`
 //!                          `--no-disk` starts it without its system disk. `--threads` has it say at the end where
 //!                          every thread of the kernel is and what it waits for
 //! dsw-kernel --call <library> <function> [<number>]...
@@ -46,8 +60,20 @@
 
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 mod devices;
+mod got;
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+mod heard;
+#[cfg_attr(
+    not(all(target_arch = "x86_64", any(windows, target_os = "linux"))),
+    allow(dead_code)
+)]
+mod input;
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 mod inside;
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+mod news;
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+mod picture;
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 mod programs;
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
@@ -68,16 +94,15 @@ use std::process::ExitCode;
 
 use dsw_nt::disk::{is_first_start, Disk, Own};
 use dsw_nt::linked::Files;
-use dsw_nt::pe::Image;
-use dsw_nt::start::{function, prepare, Ready, KERNEL_FILE};
+use dsw_nt::start::{function, prepare, Ready};
 use dsx_memory::Pool;
 
 /// How much memory the guest is told it has, in MiB. The host gives what is used of it alone.
 const MEMORY: u64 = 2048;
 
-const USAGE: &str = "usage: dsw-kernel [--system <folder> | --settings <image>] --symbols <file> [--memory <MiB>] \
+const USAGE: &str = "usage: dsw-kernel [--system <folder> | --settings <image>] [--symbols <file>] [--memory <MiB>] \
     [--options <words>] [--for <seconds>] [--show <place>[:<structure>]]... [--trace <depth> [--from <function>[#<time>]]] \
-    [--no-disk] [--again] [--threads] [--inside <program>]... [--names <folder>] [--touches <function>+<begin>~<end>[#<time>]] [--add <place>:<structure>.<field>]... [--word <place>=<value>]... [--mark <place>:<structure>[-<field>,...]]... [--reads <place>:<structure>]... | dsw-kernel [--system <folder>] --call <library> <function> [<number>]... | \
+    [--no-disk] [--again] [--picture <file>] [--do <seconds>:<what>]... [--threads] [--until <program>[:<time>]] [--until-end <program>] [--inside <program>]... [--names <folder>] [--touches <function>+<begin>~<end>[#<time>]] [--add <place>:<structure>.<field>]... [--word <place>=<value>]... [--mark <place>:<structure>[-<field>,...]]... [--reads <place>:<structure>]... | dsw-kernel [--system <folder>] --call <library> <function> [<number>]... | \
     dsw-kernel [--system <folder>] --about";
 
 /// What the words ask for.
@@ -97,8 +122,12 @@ struct Asked {
     touches: Option<(String, u64, u64)>,
     no_disk: bool,
     again: bool,
+    picture: Option<PathBuf>,
+    does: Vec<input::Done>,
     inside: Vec<String>,
     names: Option<PathBuf>,
+    until: Option<String>,
+    until_end: Option<String>,
     threads: bool,
     add: Vec<String>,
     word: Vec<String>,
@@ -133,7 +162,11 @@ fn read(words: &[String]) -> Option<Asked> {
             "--trace" => asked.trace = Some(number(words.next()?)?),
             "--no-disk" => asked.no_disk = true,
             "--again" => asked.again = true,
+            "--picture" => asked.picture = Some(words.next()?.into()),
+            "--do" => asked.does.push(input::Done::read(words.next()?)?),
             "--inside" => asked.inside.push(words.next()?.clone()),
+            "--until" => asked.until = Some(words.next()?.clone()),
+            "--until-end" => asked.until_end = Some(words.next()?.clone()),
             "--names" => asked.names = Some(words.next()?.into()),
             "--threads" => asked.threads = true,
             "--touches" => {
@@ -159,16 +192,17 @@ fn read(words: &[String]) -> Option<Asked> {
         }
     }
     let wants = [asked.call.is_some(), asked.symbols.is_some(), asked.about];
-    (wants.iter().filter(|one| **one).count() == 1).then_some(asked)
+    // None of them starts the system too, with the symbols that are got for it.
+    (wants.iter().filter(|one| **one).count() <= 1).then_some(asked)
 }
 
 fn main() -> ExitCode {
     let words: Vec<String> = std::env::args().skip(1).collect();
-    let Some(asked) = read(&words) else {
+    let Some(mut asked) = read(&words) else {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
-    match start(&asked) {
+    match start(&mut asked) {
         Ok(()) => ExitCode::SUCCESS,
         Err(why) => {
             eprintln!("dsw-kernel: {why}");
@@ -179,11 +213,7 @@ fn main() -> ExitCode {
 
 /// Says what the kernel's maker knows its file of symbols by. The file itself is the user's to get.
 fn about(files: &dyn Files) -> Result<(), String> {
-    let kernel = files.file(KERNEL_FILE);
-    let kernel = kernel.ok_or_else(|| format!("the installed system has no {KERNEL_FILE}"))?;
-    let image = Image::read(&kernel)?;
-    let symbols = image.symbols(&image.laid_out());
-    let symbols = symbols.ok_or("the kernel names no file of symbols")?;
+    let symbols = got::wanted(files)?;
     println!("{} {}", symbols.name, symbols.key());
     Ok(())
 }
@@ -237,7 +267,7 @@ impl Disk for NoDisk {
     }
 }
 
-fn start(asked: &Asked) -> Result<(), String> {
+fn start(asked: &mut Asked) -> Result<(), String> {
     let (files, said): (Box<dyn Files>, _) = match (&asked.system, &asked.settings) {
         (Some(path), None) => dsw_system::named(path)?,
         (None, Some(image)) => dsw_system::files_with(image)?,
@@ -248,6 +278,24 @@ fn start(asked: &Asked) -> Result<(), String> {
     if asked.about {
         return about(&*files);
     }
+    // The program starts without the host's interface to its hypervisor, so that it can say what is off.
+    #[cfg(windows)]
+    if dsx_process::hypervisor::usable().is_err() {
+        return Err(dsx_process::hypervisor::explain(
+            &"the guest's kernel needs it",
+        ));
+    }
+    if asked.call.is_none() {
+        if asked.symbols.is_none() {
+            asked.symbols = Some(got::symbols(&*files)?);
+        }
+        if asked.seconds.is_none() {
+            println!(
+                "Enter has it say how it stands, and Ctrl+C ends it. --picture <file> keeps its last picture."
+            );
+        }
+    }
+    let asked = &*asked;
     let mut begun = std::time::Instant::now();
     let disk = match asked.symbols.is_some() && asked.system.is_none() && !asked.no_disk {
         true => first_disk(asked.settings.as_deref())?,
@@ -297,7 +345,7 @@ fn once<D: Disk>(
             let read = read.map_err(|why| format!("reading {}: {why}", symbols.display()))?;
             let own = disk.map(|disk| Own {
                 disk,
-                driver: DRIVER,
+                drivers: &[(dsw_nt::disk::PATH, DRIVER)],
             });
             prepare(&memory, files, &read, &asked.options, own)?
         }
@@ -404,6 +452,7 @@ fn run(
     let (says, hears) = std::sync::mpsc::channel();
     // The programs that were there at a look. One that is gone at the end was perhaps what mattered.
     let mut seen = std::collections::HashSet::new();
+    let picture = picture::Picture::default();
     let mut stands = |ran: &Ran| {
         let Ended::Stopped(_, standing) = &ran.ended else {
             return true;
@@ -419,7 +468,7 @@ fn run(
                         false => Ok(Vec::new()),
                     };
                     for one in all.unwrap_or_default() {
-                        if seen.insert(one.at) {
+                        if seen.insert((one.at, one.number)) {
                             println!("  new: {}, {}", one.name, one.origin());
                         }
                     }
@@ -427,12 +476,26 @@ fn run(
                 Why::Asked => {
                     let place = stopped::told(ready, symbols, memory, ran, standing);
                     println!("it goes on at {place}");
+                    picture.tell(asked.picture.as_deref());
                 }
                 Why::Over => goes_on = false,
             }
         }
         goes_on
     };
+    let until = heard::Until {
+        comes: match &asked.until {
+            Some(said) => Some(heard::Until::comes(said).ok_or(USAGE)?),
+            None => None,
+        },
+        ends: asked.until_end.clone(),
+    };
+    let mut heard = match until.is_never() || symbols.is_empty() {
+        true => None,
+        false => Some(heard::Heard::new(&until, ready, symbols, memory)?),
+    };
+    let addresses = heard.as_ref().map(heard::Heard::addresses);
+    let mut hears = |standing: &_| heard.as_mut().is_none_or(|heard| heard.at(standing));
     let mut begins = |stopper: Option<_>| match stopper {
         Some(stopper) => stop_when_asked(stopper, asked.seconds, says.clone()),
         None => println!("on this host the run cannot be stopped from outside"),
@@ -479,10 +542,32 @@ fn run(
         within: within.map(|(end, touched)| (end, touched as _)),
         before: asked.from.as_ref().map_or(0, |(_, time)| time - 1),
         looks: (!stretches.is_empty()).then_some((stretches, &mut touched)),
+        heard: addresses.map(|addresses| (addresses, &mut hears as _)),
     });
     let used = disk.map(used::Used::new);
     let disk = used.as_ref().map(|used| used as &dyn Disk);
-    let ran = run_from(memory, &ready.start, watch, disk)?;
+    let input = input::user(&asked.does, dsw_nt::screen::Screen::size(&picture));
+    let link = std::sync::Arc::new(dsw_nt::link::Link::default());
+    // The driver of the disk is the one that carries what the guest's programs say.
+    if disk.is_some() {
+        news::begin(std::sync::Arc::clone(&link));
+    }
+    let ran = run_from(
+        memory,
+        &ready.start,
+        watch,
+        disk,
+        Some(&picture),
+        Some(&input),
+        Some(&*link),
+    )?;
+    println!("{}", input.tells());
+    println!("the unit for the interrupts of devices:");
+    ran.unit.iter().for_each(|told| println!("  {told}"));
+    // Without a disk there is nobody who would tell of a picture.
+    if disk.is_some() {
+        picture.tell(asked.picture.as_deref());
+    }
     if let Some(used) = &used {
         used.tell();
         let counts = &ran.asked.disk;
@@ -584,6 +669,9 @@ mod tests {
         assert_eq!(asked.seconds, Some(20));
         let asked = read(&words("--symbols k.pdb --show a:_B --show c:_D")).unwrap();
         assert_eq!(asked.show, ["a:_B", "c:_D"]);
+        let asked = read(&words("--do 5:key=enter --do 6:wheel=1")).unwrap();
+        assert_eq!(asked.does.len(), 2);
+        assert!(read(&words("--do 5:key=nothing")).is_none());
         let asked = read(&words("--symbols k.pdb --trace 4")).unwrap();
         assert_eq!(asked.trace, Some(4));
         let asked = read(&words("--symbols k.pdb --trace 4 --from F")).unwrap();
@@ -603,10 +691,16 @@ mod tests {
         let asked = read(&words("--symbols k.pdb --inside a.exe --names n")).unwrap();
         assert_eq!(asked.inside, ["a.exe"]);
         assert_eq!(asked.names, Some("n".into()));
+        let asked = read(&words("--symbols k.pdb --until a.exe:2 --until-end b.exe")).unwrap();
+        assert_eq!(asked.until.as_deref(), Some("a.exe:2"));
+        assert_eq!(asked.until_end.as_deref(), Some("b.exe"));
         let asked = read(&words("--symbols k.pdb --reads handed:_B")).unwrap();
         assert_eq!(asked.reads, ["handed:_B"]);
+        // Without a file of symbols they are got.
+        assert_eq!(read(&[]), Some(Asked::default()));
+        let asked = read(&words("--system s")).unwrap();
+        assert_eq!((asked.system, asked.symbols), (Some("s".into()), None));
         for wrong in [
-            "--system s",
             "--about --symbols k.pdb",
             "--system s --symbols k.pdb --call a F",
             "--system s --call a",

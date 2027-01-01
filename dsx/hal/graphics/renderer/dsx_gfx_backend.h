@@ -132,8 +132,16 @@ DSX_GFX_EXPORT int dsx_gfx_serve_stream(dsx_stream_read_fn read_cb,
                                        dsx_stream_write_fn write_cb,
                                        void* user_data);
 
+/* The same for the stream of an app, where the embedder can tell it from one of the guest's own
+ * system. The app may use the pictures its process made and those it has the key of
+ * (dsx_app_pictures.h), and no display. */
+DSX_GFX_EXPORT int dsx_gfx_serve_app_stream(dsx_stream_read_fn read_cb,
+                                            dsx_stream_write_fn write_cb,
+                                            void* user_data);
+
 /* Serves a process pipe connection (port 5567) by performing the puid
- * handshake (expecting confirm code 100, replying with a unique 64-bit puid)
+ * handshake (expecting confirm code 100, replying with a unique 64-bit puid,
+ * drawn at random: a stream that says it is of that process)
  * and waiting for client disconnect before destroying process objects.
  * A connection that starts with 101 instead is the guest kernel's: each
  * "DSR1" word on it says it let go of graphics memory the renderer revoked,
@@ -216,8 +224,9 @@ typedef void (*dsx_display_pixels_fn)(void* context,
                                       uint32_t height,
                                       const uint8_t* rgba);
 /* Registers the read-back presentation; NULL stops it. Returns 0 on success, -1 when the
- * renderer is not initialised or the host presents through dsx_gfx_set_display_callbacks2
- * instead (Windows). */
+ * renderer is not initialised. On Windows, while dsx_gfx_set_display_callbacks2 presents, it
+ * says where the frames go once the driver refuses the windows' textures, and NULL takes that
+ * away; without it, every frame is read back until dsx_gfx_set_display_callbacks2 is called. */
 DSX_GFX_EXPORT int dsx_gfx_set_display_pixels_callback(dsx_display_pixels_fn pixels,
                                                        void* context);
 /* Zero-copy presentation on Linux: each display's frames are copied on the GPU into a ring of
@@ -285,6 +294,13 @@ DSX_GFX_EXPORT int dsx_gfx_set_display_iosurface_callbacks(dsx_display_iosurface
  * import, and the embedder's texture behind it, would stay until the backend stops. Does
  * nothing when there is nothing to let go of. */
 DSX_GFX_EXPORT void dsx_gfx_forget_display(uint32_t display_id);
+
+/* The display's frames start `rows` rows below the top of the embedder's textures from now on,
+ * which are that much taller than the frame: the embedder's window has a title bar of its own
+ * there, and the guest draws none. The rows above the frame are clear. The sizes the callbacks
+ * are given count them. 0 until this is called, and again after dsx_gfx_forget_display. Returns
+ * 0, or -1 where the presentation does not do it (Linux, macOS): the frames start at the top. */
+DSX_GFX_EXPORT int dsx_gfx_set_display_top(uint32_t display_id, uint32_t rows);
 
 /* The embedder is about to close `texture`, a handle dsx_display_target_fn gave for
  * `display_id` (Windows): the window it belongs to has other textures now. The renderer keeps

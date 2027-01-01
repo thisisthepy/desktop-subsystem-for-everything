@@ -3,7 +3,8 @@
 //! and with `--watch` again at each change, one line of JSON each time.
 //!
 //! The app changes something with a command (`dsl share`, `dsl port`, `dsl option`,
-//! `dsl set-default`, `dsl features`), and hears of it here like of any other change. Nothing here starts DSL or looks on a timer: the host says when a file of
+//! `dsl set-default`, `dsl features`, `dsl desktop`, `dsl install`, `dsl remove`, `dsl start`,
+//! `dsl stop`, `dsl move`, `dsl limit`), and hears of it here like of any other change. Nothing here starts DSL or looks on a timer: the host says when a file of
 //! the state is replaced ([`FolderWatch`]), and the service when a distribution or a port changed.
 //! The kernel's disks are in folders below the ones watched, so what a distribution writes wakes
 //! nobody.
@@ -11,6 +12,7 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::OnceLock;
 use std::thread::JoinHandle;
 
 use dsl_integration_protocol::{Distribution, DistributionState};
@@ -20,12 +22,16 @@ use dsx_protocol::host_api::types::GuestPort;
 use serde_json::{json, Value};
 
 use crate::choosing::default_id;
-use crate::distros::display_name;
+use crate::distros::{self, display_name, Processor};
+use crate::install::{Computer, Host};
 use crate::integration::shares::{Chosen, ALL_DRIVES};
 use crate::integration::{is_sandbox, opener};
-use crate::lock::Lock;
 use crate::starting::Service;
-use crate::{features, first_user, install, layout, own_settings, ports, system_pieces, versions};
+use crate::{
+    cuda_packages, desktops, disks, features, first_user, install, layout, limit, own_settings,
+    ports, system_pieces, versions,
+};
+use dsx_files::lock::Lock;
 
 /// What DSL says of itself, beside what is kept in the state.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -49,12 +55,32 @@ pub(crate) fn word(state: DistributionState) -> &'static str {
     }
 }
 
+/// What DSL offers for this computer, how many bytes the install of each gets, and whether the rest comes
+/// piece by piece. One that is a desktop is chosen among the desktops, not among the operating systems.
+/// It is the same for as long as this program runs.
+fn offered() -> &'static [(distros::Offered, u64, bool)] {
+    static OFFERED: OnceLock<Vec<(distros::Offered, u64, bool)>> = OnceLock::new();
+    OFFERED.get_or_init(|| {
+        let with_size = |one: distros::Offered| {
+            let pin = distros::pin(one.id, Processor::host())?;
+            let way = Computer::default().in_pieces(&pin);
+            let in_pieces = way.is_some();
+            let download = way.map_or(pin.download, |way| system_pieces::download(&way));
+            Some((one, download, in_pieces))
+        };
+        let all = distros::offered_on(Processor::host()).into_iter();
+        all.filter(|one| !desktops::is_desktop(one.id))
+            .filter_map(with_size)
+            .collect()
+    })
+}
+
 /// Everything, as one JSON object.
 fn all(state: &Path, now: &Now) -> Value {
-    let ids = install::read_installed(state).ids().to_vec();
+    let installed = install::read_installed(state);
     let ports = match &now.ports {
         Some(ports) => ports.clone(),
-        None => ports::at_rest(state, &ids),
+        None => ports::at_rest(state, installed.ids()),
     };
     let default = default_id(state);
     let one = |id: &String| {
@@ -91,7 +117,7 @@ fn all(state: &Path, now: &Now) -> Value {
             own_settings::chosen(state, id),
             first_user::shown_settings(state, id),
         );
-        let options: Vec<Value> = own_settings::shown()
+        let options: Vec<Value> = own_settings::in_app()
             .map(|setting| {
                 json!({
                     "name": setting.name(),
@@ -112,13 +138,41 @@ fn all(state: &Path, now: &Now) -> Value {
             "shares": shares,
             "folders": folders,
             "ports": ports,
+            "disks": disks::shown(known.map_or(&[], |one| &one.disks)),
             "features": features::shown(state, id),
+            "desktops": desktops::shown(state, id, now.distributions.as_deref()),
+            "location": layout::distribution(state, id).display().to_string(),
+            // In bytes; none without one.
+            "limit": limit::read(state, id).ok().flatten(),
+            // One that has a user was in use before anybody could go through its first settings.
+            "guided": layout::guided(state, Some(id)).exists() || values.default_user.is_some(),
         })
     };
+    let offered = offered().iter();
+    let offered = offered.filter(|(one, ..)| !installed.contains(one.id));
+    let offered: Vec<Value> = offered
+        .map(|(offered, download, in_pieces)| {
+            json!({
+                "id": offered.id,
+                "name": offered.name,
+                "default": offered.default,
+                "download": download,
+                // It comes piece by piece, and could be on this computer whole.
+                "in_pieces": in_pieces,
+                // What it begins with, and the desktops it can have.
+                "first": one(&offered.id.to_owned()),
+            })
+        })
+        .collect();
     json!({
         "version": versions::DSL,
         "unreachable": now.unreachable,
-        "instances": ids.iter().map(one).collect::<Vec<_>>(),
+        "cuda": cuda_packages::shown(state),
+        "instances": installed.distributions().map(one).collect::<Vec<_>>(),
+        "offered": offered,
+        // There was a distribution before, or the first settings were left for later.
+        "guided": layout::guided(state, None).exists() || layout::installed(state).exists(),
+        "offered_user": first_user::offered_name(),
     })
 }
 
@@ -202,6 +256,7 @@ fn tell_changes(
         let folders: Vec<PathBuf> = std::iter::once(state.to_owned())
             .chain(own)
             .chain(systems)
+            .chain(cuda_packages::watched(state))
             .collect();
         if watched
             .as_ref()
@@ -395,6 +450,110 @@ mod tests {
     }
 
     #[test]
+    fn x_fr20_what_can_be_installed_is_told_until_it_is() {
+        let state = two("offered");
+        let ids = |all: &Value| -> Vec<String> {
+            let offered = all["offered"].as_array().unwrap().iter();
+            offered
+                .map(|one| {
+                    assert!(one["download"].as_u64().unwrap() > 1 << 20, "{one}");
+                    one["id"].as_str().unwrap().to_owned()
+                })
+                .collect()
+        };
+        let newest = "ubuntu-26.04".to_owned();
+        let before = ids(&all(&state, &Now::default()));
+        assert!(before.contains(&newest));
+        assert!(!before.contains(&UBUNTU.to_owned()));
+        std::fs::write(layout::installed(&state), format!("{newest}\n")).unwrap();
+        let after = ids(&all(&state, &Now::default()));
+        assert!(after.contains(&UBUNTU.to_owned()) && !after.contains(&newest));
+        std::fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
+    fn x_fr39_a_desktop_is_not_among_the_operating_systems_to_choose_from() {
+        let state = std::env::temp_dir().join(format!("dsl-app-{}-systems", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        let offered = all(&state, &Now::default())["offered"].clone();
+        let offered = offered.as_array().unwrap();
+        let ids: Vec<_> = (offered.iter())
+            .map(|one| one["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            ["ubuntu-26.04", "ubuntu-24.04", "debian-13", "fedora-45"]
+        );
+        // It is under each Ubuntu instead.
+        #[cfg(target_arch = "x86_64")]
+        for one in &offered[..2] {
+            let desktops = one["first"]["desktops"].as_array().unwrap();
+            assert!(desktops.iter().any(|desktop| desktop["id"] == ZORIN));
+        }
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn x_fr20_the_first_settings_open_for_who_is_new_and_once() {
+        let state = std::env::temp_dir().join(format!("dsl-app-{}-guided", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        let now = || all(&state, &Now::default());
+        assert_eq!(now()["guided"], false);
+        // What an offered distribution begins with is told before it is installed.
+        let offered = &now()["offered"][0];
+        assert_eq!(offered["first"]["options"][0]["value"], "");
+        assert!(!offered["first"]["desktops"].as_array().unwrap().is_empty());
+        crate::commands::guided(&state, None).unwrap();
+        assert_eq!(now()["guided"], true);
+        std::fs::remove_dir_all(&state).unwrap();
+
+        let state = two("guided");
+        let now = |id: &str| instance(&all(&state, &Now::default()), id)["guided"].clone();
+        assert_eq!(all(&state, &Now::default())["guided"], true);
+        assert_eq!((now(UBUNTU), now(ZORIN)), (json!(false), json!(false)));
+        crate::commands::guided(&state, Some(ZORIN)).unwrap();
+        // One that was in use before has its user.
+        crate::commands::set_default_user(&state, UBUNTU, "ana").unwrap();
+        assert_eq!((now(UBUNTU), now(ZORIN)), (json!(true), json!(true)));
+        std::fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
+    fn l_fr15_an_entry_says_where_its_files_are_and_the_most_they_may_take() {
+        let state = two("storage");
+        let before = all(&state, &Now::default());
+        let own = layout::distribution(&state, UBUNTU).display().to_string();
+        assert_eq!(instance(&before, UBUNTU)["location"], own);
+        assert_eq!(instance(&before, UBUNTU)["limit"], Value::Null);
+        limit::write(&state, UBUNTU, Some(50 << 30)).unwrap();
+        let after = all(&state, &Now::default());
+        assert_eq!(instance(&after, UBUNTU)["limit"], 50u64 << 30);
+        assert_eq!(instance(&after, ZORIN)["limit"], Value::Null);
+        std::fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
+    fn x_fr39_a_desktop_is_no_entry_of_its_own_and_sees_the_same_folders() {
+        let state = two("desktops");
+        let system = format!("{UBUNTU}+zorin-18-core");
+        std::fs::create_dir_all(layout::distribution(&state, &system)).unwrap();
+        let ids = format!("{UBUNTU}\n{ZORIN}\n{system}\n");
+        std::fs::write(layout::installed(&state), ids).unwrap();
+        let after = all(&state, &Now::default());
+        assert_eq!(after["instances"].as_array().unwrap().len(), 2);
+        let desktops = instance(&after, UBUNTU)["desktops"].as_array().unwrap();
+        assert!(desktops
+            .iter()
+            .any(|one| one["system"] == system && one["added"] == true));
+        let mut chosen = Chosen::read(&state, UBUNTU);
+        chosen.set("Documents", false).unwrap();
+        chosen.write(&state, UBUNTU).unwrap();
+        assert!(!Chosen::read(&state, &system).is_on("Documents", false));
+        assert!(Chosen::read(&state, ZORIN).is_on("Documents", false));
+        std::fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
     fn l_fr19_a_setting_is_shown_as_it_is_wherever_it_was_changed() {
         let state = two("options");
         let shown = |id: &str, name: &str| {
@@ -464,6 +623,7 @@ mod tests {
             id: id.into(),
             state: state as i32,
             problem: problem.into(),
+            disks: Vec::new(),
         };
         let now = Now {
             distributions: Some(vec![

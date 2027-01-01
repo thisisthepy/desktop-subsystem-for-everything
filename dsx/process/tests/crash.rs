@@ -225,7 +225,10 @@ fn written(which: &str, program: Vec<u8>) -> (Fallen, Vec<u8>) {
     // The stacks and what names them, and not the 64 MiB the kernel was given.
     assert!((4 << 10..8 << 20).contains(&dump.len()), "{}", dump.len());
     fallen.end(&run.kernel).unwrap();
+    // Whoever stops the guest meanwhile finds a process that ends already, which is no failure.
+    run.kernel.end().unwrap();
     run.kernel.wait().unwrap();
+    run.kernel.end().unwrap();
     // Nothing else is left that prints.
     let mut rest = Vec::new();
     run.printed.read_to_end(&mut rest).unwrap();

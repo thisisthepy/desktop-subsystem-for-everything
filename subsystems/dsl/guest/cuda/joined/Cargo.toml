@@ -1,0 +1,17 @@
+[package]
+name = "dsl-cuda-joined"
+version = "0.1.0"
+description = "What DSL's CUDA libraries that stand on libcuda.so.1 have in common: how their calls go through it"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "dsl_cuda_joined"
+path = "src/lib.rs"
+# What it does is in `libcuda.so.1`, which the tests of the libraries have.
+doctest = false
+
+[dependencies]
+dsl-cuda-calls = { path = "../calls" }

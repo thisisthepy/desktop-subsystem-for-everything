@@ -32,7 +32,7 @@ use crate::SyscallTrap;
 use core::arch::x86_64::{__cpuid, __rdtscp, _mm_lfence, _rdtsc};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use windows_sys::Win32::System::Hypervisor::{
     WHvCapabilityCodeProcessorClockFrequency, WHvCapabilityCodeProcessorFeatures, WHvGetCapability,
     WHV_CAPABILITY_CODE,
@@ -176,11 +176,13 @@ fn settled() -> Result<Within, Unsure> {
         let mut last = Unsure::NoCounter;
         for bounds in BOUNDS {
             let within = Within::new(counter, counts(counter.frequency, bounds));
-            match partition.tells(0, epoch(), &within).map_err(failed)? {
-                Ok(_) => {
-                    partition.even(0, &within).map_err(failed)??;
-                    return Ok(within);
-                }
+            let told = partition.tells(0, epoch(), &within).map_err(failed)?;
+            let kept = match told {
+                Ok(_) => partition.even(0, &within).map_err(failed)?,
+                Err(why) => Err(why),
+            };
+            match kept {
+                Ok(()) => return Ok(within),
                 Err(why @ Unsure::Apart(_)) => last = why,
                 Err(why) => return Err(why),
             }
@@ -436,6 +438,23 @@ impl Drop for Placed {
 
 /// How often the two sides are placed on other processors before they are given up.
 const PLACES: usize = 8;
+/// At how many of these the bounds have to be near enough for the computer to be one that keeps to it. With
+/// one, a computer that comes so near only now and then was taken for such a one by chance: most processes
+/// could say nothing of their counter then for as long as the kernel ran, and their programs asked the kernel
+/// for the time, while each of them would have kept to the next of [`BOUNDS`].
+const KEPT: usize = 3;
+
+/// Why nothing could be told of a compartment's counter last, in this process.
+static LAST: Mutex<Option<Unsure>> = Mutex::new(None);
+
+/// Keeps `why` for [`last`].
+pub(crate) fn untold(why: Unsure) {
+    *LAST.lock().unwrap_or_else(|held| held.into_inner()) = Some(why);
+}
+
+pub(super) fn last() -> Option<Unsure> {
+    LAST.lock().unwrap_or_else(|held| held.into_inner()).clone()
+}
 
 /// Where the two sides are placed in turn: on both threads of a core, which are nearest to each other, from
 /// the core on that is `here`. Where no core has two, on two cores that follow each other.
@@ -491,30 +510,55 @@ pub(crate) fn difference(
     line: &Line,
     answers: &mut dyn FnMut() -> Result<(), crate::Error>,
 ) -> Result<Bounds, Unsure> {
+    found(within, 1, line, answers)
+}
+
+/// As [`difference`], where the bounds are near enough at [`KEPT`] of the places: every process of a kernel that
+/// goes by `within` can tell its own then.
+pub(crate) fn kept(
+    within: &Within,
+    line: &Line,
+    answers: &mut dyn FnMut() -> Result<(), crate::Error>,
+) -> Result<Bounds, Unsure> {
+    found(within, KEPT, line, answers)
+}
+
+fn found(
+    within: &Within,
+    times: usize,
+    line: &Line,
+    answers: &mut dyn FnMut() -> Result<(), crate::Error>,
+) -> Result<Bounds, Unsure> {
     let places = places(&cores(), Processor::current());
     if places.is_empty() {
         return Err(Unsure::OneProcessor);
     }
-    nearest(within, |turn| {
+    nearest(within, times, |turn| {
         meet(line, places[turn % places.len()], QUESTIONS, answers)
     })
 }
 
-/// The first bounds of [`PLACES`] that `meet` gives which are no further apart than `within` says.
+/// The bounds of [`PLACES`] that `meet` gives which are no further apart than `within` says, once there were so
+/// many `times`: the last of them.
 fn nearest(
     within: &Within,
+    times: usize,
     mut meet: impl FnMut(usize) -> Result<Bounds, Unsure>,
 ) -> Result<Bounds, Unsure> {
-    let mut least = u64::MAX;
+    let mut all = Vec::with_capacity(PLACES);
     for turn in 0..PLACES {
         let bounds = meet(turn)?;
-        let apart = bounds.apart();
-        if apart <= within.bounds {
+        all.push(bounds.apart());
+        if bounds.apart() <= within.bounds
+            && all.iter().filter(|&&it| it <= within.bounds).count() == times
+        {
             return Ok(bounds);
         }
-        least = least.min(apart);
     }
-    let nanoseconds = u128::from(least) * 1_000_000_000 / u128::from(within.counter.frequency);
+    // What there would have been room for as often.
+    all.sort_unstable();
+    let apart = all[times - 1];
+    let nanoseconds = u128::from(apart) * 1_000_000_000 / u128::from(within.counter.frequency);
     Err(Unsure::Apart(nanoseconds as u64))
 }
 
@@ -595,21 +639,42 @@ mod tests {
             low: -9_000 - apart,
             high: -9_000,
         };
-        assert_eq!(nearest(&within, |_| Ok(apart(240))), Ok(apart(240)));
+        assert_eq!(nearest(&within, 1, |_| Ok(apart(240))), Ok(apart(240)));
         // It is tried in other places, and the first that is near enough is taken.
         let mut tried = 0;
-        let found = nearest(&within, |turn| {
+        let found = nearest(&within, 1, |turn| {
             tried += 1;
             Ok(apart(if turn == 3 { 150 } else { 700 }))
         });
         assert_eq!((found, tried), (Ok(apart(150)), 4));
         // One that is never near enough says nothing of its counter, however near it came.
         assert_eq!(
-            nearest(&within, |turn| Ok(apart(241 + 30 * turn as i64))),
+            nearest(&within, 1, |turn| Ok(apart(241 + 30 * turn as i64))),
             Err(Unsure::Apart(80))
         );
         let failed = || Unsure::Failed("gone".into());
-        assert_eq!(nearest(&within, |_| Err(failed())), Err(failed()));
+        assert_eq!(nearest(&within, 1, |_| Err(failed())), Err(failed()));
+    }
+
+    #[test]
+    fn fr49_a_computer_that_comes_near_enough_only_by_chance_is_not_held_to_it() {
+        let within = within();
+        let apart = |apart| Bounds {
+            low: -9_000 - apart,
+            high: -9_000,
+        };
+        let of = |all: [i64; PLACES]| nearest(&within, KEPT, |turn| Ok(apart(all[turn])));
+        // One or two that are near are chance, and what it says is what it would have kept to.
+        assert_eq!(
+            of([100, 600, 600, 600, 600, 600, 600, 600]),
+            Err(Unsure::Apart(200))
+        );
+        assert_eq!(
+            of([600, 100, 600, 900, 600, 100, 450, 600]),
+            Err(Unsure::Apart(150))
+        );
+        // It goes on to no more of them than it needs.
+        assert_eq!(of([200, 900, 210, 220, 0, 0, 0, 0]), Ok(apart(220)));
     }
 
     #[test]

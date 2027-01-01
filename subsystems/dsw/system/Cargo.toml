@@ -7,6 +7,11 @@ license.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+# For whoever looks for what a guest needs: `DSW_LEAVE_OUT` names one value that the settings are made without,
+# and with `DSW_SCREEN_TRACE` the guest writes down what it does with its displays. No build that anybody gets has it.
+leave-out = []
+
 [dependencies]
 # What the guest's disk is made of.
 dsw-volume = { path = "../volume" }

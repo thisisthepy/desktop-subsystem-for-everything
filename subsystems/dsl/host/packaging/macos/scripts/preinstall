@@ -14,4 +14,6 @@ for folder in /usr/local/share/doc /usr/local/share /usr/local/lib /usr/local/bi
 done
 mkdir -p /usr/local/lib/dsl/packaging
 printf %s "$made" > /usr/local/lib/dsl/packaging/made-folders
+# No DSL was here: open-settings.sh reads this and takes it away.
+: > /usr/local/lib/dsl/packaging/first
 exit 0

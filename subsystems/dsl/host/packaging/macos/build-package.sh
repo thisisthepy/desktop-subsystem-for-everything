@@ -65,7 +65,7 @@ install -m 0644 "$first_files" "$stage/lib/dsl/bin/dsl-first-files.cpio"
 [[ -z "$pieces" ]] || install -m 0644 "$pieces"/*.pieces "$stage/lib/dsl/bin/"
 install -m 0755 "$here/dsl" "$stage/bin/dsl"
 install -m 0755 "$here/../unix/every-user.sh" "$here/../unix/install-update.sh" \
-    "$here/uninstall.sh" "$stage/lib/dsl/packaging/"
+    "$here/uninstall.sh" "$here/open-settings.sh" "$stage/lib/dsl/packaging/"
 for text in NOTICE.txt LICENSE.txt gpl-2.0.txt crates.txt rust-library.html guest-libraries.txt; do
     [[ -s "$licenses/$text" ]] || die "the package would be without $text"
     install -m 0644 "$licenses/$text" "$stage/share/doc/dsl/"

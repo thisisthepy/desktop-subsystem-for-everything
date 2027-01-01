@@ -35,6 +35,10 @@ namespace Dsx.Setup
         /// once, before anything is detected, planned or changed.</summary>
         internal virtual Refusal Refuses() => null;
 
+        /// <summary>Whether setup asks to turn on what keeps the computer's hypervisor off. Its package
+        /// then has to do it.</summary>
+        internal virtual bool OffersVirtualization => true;
+
         /// <summary>A chip between the version and the architecture, or null.</summary>
         internal virtual UIElement OwnChip(MainWindow window) => null;
 
@@ -44,6 +48,10 @@ namespace Dsx.Setup
         /// <summary>What is said once <paramref name="action"/> (installing, repairing or
         /// uninstalling) is done.</summary>
         internal abstract string SuccessText(LaunchAction action);
+
+        /// <summary>The settings app setup opens after a first installation, or null when the
+        /// subsystem has none.</summary>
+        internal abstract string SettingsProgram { get; }
 
         /// <summary>The installation is done and the last screen comes next (never for a quiet or
         /// passive one).</summary>

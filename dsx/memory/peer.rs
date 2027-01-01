@@ -24,6 +24,16 @@ use std::process::Child;
 /// A process this one started.
 pub struct Peer(host::Peer);
 
+/// Has the host put away what this process alone has in the computer's memory, for as long as `goes_on`
+/// says so: for a program of the host's that has nothing to do for a while. Each page is there again, with
+/// what is in it, as it is touched. What it has mapped with others stays.
+///
+/// Returns how many bytes went, and whether it came to the end. [`std::io::ErrorKind::Unsupported`] on a host
+/// that has no such call.
+pub fn put_own_away(goes_on: &dyn Fn() -> bool) -> Result<(u64, bool)> {
+    host::put_own_away(goes_on)
+}
+
 impl Peer {
     /// The process `child` is. The peer stays usable after `child` is waited for or dropped.
     #[cfg(target_os = "linux")]
@@ -154,6 +164,13 @@ impl Peer {
     #[cfg(windows)]
     pub fn put_away(&self, from: u64, most: u64) -> Result<(u64, Option<u64>)> {
         self.0.put_away(from, most)
+    }
+
+    /// [`Peer::put_away`] for all that the peer has, for as long as `goes_on` says so: it is asked every
+    /// 2 MiB at the latest. Returns how many bytes went, and whether it came to the end.
+    #[cfg(windows)]
+    pub fn put_all_away(&self, goes_on: &dyn Fn() -> bool) -> Result<(u64, bool)> {
+        self.0.put_all_away(goes_on)
     }
 
     /// How much the peer has worked, as the host counts it. The same number twice says that none of its

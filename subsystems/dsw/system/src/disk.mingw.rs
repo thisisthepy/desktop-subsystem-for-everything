@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Instant, UNIX_EPOCH};
 
-use dsw_nt::hive::CELLS;
-use dsw_nt::logged::whole;
+use dsw_nt::logged::{steps, whole, Rest, Step};
+use dsw_nt::whole::check;
 use dsw_volume::disk::{sectors_of_volume, BEFORE};
 use dsw_volume::file::{Kept, Place};
 use dsw_volume::letters;
@@ -46,10 +46,12 @@ const ALONE: &str = "making";
 /// What the guest wrote, and which clusters of the disk that is.
 const DATA: &str = "written";
 const MARKS: &str = "written.marks";
+/// The end of the settings where their file has no room for it yet, with the number from which on it counts.
+const REST: &str = "settings-rest-";
 /// What the disk was given beside the files of this computer's system, for each table.
 const GIVEN: &str = "given-";
 /// Raised when the same files are to give another table.
-const VERSION: u32 = 9;
+const VERSION: u32 = 17;
 
 /// Whoever is told what goes on, a line at a time.
 pub type Says<'a> = &'a (dyn Fn(&str) + Sync);
@@ -153,6 +155,7 @@ impl Bytes for Coming {
 pub struct First {
     disk: Written<dsw_volume::disk::Disk<Coming>>,
     len: u64,
+    folder: PathBuf,
 }
 
 impl First {
@@ -198,28 +201,96 @@ impl First {
         place.map_or(Ok(Vec::new()), |place| place.bytes(&left))
     }
 
-    /// The settings of the system, with the time zone that this computer has now. They are on the disk so as well.
+    /// The settings of the system as the guest left them, with the time zone that this computer has now. Where it ended
+    /// without a word they are made whole. All of it is on the disk, or beside it, before anybody has them.
     fn read_settings(&self) -> Result<Vec<u8>, String> {
-        let mut settings = self.whole_settings()?;
-        let changes = zone::now().map(|zone| zone.changes(&settings));
-        match changes {
+        let failed = |why: io::Error| why.to_string();
+        let place = self.place(SYSTEM).map_err(failed)?;
+        let place = place.ok_or_else(|| format!("the disk has no {SYSTEM}"))?;
+        let left = AsLeft(self);
+        let file = place.bytes(&left).map_err(failed)?;
+        let logs = LOGS.map(|log| {
+            let log = self.place(&format!("{SYSTEM}{log}"))?;
+            log.map_or(Ok(Vec::new()), |log| log.bytes(&left))
+        });
+        let [one, other] = logs;
+        let logs = [one.map_err(failed)?, other.map_err(failed)?];
+        let rests = self.rests().map_err(failed)?;
+        let read = rests.iter().filter_map(|(_, rest)| rest.clone());
+        let read: Vec<Rest> = read.collect();
+        let made = whole(&file, [&logs[0], &logs[1]], &read)?;
+        let is_made = made.is_some();
+        let mut settings = made.unwrap_or_else(|| file.clone());
+        match zone::now().map(|zone| zone.changes(&settings)) {
             // The guest has another one then, and starts all the same.
             Some(Err(why)) => eprintln!("the guest's time zone is not this computer's: {why}"),
-            Some(Ok(changes)) if !changes.is_empty() => {
-                let failed = |why: io::Error| format!("the guest's time zone: {why}");
-                let place = self.place(SYSTEM).map_err(failed)?;
-                let place = place.ok_or_else(|| format!("the disk has no {SYSTEM}"))?;
-                let state = self.state().map_err(failed)?;
+            Some(Ok(changes)) => {
                 for (from, bytes) in changes {
-                    self.change(&place, from as u64, &bytes, state)
-                        .map_err(failed)?;
                     settings[from..][..bytes.len()].copy_from_slice(&bytes);
                 }
-                self.disk.keep().map_err(failed)?;
             }
-            _ => {}
+            None => {}
+        }
+        match check(&settings) {
+            // The kernel would stop with no more than a number, and use the logs again before that.
+            Err(why) if is_made => {
+                return Err(format!(
+                    "the guest ended without a word, and its settings cannot be made whole: {why}. Nothing on its disk was changed"
+                ))
+            }
+            // The guest wrote them to their end so. The kernel takes some of what it did, and nobody else can say.
+            Err(why) => eprintln!("the guest's settings are not as they should be: {why}"),
+            Ok(()) => {}
+        }
+        for step in steps(&file, &settings, place.room())? {
+            self.keep_settings(&place, step).map_err(failed)?;
         }
         Ok(settings)
+    }
+
+    /// Does one step of what keeps the settings, whose file is at `place`.
+    fn keep_settings(&self, place: &Place, step: Step) -> io::Result<()> {
+        match step {
+            Step::Rest(number, bytes) => {
+                let path = self.folder.join(format!("{REST}{number}"));
+                let fresh = path.with_extension("new");
+                let mut file = File::create(&fresh)?;
+                file.write_all(&bytes)?;
+                file.sync_all()?;
+                drop(file);
+                fs::rename(&fresh, &path)
+            }
+            Step::Write(at, bytes) => self.change(place, at as u64, &bytes, self.state()?),
+            Step::Keep => self.disk.keep(),
+            Step::Only(kept) => {
+                let kept = kept.map(|number| self.folder.join(format!("{REST}{number}")));
+                for (path, _) in self.rests()? {
+                    if Some(&path) != kept.as_ref() {
+                        fs::remove_file(path)?;
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// What is kept beside the disk of settings that had no room in their file. One without a rest is of a start that
+    /// broke off.
+    fn rests(&self) -> io::Result<Vec<(PathBuf, Option<Rest>)>> {
+        let mut all = Vec::new();
+        for one in fs::read_dir(&self.folder)? {
+            let one = one?;
+            if one.file_name().to_string_lossy().starts_with(REST) {
+                let is_new = one.path().extension().is_some();
+                let read = if is_new {
+                    Vec::new()
+                } else {
+                    fs::read(one.path())?
+                };
+                all.push((one.path(), Rest::read(&read)));
+            }
+        }
+        Ok(all)
     }
 
     /// Writes `bytes` over what the file at `place` has from `from` on.
@@ -236,43 +307,6 @@ impl First {
             self.disk.write(at, part, state)?;
         }
         Ok(())
-    }
-
-    /// The settings as the guest left them. Where it ended without a word they are made whole, there as well.
-    fn whole_settings(&self) -> Result<Vec<u8>, String> {
-        let failed = |why: io::Error| why.to_string();
-        let place = self.place(SYSTEM).map_err(failed)?;
-        let place = place.ok_or_else(|| format!("the disk has no {SYSTEM}"))?;
-        let left = AsLeft(self);
-        let file = place.bytes(&left).map_err(failed)?;
-        let logs = LOGS.map(|log| {
-            let log = self.place(&format!("{SYSTEM}{log}"))?;
-            log.map_or(Ok(Vec::new()), |log| log.bytes(&left))
-        });
-        let [one, other] = logs;
-        let logs = [one.map_err(failed)?, other.map_err(failed)?];
-        let Some(whole) = whole(&file, [&logs[0], &logs[1]])? else {
-            return Ok(file);
-        };
-        if place.has_room(whole.len() as u64) {
-            let state = self.state().map_err(failed)?;
-            // The first page says that all is there, so it comes when that is so.
-            let mut parts = place.parts(whole.len() as u64);
-            parts.reverse();
-            for (at, from, len) in parts {
-                let bytes = &whole[from as usize..][..len as usize];
-                let (first, rest) = bytes.split_at(if from == 0 { CELLS } else { 0 });
-                let at = BEFORE * SECTOR + at.unwrap_or(0);
-                let written = self.disk.write(at + first.len() as u64, rest, state);
-                written.map_err(failed)?;
-                if !first.is_empty() {
-                    self.disk.keep().map_err(failed)?;
-                    self.disk.write(at, first, state).map_err(failed)?;
-                }
-            }
-            self.disk.keep().map_err(failed)?;
-        }
-        Ok(whole)
     }
 }
 
@@ -508,7 +542,7 @@ impl Disk {
         let disk = Written::open(disk, len, data, marks, start);
         let disk =
             disk.map_err(|why| format!("what the guest wrote, in {}: {why}", folder.display()))?;
-        Ok(First { disk, len })
+        Ok(First { disk, len, folder })
     }
 
     /// The disk's volume, as this computer's system is now.
@@ -689,6 +723,7 @@ impl Disk {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dsw_nt::settings::{self, Settings};
 
     /// Settings of our own, and a folder for them.
     struct Few;
@@ -699,7 +734,7 @@ mod tests {
         }
 
         fn given(&self, _: Says<'_>) -> Result<given::Given, String> {
-            let system = dsw_nt::disk::for_a_start(&dsw_nt::made::system())?;
+            let system = dsw_nt::disk::for_a_start(&dsw_nt::made::system(), Default::default())?;
             let logs = LOGS.map(|log| (format!("{SYSTEM}{log}"), Vec::new()));
             Ok(given::Given {
                 places: Vec::new(),
@@ -786,6 +821,35 @@ mod tests {
         let mut now = vec![0; 4096];
         guest.read(begins, &mut now).unwrap();
         assert_eq!(now, again[..4096]);
+        // One whose log has more of them than their file has room for: the rest is beside the disk, and is there again
+        // when the guest's own logs are gone.
+        let mut longer = Settings::default();
+        longer.key("New").set("Long", 3, vec![1; 9000]);
+        let longer = settings::with(&again, &longer).unwrap();
+        assert!(longer.len() as u64 > place.room());
+        let number = 8;
+        let step = steps(&again, &longer, place.room()).unwrap();
+        for step in step {
+            guest.keep_settings(&place, step).unwrap();
+        }
+        for _ in 0..2 {
+            assert_eq!(guest.settings().unwrap().unwrap(), longer);
+            let rests = guest.rests().unwrap();
+            assert_eq!(rests.len(), 1);
+            assert!(rests[0].0.ends_with(format!("{REST}{number}")));
+        }
+        // What cannot be made whole is told of, and stays as it is.
+        let mut wrong = longer[..4096].to_vec();
+        wrong[4..8].copy_from_slice(&9u32.to_le_bytes());
+        settings::seal(&mut wrong);
+        guest.write(begins, &wrong).unwrap();
+        for (path, _) in guest.rests().unwrap() {
+            fs::remove_file(path).unwrap();
+        }
+        let why = guest.settings().unwrap().unwrap_err();
+        assert!(why.contains("cannot be made whole"), "{why}");
+        guest.read(begins, &mut now).unwrap();
+        assert_eq!(now, wrong);
         drop(guest);
         fs::write(system.join("WinSxS/amd64_part_1_none_2/three.inf"), "three").unwrap();
         assert_eq!(disk.ready(quiet), Ok(true));

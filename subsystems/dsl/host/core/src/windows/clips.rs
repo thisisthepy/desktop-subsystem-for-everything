@@ -6,14 +6,17 @@ use std::collections::HashMap;
 use std::io::{self, Read};
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Weak};
+use std::time::Duration;
 
-use dsl_windows_protocol::types::envelope::Body;
-use dsl_windows_protocol::types::{
+use dsx_guest_windows::types::envelope::Body;
+use dsx_guest_windows::types::{
     clip_read::What, ClipData, ClipFile, ClipKind, ClipOffer, ClipRead, CursorImage,
 };
-use dsl_windows_protocol::CLIP_PIECE;
+use dsx_guest_windows::CLIP_PIECE;
 
 use super::guests::Guest;
+#[cfg(any(windows, target_os = "linux"))]
+use super::paths::Paths;
 
 /// Files, as a list of their addresses.
 pub const FILES: &str = "text/uri-list";
@@ -75,6 +78,9 @@ pub enum Do {
 #[derive(Default)]
 pub struct Clips {
     guests: HashMap<u32, Guest>,
+    /// Where the guests have the files of the host's programs.
+    #[cfg(any(windows, target_os = "linux"))]
+    paths: Option<Paths>,
     held: HashMap<ClipKind, Held>,
     last_number: u32,
     reads: HashMap<u32, (u32, Reader)>,
@@ -101,11 +107,52 @@ fn shared(kind: ClipKind) -> bool {
 }
 
 impl Clips {
+    /// One whose guests are told where they have the host's files themselves.
+    #[cfg(any(windows, target_os = "linux"))]
+    pub fn reaching(paths: Paths) -> Clips {
+        Clips {
+            paths: Some(paths),
+            ..Clips::default()
+        }
+    }
+
+    /// What `guest` is told of what is held.
+    fn told(&self, kind: ClipKind, held: &Held, guest: &Guest) -> Body {
+        let mut files = held.offer.files.clone();
+        for file in &mut files {
+            // A path of one distribution, or of the host, leads nowhere in another.
+            file.path.clear();
+            file.place.clear();
+        }
+        #[cfg(any(windows, target_os = "linux"))]
+        if let (Holder::Host(there), Some(paths)) = (&held.holder, &self.paths) {
+            let in_guest = paths.in_guest(&guest.distribution, there);
+            for (file, path) in files.iter_mut().zip(in_guest) {
+                file.path = path;
+            }
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let _ = guest;
+        Body::ClipOffer(ClipOffer {
+            kind: kind as i32,
+            offer_id: held.number,
+            mime_types: held.offer.mime_types.clone(),
+            files,
+            icon: None,
+        })
+    }
+
+    /// What is held as `kind`, and its number.
+    #[cfg(windows)]
+    pub fn held(&self, kind: ClipKind) -> Option<(u32, &Offer)> {
+        (self.held.get(&kind)).map(|held| (held.number, &held.offer))
+    }
+
     /// A distribution's compositor connected: it is told what there is to paste.
     pub fn guest_up(&mut self, guest: Guest) {
         for (kind, held) in &self.held {
             if shared(*kind) {
-                guest.tell(told(*kind, held));
+                guest.tell(self.told(*kind, held, &guest));
             }
         }
         self.guests.insert(guest.id, guest);
@@ -176,7 +223,7 @@ impl Clips {
         };
         if shared(kind) {
             for guest in self.guests.values().filter(|guest| guest.id != from) {
-                guest.tell(told(kind, &held));
+                guest.tell(self.told(kind, &held, guest));
             }
         }
         self.held.insert(kind, held);
@@ -220,7 +267,9 @@ impl Clips {
         let about = files
             .iter()
             .map(|path| {
-                let about = std::fs::metadata(path).ok().filter(|about| about.is_file());
+                let about = std::fs::metadata(path).ok();
+                let folder = about.as_ref().is_some_and(std::fs::Metadata::is_dir);
+                let about = about.filter(std::fs::Metadata::is_file);
                 ClipFile {
                     name: path
                         .file_name()
@@ -228,7 +277,8 @@ impl Clips {
                         .unwrap_or_default(),
                     size: about.as_ref().map_or(0, std::fs::Metadata::len),
                     size_known: about.is_some(),
-                    path: String::new(),
+                    folder,
+                    ..ClipFile::default()
                 }
             })
             .collect();
@@ -252,7 +302,9 @@ impl Clips {
                 return Some(number);
             }
         }
-        self.tell(guest, told(kind, held));
+        if let Some(guest) = self.guests.get(&guest) {
+            guest.tell(self.told(kind, held, guest));
+        }
         Some(held.number)
     }
 
@@ -378,28 +430,19 @@ impl Clips {
             piece: Vec::new(),
             taken: 0,
             ended: false,
+            patience: None,
             _there: there,
         })
     }
 }
 
-fn told(kind: ClipKind, held: &Held) -> Body {
-    Body::ClipOffer(ClipOffer {
-        kind: kind as i32,
-        offer_id: held.number,
-        mime_types: held.offer.mime_types.clone(),
-        files: held
-            .offer
-            .files
-            .iter()
-            .map(|file| ClipFile {
-                // A path of one distribution, or of the host, leads nowhere in another.
-                path: String::new(),
-                ..file.clone()
-            })
-            .collect(),
-        icon: None,
-    })
+/// Opens a file or a folder of the user's for a guest that pastes it and has no path to it.
+#[cfg(any(windows, target_os = "linux"))]
+pub fn open(path: &std::path::Path) -> io::Result<Box<dyn Read + Send>> {
+    if std::fs::metadata(path)?.is_dir() {
+        return Ok(Box::new(dsx_files::folder_stream::Packer::new(path)?));
+    }
+    Ok(Box::new(std::fs::File::open(path)?))
 }
 
 /// Reads a clip of a guest's from beginning to end.
@@ -410,7 +453,18 @@ pub struct ClipReader {
     piece: Vec<u8>,
     taken: usize,
     ended: bool,
+    /// How long a piece may take; `None` where nobody else waits for the reader.
+    patience: Option<Duration>,
     _there: Arc<()>,
+}
+
+impl ClipReader {
+    /// Gives up on an app that does not answer in `patience`: a program of the host waits.
+    #[cfg(windows)]
+    pub fn within(mut self, patience: Duration) -> ClipReader {
+        self.patience = Some(patience);
+        self
+    }
 }
 
 impl Read for ClipReader {
@@ -423,9 +477,16 @@ impl Read for ClipReader {
                 return Ok(0);
             }
             self.guest.tell(Body::ClipRead(self.asks.clone()));
-            let data = self.answers.recv().map_err(|_| {
-                self.ended = true;
-                io::Error::from(io::ErrorKind::BrokenPipe)
+            let answer = match self.patience {
+                Some(patience) => (self.answers.recv_timeout(patience)).map_err(|why| match why {
+                    mpsc::RecvTimeoutError::Timeout => io::ErrorKind::TimedOut,
+                    mpsc::RecvTimeoutError::Disconnected => io::ErrorKind::BrokenPipe,
+                }),
+                None => (self.answers.recv()).map_err(|_| io::ErrorKind::BrokenPipe),
+            };
+            let data = answer.map_err(|why| {
+                self.ended = why == io::ErrorKind::BrokenPipe;
+                io::Error::from(why)
             })?;
             self.ended = data.end || !data.error.is_empty() || data.data.is_empty();
             if !data.error.is_empty() {
@@ -697,6 +758,21 @@ mod tests {
         asks.what = Some(What::File(1));
         assert_eq!(clips.guest_reads(1, asks), Do::Nothing);
         assert!(matches!(to_one.try_recv(), Ok(Body::ClipData(data)) if !data.error.is_empty()));
+    }
+
+    #[test]
+    fn lfr5_a_reader_that_a_program_waits_for_gives_up_on_an_app_that_hangs() {
+        let mut clips = Clips::default();
+        let (one, _to_one) = listening(1);
+        clips.guest_up(one);
+        let Do::Offer(kind, number, _) = clips.guest_offers(1, text_offer(3)) else {
+            panic!("the host is not offered it");
+        };
+        let what = What::MimeType(TEXT.to_owned());
+        let mut reader = clips.host_reads(kind, number, what).unwrap();
+        reader.patience = Some(Duration::from_millis(1));
+        let why = reader.read(&mut [0; 4]).unwrap_err();
+        assert_eq!(why.kind(), io::ErrorKind::TimedOut);
     }
 
     #[test]

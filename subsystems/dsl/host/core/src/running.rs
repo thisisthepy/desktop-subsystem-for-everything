@@ -1,15 +1,15 @@
-//! One service, and one kernel, for each user at a time.
+//! One service for each user at a time, with the kernels it runs.
 //!
-//! The service holds a file while it runs. A service that crashed leaves its kernel to power the
-//! guest off, which has the distributions' disks open until it is done, so the file counts as
-//! held until that kernel is gone too.
+//! The service holds a file while it runs. A service that crashed leaves its kernels to power their
+//! guests off, which have the distributions' disks open until they are done, so the file counts as
+//! held until those kernels are gone too.
 
 use std::io;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus};
 
 use crate::layout;
-use crate::lock::Lock;
+use dsx_files::lock::Lock;
 
 #[cfg(windows)]
 #[path = "running.mingw.rs"]
@@ -18,15 +18,17 @@ mod host;
 #[path = "running.native.rs"]
 mod host;
 
-/// Held while this process runs the user's guest, or keeps it from running.
+/// Held while this process runs the user's distributions, or keeps them from running.
 #[derive(Debug)]
-pub struct Running(#[cfg_attr(windows, allow(dead_code))] Lock);
+pub struct Running(#[cfg_attr(windows, allow(dead_code))] Lock, host::Kernels);
 
 impl Running {
-    /// `None` while another service, or the kernel of one that crashed, runs.
+    /// `None` while another service, or a kernel of one that crashed, runs.
     pub fn take(state: &Path) -> io::Result<Option<Running>> {
         match Lock::take(&layout::running(state))? {
-            Some(lock) if !host::kernel_left(state, false)? => Ok(Some(Running(lock))),
+            Some(lock) if !host::kernel_left(state, false)? => {
+                Ok(Some(Running(lock, host::Kernels::default())))
+            }
             _ => Ok(None),
         }
     }
@@ -35,12 +37,17 @@ impl Running {
     pub fn wait(state: &Path) -> io::Result<Running> {
         let lock = Lock::wait(&layout::running(state))?;
         host::kernel_left(state, true)?;
-        Ok(Running(lock))
+        Ok(Running(lock, host::Kernels::default()))
     }
 
-    /// Starts the kernel's program, which this then stands for as well.
+    /// Starts a kernel's program, which this then stands for as well.
     pub fn start(&self, state: &Path, kernel: &mut Command) -> io::Result<Child> {
-        host::start(&self.0, state, kernel)
+        self.1.start(&self.0, state, kernel)
+    }
+
+    /// The kernel's program with the number `process` ended.
+    pub fn ended(&self, state: &Path, process: u32) {
+        self.1.ended(state, process);
     }
 }
 

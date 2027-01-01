@@ -1,0 +1,42 @@
+Subject: Let one thread at a time read the GPU's drawing back
+
+`screencap` sometimes gave a picture of zeros: one of five pictures, in three of the four runs of
+the image test's system screens on 2026-12-16 (49748962808 and 49754752150). Every thread that
+waits for a device's work, or hands out a fence of it, copies back the buffers the device drew
+into since the last time. It took them from the list of those first and wrote them after that. A
+thread that came in between found the list empty and handed out its fence at once, so whoever
+waited on that fence read a buffer nothing was written into yet.
+
+A thread now waits until the one before it has written what it took. A process with no such buffer
+takes no lock it did not take before.
+
+Applies after 0023 in patches/mesa/guest, on Mesa 224e91e39836d3ca31f80df2e0379e55c70574f8.
+---
+diff --git a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+--- a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
++++ b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+@@ -1880,6 +1880,12 @@ void ResourceTracker::readBackForCpu(VkEncoder* enc, VkDevice device) {
+     {
+         std::lock_guard<std::recursive_mutex> lock(mLock);
+         if (mCpuReadback.empty()) return;
++    }
++    // One thread at a time: while another reads a buffer back, the buffer is not pending any more
++    // and not written yet either, and this thread must not say that the drawing is there.
++    std::lock_guard<std::mutex> turn(mCpuReadbackTurn);
++    {
++        std::lock_guard<std::recursive_mutex> lock(mLock);
+         // Each buffer stays alive while it is read, even if another thread frees its memory.
+         for (void* buffer : mCpuReadback.takePending((uint64_t)device)) {
+             AHardwareBuffer* ahb = static_cast<AHardwareBuffer*>(buffer);
+diff --git a/src/gfxstream/guest/vulkan_enc/ResourceTracker.h b/src/gfxstream/guest/vulkan_enc/ResourceTracker.h
+--- a/src/gfxstream/guest/vulkan_enc/ResourceTracker.h
++++ b/src/gfxstream/guest/vulkan_enc/ResourceTracker.h
+@@ -1012,6 +1012,8 @@ class ResourceTracker {
+     std::unique_ptr<gfxstream::Gralloc> mGralloc = nullptr;
+     // The imported buffers a CPU reads what the GPU draws into, held under mLock.
+     dsx::CpuReadbackSet mCpuReadback;
++    // Held from taking what is pending until it is written. Never taken with mLock held.
++    std::mutex mCpuReadbackTurn;
+     // The imported buffers a CPU writes and the GPU samples, by memory, held under mLock: what
+     // the CPU wrote is copied up before each submit (dsx_cpu_upload.h).
+     std::unordered_map<uint64_t, AHardwareBuffer*> mCpuUploads;

@@ -1,0 +1,78 @@
+diff --git a/guest/OpenglSystemCommon/HvSocketStream.cpp b/guest/OpenglSystemCommon/HvSocketStream.cpp
+index a785cb2..91a05b0 100644
+--- a/guest/OpenglSystemCommon/HvSocketStream.cpp
++++ b/guest/OpenglSystemCommon/HvSocketStream.cpp
+@@ -22,6 +22,7 @@ HvSocketStream::HvSocketStream(size_t buffer_size, uint32_t port)
+ 
+ HvSocketStream::~HvSocketStream() {
+     if (fd_ >= 0) {
++        open_.closing();
+         close(fd_);
+     }
+     free(buffer_);
+@@ -42,6 +43,7 @@ int HvSocketStream::connect(const char*) {
+         return -1;
+     }
+     fd_ = socket_fd;
++    open_.connected(fd_);
+     return 0;
+ }
+ 
+diff --git a/guest/OpenglSystemCommon/HvSocketStream.h b/guest/OpenglSystemCommon/HvSocketStream.h
+index 88bee7c..25d6be1 100644
+--- a/guest/OpenglSystemCommon/HvSocketStream.h
++++ b/guest/OpenglSystemCommon/HvSocketStream.h
+@@ -7,6 +7,7 @@
+ #include <cstddef>
+ #include <cstdint>
+ 
++#include "dsx_open_streams.h"
+ #include "dsx_reply_ahead.h"
+ #include "gfxstream/guest/IOStream.h"
+ 
+ // An IOStream over Linux AF_VSOCK. Hyper-V maps this guest endpoint to the Windows
+@@ -27,6 +28,8 @@ public:
+ 
+ private:
+     bool connected() const;
++    // Hangs the socket up when the process starts over with a new connection.
++    dsx::OpenStream open_;
+     int fd_;
+     uint32_t port_;
+     size_t buffer_size_;
+diff --git a/guest/renderControl_enc/GfxStreamRenderControl.cpp b/guest/renderControl_enc/GfxStreamRenderControl.cpp
+index c480b4d..017b500 100644
+--- a/guest/renderControl_enc/GfxStreamRenderControl.cpp
++++ b/guest/renderControl_enc/GfxStreamRenderControl.cpp
+@@ -85,7 +85,7 @@ static uint64_t getPuid(GfxStreamConnectionManager* mgr) {
+     return sProcUID;
+ }
+ 
+-void renderControlResetProcess() {
++void renderControlResetProcess(void (*beginNew)()) {
+     std::lock_guard<std::mutex> lock(sNeedInitMutex);
+     if (sProcessStream) {
+         sProcessStream->decRef();
+@@ -93,6 +93,7 @@ void renderControlResetProcess() {
+     }
+     sProcUID = 0;
+     sNeedInit = true;
++    beginNew();
+ }
+ 
+ int32_t renderControlInit(GfxStreamConnectionManager* mgr, void* vkInfo) {
+diff --git a/guest/renderControl_enc/GfxStreamRenderControl.h b/guest/renderControl_enc/GfxStreamRenderControl.h
+index 59b38ee..0899885 100644
+--- a/guest/renderControl_enc/GfxStreamRenderControl.h
++++ b/guest/renderControl_enc/GfxStreamRenderControl.h
+@@ -16,7 +16,8 @@ int32_t renderControlInit(GfxStreamConnectionManager* mgr, void* vkInfo);
+ 
+ // Forgets the process's registration with the host renderer (its process pipe and unique id),
+ // after the stream to a renderer that restarted ended: the next connection registers the
+-// process again, with the renderer that answers now.
+-void renderControlResetProcess();
++// process again, with the renderer that answers now. `beginNew` runs in the same step, before
++// any connection can register: what belongs to the old registration ends in it.
++void renderControlResetProcess(void (*beginNew)());
+ 
+ #endif

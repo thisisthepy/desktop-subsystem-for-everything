@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none">
+  <!-- DSW in the tray of Linux: a symbolic icon, on the grid of 16 px -->
+  <defs>
+  <mask id="t11" maskUnits="userSpaceOnUse" x="0" y="0" width="16" height="16">
+  <rect width="16" height="16" fill="#fff"/>
+  <g stroke="#000" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M.5 5.500h15"/>
+  <path d="M2.500 7.500 6.500 11.500M6.500 7.500 2.500 11.500M4.500 9.500v4.500M8.500 14 11.500 9.500 14.500 12.500"/>
+  <circle cx="10.5" cy="3.5" r="0.5" fill="#000" stroke="none"/>
+  <circle cx="12.5" cy="3.5" r="0.5" fill="#000" stroke="none"/>
+  </g></mask>
+  </defs>
+  <g mask="url(#t11)">
+  <g fill="#000000">
+  <rect x="0" y="1" width="16" height="14" rx="3"/>
+  </g>
+  </g></svg>

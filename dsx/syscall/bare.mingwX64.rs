@@ -86,6 +86,171 @@ impl Stopper {
     }
 }
 
+/// The same, for whoever interrupts its processor.
+#[derive(Clone)]
+pub struct Raiser(Stopper);
+
+impl Raiser {
+    pub fn raise(&self, vector: u8) -> Result<()> {
+        // Held until the call is over, as for a stop.
+        let partition = self.0 .0.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(partition) = *partition else {
+            return Ok(());
+        };
+        // A fixed one, at an edge, for the processor whose controller has the number 0.
+        let interrupt = WHV_INTERRUPT_CONTROL {
+            _bitfield: 0,
+            Destination: 0,
+            Vector: vector.into(),
+        };
+        // SAFETY: the partition is there, any thread may ask for this, and the length is the structure's.
+        check("WHvRequestInterrupt", unsafe {
+            WHvRequestInterrupt(
+                partition,
+                &interrupt,
+                size_of::<WHV_INTERRUPT_CONTROL>() as u32,
+            )
+        })
+    }
+}
+
+/// What the platform's emulator of single instructions calls back with: whose instruction it is, and who answers.
+struct Emulated<'e, 'a> {
+    partition: WHV_PARTITION_HANDLE,
+    pool: &'a Pool,
+    page: u64,
+    registers: &'e mut crate::bare::Registers<'a>,
+}
+
+/// The platform's emulator, which does an instruction that reads or writes a device's registers.
+struct Emulator(*mut c_void);
+
+const DONE: i32 = 0;
+const NOT_DONE: i32 = 0x8000_4005_u32 as i32;
+
+impl Emulator {
+    fn new() -> Result<Self> {
+        let callbacks = WHV_EMULATOR_CALLBACKS {
+            Size: size_of::<WHV_EMULATOR_CALLBACKS>() as u32,
+            Reserved: 0,
+            WHvEmulatorIoPortCallback: Some(Self::port),
+            WHvEmulatorMemoryCallback: Some(Self::memory),
+            WHvEmulatorGetVirtualProcessorRegisters: Some(Self::get),
+            WHvEmulatorSetVirtualProcessorRegisters: Some(Self::set),
+            WHvEmulatorTranslateGvaPage: Some(Self::translate),
+        };
+        let mut emulator = std::ptr::null_mut();
+        // SAFETY: the callbacks are there for as long as the program is, and there is room for the handle.
+        check("WHvEmulatorCreateEmulator", unsafe {
+            WHvEmulatorCreateEmulator(&callbacks, &mut emulator)
+        })?;
+        Ok(Self(emulator))
+    }
+
+    /// No instruction does both, and one of a port never comes here.
+    unsafe extern "system" fn port(_: *const c_void, _: *mut WHV_EMULATOR_IO_ACCESS_INFO) -> i32 {
+        NOT_DONE
+    }
+
+    unsafe extern "system" fn memory(
+        context: *const c_void,
+        access: *mut WHV_EMULATOR_MEMORY_ACCESS_INFO,
+    ) -> i32 {
+        // SAFETY: the call that this one is in has nothing else use what it gave as the context, and the access is the
+        // emulator's own.
+        let (it, access) = unsafe { (&mut *context.cast_mut().cast::<Emulated>(), &mut *access) };
+        let is_write = access.Direction != 0;
+        let len = usize::from(access.AccessSize).min(8);
+        let place = access.GpaAddress.wrapping_sub(it.page);
+        if place < PAGE {
+            let [a, b, c, d, ..] = access.Data;
+            let value = is_write.then_some(u32::from_le_bytes([a, b, c, d]));
+            let answer = (it.registers)(place, value);
+            if !is_write {
+                access.Data = u64::from(answer).to_le_bytes();
+            }
+            return DONE;
+        }
+        let done = match is_write {
+            true => it.pool.write(access.GpaAddress, &access.Data[..len]),
+            false => it.pool.read(access.GpaAddress, &mut access.Data[..len]),
+        };
+        done.map_or(NOT_DONE, |()| DONE)
+    }
+
+    unsafe extern "system" fn get(
+        context: *const c_void,
+        names: *const WHV_REGISTER_NAME,
+        count: u32,
+        values: *mut WHV_REGISTER_VALUE,
+    ) -> i32 {
+        // SAFETY: as above, and the names and the room for the values are the emulator's.
+        unsafe {
+            let it = &*context.cast::<Emulated>();
+            WHvGetVirtualProcessorRegisters(it.partition, 0, names, count, values)
+        }
+    }
+
+    unsafe extern "system" fn set(
+        context: *const c_void,
+        names: *const WHV_REGISTER_NAME,
+        count: u32,
+        values: *const WHV_REGISTER_VALUE,
+    ) -> i32 {
+        // SAFETY: as above.
+        unsafe {
+            let it = &*context.cast::<Emulated>();
+            WHvSetVirtualProcessorRegisters(it.partition, 0, names, count, values)
+        }
+    }
+
+    unsafe extern "system" fn translate(
+        context: *const c_void,
+        address: u64,
+        flags: WHV_TRANSLATE_GVA_FLAGS,
+        result: *mut WHV_TRANSLATE_GVA_RESULT_CODE,
+        at: *mut u64,
+    ) -> i32 {
+        let mut found = WHV_TRANSLATE_GVA_RESULT::default();
+        // SAFETY: as above, with room for the two results.
+        unsafe {
+            let it = &*context.cast::<Emulated>();
+            let code = WHvTranslateGva(it.partition, 0, address, flags, &mut found, at);
+            *result = found.ResultCode;
+            code
+        }
+    }
+
+    /// Does the instruction that left for `access`. Whether it could.
+    fn does(
+        &self,
+        mut with: Emulated<'_, '_>,
+        stood: &WHV_VP_EXIT_CONTEXT,
+        access: &WHV_MEMORY_ACCESS_CONTEXT,
+    ) -> Result<bool> {
+        let mut status = WHV_EMULATOR_STATUS::default();
+        // SAFETY: the context is what the callbacks take it for, and all of it outlives the call.
+        check("WHvEmulatorTryMmioEmulation", unsafe {
+            WHvEmulatorTryMmioEmulation(
+                self.0,
+                (&raw mut with).cast_const().cast(),
+                stood,
+                access,
+                &mut status,
+            )
+        })?;
+        // SAFETY: any bits are a number. The lowest one says that it was done.
+        Ok(unsafe { status.AsUINT32 } & 1 != 0)
+    }
+}
+
+impl Drop for Emulator {
+    fn drop(&mut self) {
+        // SAFETY: the handle is this value's own.
+        unsafe { WHvEmulatorDestroyEmulator(self.0) };
+    }
+}
+
 impl Drop for Partition {
     fn drop(&mut self) {
         let stopper = &self.1 .0;
@@ -102,6 +267,10 @@ pub struct Bare<'a> {
     has: Vec<bool>,
     asked: Asked,
     steps: bool,
+    /// The code was given [`EACH`] for its next instruction ([`Bare::tell_of_next`]), and nothing told of that yet.
+    one: bool,
+    /// It had that flag itself then.
+    its_own: bool,
     /// The fault whose handler the processor was sent to last.
     sent: Option<Sent>,
     /// The pages that are looked at, and those of them that the code has for one instruction.
@@ -112,6 +281,8 @@ pub struct Bare<'a> {
     counts: Counts,
     /// The top of the stack as it was last asked for.
     seen: Cell<u64>,
+    /// The page of a device's registers, and who answers there.
+    registers: Option<(u64, crate::bare::Registers<'a>, Emulator)>,
 }
 
 /// A fault whose handler the processor was sent to, and where the code stood.
@@ -124,8 +295,12 @@ struct Sent {
 
 /// The exceptions that are faults: not those of a debugger, and not the interrupt that nothing keeps off.
 const FAULTS: u64 = 0xFFFF_FFFF & !(1 << 1 | 1 << 2 | 1 << 3);
-/// What comes after an instruction that began with [`EACH`] among its flags.
+/// What comes after an instruction that began with [`EACH`] among its flags. A kernel gives itself that flag too, and
+/// has its own handler told of what comes then.
 const STEP: u8 = 1;
+/// Why it came, among those that the register DR6 has: of that flag, or of any reason there is.
+const OF_EACH: u64 = 1 << 14;
+const REASONS: u64 = 0xE00F;
 const EACH: u64 = 1 << 8;
 
 impl<'a> Bare<'a> {
@@ -182,17 +357,33 @@ impl<'a> Bare<'a> {
             has: vec![false; pool.len().div_ceil(VIEW) as usize],
             asked: Asked::Nothing,
             steps: watch == Some(true),
+            one: false,
+            its_own: false,
             sent: None,
             looked_at: Vec::new(),
             open: Vec::new(),
             all: false,
             counts: Counts::default(),
             seen: Cell::new(0),
+            registers: None,
         })
     }
 
     pub fn stopper(&self) -> Result<Stopper> {
         Ok(self.partition.1.clone())
+    }
+
+    pub fn memory(&self) -> u64 {
+        self.pool.len()
+    }
+
+    pub fn answers(&mut self, page: u64, registers: crate::bare::Registers<'a>) -> Result<()> {
+        self.registers = Some((page, registers, Emulator::new()?));
+        Ok(())
+    }
+
+    pub fn raiser(&self) -> Raiser {
+        Raiser(self.partition.1.clone())
     }
 
     pub fn counts(&self) -> Counts {
@@ -415,7 +606,7 @@ impl<'a> Bare<'a> {
     /// One that lets interrupts in keeps them off for one more instruction. A processor that is entered so,
     /// and is to tell of each instruction, tells of one before it did any, and would stay where it is for
     /// ever. So an interrupt may come that one instruction earlier here.
-    fn tell_of_next(&self, stood: &WHV_VP_EXIT_CONTEXT) -> Result<()> {
+    fn tell_of_next(&mut self, stood: &WHV_VP_EXIT_CONTEXT) -> Result<()> {
         const KEPT_OFF: u16 = 1 << 12;
         // SAFETY: any bits are a value of the number.
         if unsafe { stood.ExecutionState.AsUINT16 } & KEPT_OFF != 0 {
@@ -423,10 +614,33 @@ impl<'a> Bare<'a> {
             let kept = self.word(WHvRegisterInterruptState)?;
             self.set_word(WHvRegisterInterruptState, kept & !1)?;
         }
+        // One instruction may leave more than once, and has the flag from here from the second time on.
+        if !std::mem::replace(&mut self.one, true) {
+            self.its_own = stood.Rflags & EACH != 0;
+        }
         if stood.Rflags & EACH == 0 {
             self.set_word(WHvX64RegisterRflags, stood.Rflags | EACH)?;
         }
         Ok(())
+    }
+
+    /// Has the processor go to the code's own handler of [`STEP`], for the `reasons` that the platform told, as if
+    /// nothing had been told here.
+    fn goes_to_its_step(&mut self, at: u64, flags: u64, reasons: u64) -> Result<bool> {
+        let reasons = match reasons & REASONS {
+            0 if flags & EACH != 0 => OF_EACH,
+            reasons => reasons,
+        };
+        // Those of its breakpoints are of this one alone, and the others stay until the code takes them away.
+        let before = self.word(WHvX64RegisterDr6)? & !0xF;
+        self.set_word(WHvX64RegisterDr6, before | reasons)?;
+        let fault = Fault {
+            vector: STEP,
+            code: 0,
+            address: 0,
+            at,
+        };
+        self.go_on_to(&fault, false)
     }
 
     /// Has the run tell of instructions again if it does not, though it is to: an interrupt may give the processor
@@ -544,6 +758,23 @@ impl<'a> Bare<'a> {
                         let write = access.AccessInfo.AsUINT32 & 3 == 1;
                         let (from, at) = (at, access.Gpa);
                         let page = at - at % PAGE;
+                        let device = self.registers.as_mut();
+                        if let Some((page, registers, emulator)) =
+                            device.filter(|(device, ..)| *device == page)
+                        {
+                            let with = Emulated {
+                                partition: self.partition.0,
+                                pool: self.pool,
+                                page: *page,
+                                registers,
+                            };
+                            if emulator.does(with, &context.VpContext, access)? {
+                                continue;
+                            }
+                            return Ok(Left::Broken(format!(
+                                "the code at {from:#x} uses a device's registers in a way that is not known here"
+                            )));
+                        }
                         let is_looked_at = match self.all {
                             true => page < self.pool.len(),
                             false => self.looked_at.contains(&page),
@@ -600,14 +831,24 @@ impl<'a> Bare<'a> {
                         let value = access.Rdx << 32 | access.Rax & mask(4);
                         return Ok(Left::RegisterWrite { number, value });
                     }
-                    // Only a compartment that is watched leaves for one, and it is never the code's own.
+                    // Only a compartment that is watched leaves for one.
                     WHvRunVpExitReasonException if is_step => {
                         // The code may have loaded flags of its own.
                         let flags = context.VpContext.Rflags;
                         self.close()?;
                         if !self.steps {
-                            self.set_word(WHvX64RegisterRflags, flags & !EACH)?;
-                            if self.all {
+                            let was_asked = std::mem::take(&mut self.one);
+                            if was_asked && !self.its_own {
+                                self.set_word(WHvX64RegisterRflags, flags & !EACH)?;
+                            } else {
+                                // A kernel that looks at itself has `syscall` tell of the first instruction that it leads
+                                // to. Without that it would go on there as if a program had called it.
+                                let reasons = context.Anonymous.VpException.ExceptionParameter;
+                                if !self.goes_to_its_step(at, flags, reasons)? {
+                                    return Ok(Left::Broken(NO_WAY.into()));
+                                }
+                            }
+                            if was_asked && self.all {
                                 return Ok(Left::Step { at });
                             }
                             continue;
@@ -901,6 +1142,100 @@ mod tests {
                 }
                 other => panic!("it left for {other:#x} at {:#x}", context.VpContext.Rip),
             }
+        }
+    }
+
+    /// A kernel gives itself the flag that has the processor tell of its next instruction, and calls itself as a program
+    /// does: its own handler is told of where the call leads. A run that is watched has the handler told too, also while
+    /// a page is looked at, and what is asked for here alone comes to no handler.
+    #[test]
+    #[ignore = "needs a hypervisor of the host's"]
+    fn x_nfr7_a_step_that_the_code_asks_for_itself_comes_to_its_own_handler() {
+        use crate::x86_64::Segment;
+        const LEADS: u64 = 0x1100;
+        const HANDLER: u64 = 0x1200;
+        const TABLES: u64 = 0x5000;
+        const SEGMENTS: u64 = 0x8000;
+        const TASK: u64 = 0x8800;
+        const GATES: u64 = 0x9000;
+        const STACK: u64 = 0xB000;
+        const TASK_LEN: u16 = 104;
+        let pool = Pool::create(1 << 20).unwrap();
+        pool.commit(0, 1 << 20).unwrap();
+        let word = |at: u64, word: u64| pool.write(at, &word.to_le_bytes()).unwrap();
+        // Each address is that of the memory.
+        word(TABLES, (TABLES + PAGE) | 3);
+        word(TABLES + PAGE, (TABLES + 2 * PAGE) | 3);
+        word(TABLES + 2 * PAGE, 0x83);
+        word(SEGMENTS + 0x10, 0x0020_9B00_0000_0000);
+        word(SEGMENTS + 0x18, 0x00CF_9300_0000_FFFF);
+        word(
+            SEGMENTS + 0x20,
+            u64::from(TASK_LEN - 1) | TASK << 16 | 0x89 << 40,
+        );
+        // A gate for the kernel's code, which nothing keeps off.
+        word(
+            GATES + 16 * u64::from(STEP),
+            HANDLER | 0x10 << 16 | 0x8E00 << 32,
+        );
+        // mov al, [DATA]; out 0x82, al; pushfq; or word [rsp], 0x100; popfq; syscall; hlt
+        let code = [
+            0x8A, 0x04, 0x25, 0x00, 0x20, 0x00, 0x00, 0xE6, 0x82, 0x9C, 0x66, 0x81, 0x0C, 0x24,
+            0x00, 0x01, 0x9D, 0x0F, 0x05, 0xF4,
+        ];
+        pool.write(CODE, &code).unwrap();
+        // nop; out 0x81, al; hlt
+        pool.write(LEADS, &[0x90, 0xE6, 0x81, 0xF4]).unwrap();
+        // out 0x80, al; hlt
+        pool.write(HANDLER, &[0xE6, 0x80, 0xF4]).unwrap();
+        let value = |reg, word| (reg, Value::Word(word));
+        let segment = |selector, attributes| {
+            Value::Segment(Segment {
+                selector,
+                attributes,
+            })
+        };
+        let table = |base, limit| Table { base, limit };
+        let start = Start {
+            registers: vec![
+                value(Reg::Cr3, TABLES),
+                value(Reg::Cr0, 0x8005_0033),
+                value(Reg::Cr4, 0x620),
+                value(Reg::Efer, 1 | 1 << 8 | 1 << 10 | 1 << 11),
+                (Reg::Cs, segment(0x10, 0xA09B)),
+                (Reg::Ss, segment(0x18, 0xC093)),
+                value(Reg::Rflags, 2),
+                value(Reg::Rip, CODE),
+                value(Reg::Rsp, STACK),
+            ],
+            segments: table(SEGMENTS, 0x2F),
+            gates: table(GATES, 256 * 16 - 1),
+            task: (0x20, table(TASK, TASK_LEN - 1)),
+        };
+        for looks in [false, true] {
+            let mut bare = Bare::new(&pool, Some(false)).unwrap();
+            bare.start(&start).unwrap();
+            // Its calls lead to that code with every flag but this one taken away that a kernel's take.
+            bare.set_word(WHvX64RegisterStar, 0x10 << 32).unwrap();
+            bare.set_word(WHvX64RegisterLstar, LEADS).unwrap();
+            bare.set_word(WHvX64RegisterSfmask, 0x4600).unwrap();
+            let leaves = |bare: &mut Bare<'_>| match bare.run().unwrap() {
+                Left::PortWrite { port, .. } => port,
+                left => panic!("it left for {left:?}, at {:?}", bare.standing().unwrap()),
+            };
+            if looks {
+                bare.look_at(&[(DATA, 1)]).unwrap();
+                assert!(matches!(bare.run().unwrap(), Left::Touch { at: DATA, .. }));
+            }
+            assert_eq!(leaves(&mut bare), 0x82, "looks: {looks}");
+            assert_eq!(leaves(&mut bare), 0x80, "looks: {looks}");
+            let mut frame = [0; 24];
+            let stack = bare.standing().unwrap().stack;
+            pool.read(stack, &mut frame).unwrap();
+            let on_stack = |at: usize| u64::from_le_bytes(frame[at * 8..][..8].try_into().unwrap());
+            assert!((LEADS..=LEADS + 1).contains(&on_stack(0)));
+            assert_ne!(on_stack(2) & EACH, 0, "the flag is still the code's");
+            assert_ne!(bare.word(WHvX64RegisterDr6).unwrap() & OF_EACH, 0);
         }
     }
 

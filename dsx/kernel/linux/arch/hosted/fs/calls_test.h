@@ -22,7 +22,7 @@ bool data_test_keeps(void);
  * that none was mapped, or the page of the fault was not there, or it was mapped with those around it. And with no
  * fault as well: a page whose bytes went with the program that had them was read again.
  */
-enum data_way { WAY_READ, WAY_BROUGHT, WAY_ELSEWHERE, WAY_ABSENT, WAY_AROUND, WAY_AGAIN, WAYS };
+enum data_way { WAY_READ, WAY_BROUGHT, WAY_ELSEWHERE, WAY_ABSENT, WAY_AROUND, WAY_AGAIN, WAY_DRAINED, WAYS };
 void data_test_ways(enum data_way way);
 
 static inline void data_test_way(enum data_way way)

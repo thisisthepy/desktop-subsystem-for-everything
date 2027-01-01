@@ -122,7 +122,7 @@ mod run {
     fn kernel(here: &Path, first: &str) -> Command {
         let mut command = program(here, "dsx-process-kernel");
         command
-            .env("DSX_PROCESS_AHEAD", "take-over")
+            .env_remove("DSX_PROCESS_AHEAD")
             .args(["--orders", "--memory", "96", "--first-files"])
             .arg(here.join("first.cpio"))
             .arg(here.join("vmlinux"))
@@ -138,7 +138,7 @@ mod run {
         };
         let (kept, used) = (count(": empty after"), count(": used after"));
         // Only Windows gives the process of a child that ended to the next one.
-        let taken_over = !cfg!(windows) || ((10..=29).contains(&kept) && used >= 10);
+        let taken_over = !cfg!(windows) || ((18..=30).contains(&kept) && used >= 18);
         taken_over
             && said.contains("children: a program ran itself again and again")
             && said.contains("children: each child had only what was its own")

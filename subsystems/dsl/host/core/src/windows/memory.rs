@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use dsl_windows_protocol::types::{
+use dsx_guest_windows::types::{
     LentBuffer, LentBufferGone, MemoryFrame as ToldFrame, MemoryLayer as ToldLayer,
 };
 use dsx_protocol::control::Rect;

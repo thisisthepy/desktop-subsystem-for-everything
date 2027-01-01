@@ -37,6 +37,7 @@
 #include <linux/wait.h>
 #include <linux/workqueue.h>
 
+#include <asm/aside.h>
 #include <asm/host.h>
 #include <asm/own.h>
 #include <asm/records.h>
@@ -139,13 +140,22 @@ static void someone_waits(void)
 static int give_back(struct page_reporting_dev_info *info, struct scatterlist *list,
 		     unsigned int count)
 {
+	struct hosted_aside free[HOSTED_ASIDES] = {};
 	struct scatterlist *one;
 	unsigned int at;
 
+	BUILD_BUG_ON(PAGE_REPORTING_CAPACITY > HOSTED_ASIDES);
 	hold_first(list, count);
-	/* Pages the host kept are offered again when more are freed. */
 	for_each_sg(list, one, count, at) {
-		if (!hosted_host->memory_free(sg_phys(one), one->length))
+		hosted_used_goes(page_to_pfn(sg_page(one)), get_order(one->length), "reporting");
+		free[at].what = HOSTED_ASIDE_MEMORY_FREE;
+		free[at].at = sg_phys(one);
+		free[at].length = one->length;
+	}
+	hosted_aside(free, count);
+	/* Pages the host kept, and those after them, are offered again when more are freed. */
+	for_each_sg(list, one, count, at) {
+		if (!free[at].result)
 			break;
 		hosted_records_give_back(sg_page(one), get_order(one->length));
 		atomic_long_inc(&calls);
@@ -157,6 +167,13 @@ static int give_back(struct page_reporting_dev_info *info, struct scatterlist *l
 	return at == count ? 0 : -EIO;
 }
 
+/*
+ * Where the kernel's own reporting queues its rounds (schedule_delayed_work()), and so everybody here. A work that
+ * runs is not begun a second time meanwhile only where both come by the same queue: system_wq is another one, though
+ * it goes by the same name.
+ */
+#define rounds	system_percpu_wq
+
 /* It waits two seconds for more to be freed, which is no use to who has no memory. */
 bool hosted_report_now(void)
 {
@@ -165,7 +182,7 @@ bool hosted_report_now(void)
 		return false;
 	if (!delayed_work_pending(&reporting.work))
 		return false;
-	mod_delayed_work(system_wq, &reporting.work, 0);
+	mod_delayed_work(rounds, &reporting.work, 0);
 	return true;
 }
 
@@ -190,22 +207,42 @@ void __wrap___putback_isolated_page(struct page *page, unsigned int order, int m
 
 int __wrap___isolate_free_page(struct page *page, unsigned int order)
 {
-	int pages = __real___isolate_free_page(page, order);
+	int pages;
 
-	if (pages && reporting_now())
+	/* Reporting has it from the allocator's lists. Others look at each page of a piece or a block of pages. */
+	if (!reporting_now() && hosted_records_inside(page, order))
+		return 0;
+	/* The allocator goes through the records of a large block as it takes it, and so may others until it is back. */
+	hosted_records_taken(page, order);
+	pages = __real___isolate_free_page(page, order);
+	if (pages && reporting_now()) {
 		atomic_long_add(pages, &held);
-	else if (pages)
+	} else if (pages) {
 		/* Compaction splits the block itself, to move pages into it. */
 		hosted_records_commit(page_to_pfn(page), 1UL << order);
+	}
 	return pages;
 }
 
 void __wrap___putback_isolated_page(struct page *page, unsigned int order, int mt)
 {
+	bool reporting = reporting_now();
+
+	/*
+	 * Reporting puts up to 32 blocks back one after another. Nobody else waits for the lock for more than one of
+	 * them. The block is on no list yet, and its page block may be of another type after.
+	 */
+	if (reporting && hosted_records_go_under_lock(order)) {
+		struct zone *zone = page_zone(page);
+
+		spin_unlock_irq(&zone->lock);
+		spin_lock_irq(&zone->lock);
+		mt = get_pageblock_migratetype(page);
+	}
 	__real___putback_isolated_page(page, order, mt);
-	if (!reporting_now())
+	if (!reporting)
 		return;
-	hosted_records_put_back(page);
+	hosted_records_put_back(page, order);
 	atomic_long_sub(1L << order, &held);
 	/* Whoever sees the block in `returned` sees it gone from `held` (wait_for_reported()). */
 	smp_mb__after_atomic();
@@ -251,13 +288,54 @@ static struct notifier_block reported_back = {
 /* A round as reporting does it, which `round` calls. NULL until there can be one. */
 static work_func_t reports;
 
-/* A round of reports, and what is done once its blocks are back on the allocator's lists. */
+#if defined(CONFIG_HOSTED_TEST_MEMORY) || defined(CONFIG_HOSTED_TEST_PAGES_USED)
+/* The rounds that are under way, and whether there ever were two at once. */
+static atomic_t under_way = ATOMIC_INIT(0);
+static bool two_at_once;
+
+bool hosted_report_test_two(void)
+{
+	return READ_ONCE(two_at_once);
+}
+
+static void round_begins(void)
+{
+	if (atomic_inc_return(&under_way) == 1)
+		return;
+	WRITE_ONCE(two_at_once, true);
+	if (IS_ENABLED(CONFIG_HOSTED_TEST_PAGES_USED))
+		panic("hosted: a round of reports begins while another one is under way\n");
+}
+
+static void round_ends(void)
+{
+	atomic_dec(&under_way);
+}
+#else
+static inline void round_begins(void)
+{
+}
+
+static inline void round_ends(void)
+{
+}
+#endif
+
+/*
+ * A round of reports, and what is done once its blocks are back on the allocator's lists. There is one at a time:
+ * the pieces that one holds (away.c) are kept in one place for all.
+ */
 static void round(struct work_struct *work)
 {
+	round_begins();
+	hosted_records_tell_again();
 	reports(work);
 	hosted_lists_bound();
 	hosted_small_give_back(reporting.order);
 	hosted_lists_give_back();
+	round_ends();
+	if (hosted_records_stayed())
+		hosted_report_round();
 	/* Also when nothing went: who waited for the round goes on. */
 	hosted_room_came();
 }
@@ -266,13 +344,13 @@ static void round(struct work_struct *work)
 void hosted_report_round(void)
 {
 	if (smp_load_acquire(&reports))
-		schedule_delayed_work(&reporting.work, 2 * HZ);
+		queue_delayed_work(rounds, &reporting.work, 2 * HZ);
 }
 
-#ifdef CONFIG_HOSTED_TEST_MEMORY
+#if defined(CONFIG_HOSTED_TEST_MEMORY) || defined(CONFIG_HOSTED_TEST_SHORTAGE)
 void hosted_report_round_now(void)
 {
-	mod_delayed_work(system_wq, &reporting.work, 0);
+	mod_delayed_work(rounds, &reporting.work, 0);
 	flush_delayed_work(&reporting.work);
 }
 #endif

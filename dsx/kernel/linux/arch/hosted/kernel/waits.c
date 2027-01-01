@@ -25,6 +25,18 @@
  * thread when nobody in the guest began a request for as long.
  *
  *   hosted_waits: long: <thread>|<call>|<for, ms>|<state>|<functions it is in, or what its processor is at>
+ *
+ * For a guest that does not go on, the host asks what every task is at (HOSTED_IRQ_TASKS). The threads of
+ * programs are all told of, and those of the kernel that run or sleep where no signal reaches them:
+ *
+ *   hosted_tasks: task: <thread>|<call>|<for, ms>|<state>|<times it was switched away from>|<carries a processor>|
+ *                 <lock it sleeps for>|<the call's first four arguments>|<functions, or what its processor is at>
+ *   hosted_tasks: process: <pid>|<name>|<mmap_lock's count>|<changes queued>|<applied>|<needed>|<dropped>|<lock>|
+ *                 <open>|<entered>|<left>|<took>|<owed>|<the first changes that wait: guest+pages at flags>
+ *   hosted_tasks: futex: <pid>|<address>|<the value it waits with>|<the value that is there>
+ *
+ * Asked twice, the times a task was switched away from tell one that sleeps from one that goes round. The
+ * functions are numbers without the kernel's symbols, and the first line has where its code begins.
  */
 
 #include <linux/atomic.h>
@@ -35,6 +47,7 @@
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
 #include <linux/kthread.h>
+#include <linux/mm.h>
 #include <linux/mutex.h>
 #include <linux/percpu.h>
 #include <linux/preempt.h>
@@ -42,19 +55,24 @@
 #include <linux/sched.h>
 #include <linux/sched/clock.h>
 #include <linux/sched/debug.h>
+#include <linux/sched/mm.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/task_stack.h>
 #include <linux/stacktrace.h>
 #include <linux/string.h>
 #include <linux/timer.h>
 #include <linux/vmalloc.h>
+#include <linux/workqueue.h>
 
 #include <trace/events/sched.h>
 #include <trace/events/timer.h>
 
+#include <asm/change_queue.h>
 #include <asm/host.h>
+#include <asm/sections.h>
 #include <asm/spent.h>
 #include <asm/syscall.h>
+#include <asm/unistd.h>
 
 #define RECORDS		(1U << 17)
 /* A shorter wait of a thread that nobody named is left out. */
@@ -414,30 +432,37 @@ static bool keep_function(void *to, unsigned long address)
 	return it->count < ARRAY_SIZE(it->at);
 }
 
-static void say_long(struct task_struct *task, unsigned int asks, u64 took, unsigned int state)
+/* The functions that a task sleeps in, or what its processor is at when it does not. */
+static void where_is(struct task_struct *task, unsigned int state, char *where, size_t room)
 {
 	struct functions in = {};
-	char name[2][TASK_COMM_LEN], call[12], where[384];
 	size_t length = 0;
 	unsigned int at;
 
+	where[0] = 0;
 	if (state) {
 		/* It may wake meanwhile, which gives a wrong list at worst. */
 		if (try_get_task_stack(task)) {
 			arch_stack_walk(keep_function, &in, task, NULL);
 			put_task_stack(task);
 		}
-		where[0] = 0;
 		for (at = 0; at < in.count; at++)
-			length += scnprintf(where + length, sizeof(where) - length, "%s%ps",
-					    at ? " < " : "", (void *)in.at[at]);
+			length += scnprintf(where + length, room - length, "%s%ps", at ? " < " : "",
+					    (void *)in.at[at]);
 	} else {
 		unsigned int cpu = task_cpu(task);
 
 		length = cpu == raw_smp_processor_id() ? 0 :
-			hosted_host->processor_doing(cpu, where, sizeof(where) - 1);
-		where[min(length, sizeof(where) - 1)] = 0;
+			hosted_host->processor_doing(cpu, where, room - 1);
+		where[min(length, room - 1)] = 0;
 	}
+}
+
+static void say_long(struct task_struct *task, unsigned int asks, u64 took, unsigned int state)
+{
+	char name[2][TASK_COMM_LEN], call[12], where[384];
+
+	where_is(task, state, where, sizeof(where));
 	pr_info("hosted_waits: long: %d|%d|%s|%s|%s|%llu|%c|%s\n", task->pid, task->tgid,
 		plain(name[0], task->comm), plain(name[1], READ_ONCE(task->group_leader)->comm),
 		call_name(call, sizeof(call), asks), div_u64(took, NSEC_PER_MSEC),
@@ -482,6 +507,168 @@ said:
 			return;
 	}
 	mod_timer(&long_timer, jiffies + msecs_to_jiffies(long_ms));
+}
+
+/* How many tasks and how many processes are told of in one answer, and how many of a queue's changes. */
+#define TASKS_SAID	2048
+#define CHANGES_SAID	4
+
+static bool sleeps_for_good(unsigned int state)
+{
+	return (state & TASK_UNINTERRUPTIBLE) && !(state & TASK_NOLOAD);
+}
+
+/* The line of a task, in `line`. Nothing here waits, whatever the task holds. */
+static void task_line(struct task_struct *task, char *line, size_t room, char *where, size_t where_room)
+{
+	unsigned int asks = READ_ONCE(task->thread.asks), state = READ_ONCE(task->__state);
+	u64 since = READ_ONCE(task->thread.asks_since), now = hosted_spent_now();
+	char name[2][TASK_COMM_LEN], call[12];
+	unsigned long given[6] = {};
+
+	if (asks && asks - 1 < hosted_syscall_count && !(task->flags & PF_KTHREAD))
+		syscall_get_arguments(task, task_pt_regs(task), given);
+	where_is(task, state, where, where_room);
+	snprintf(line, room, "%d|%d|%s|%s|%s|%llu|%c|%lu|%u|%lx|%lx,%lx,%lx,%lx|%s", task->pid, task->tgid,
+		 plain(name[0], task->comm), plain(name[1], READ_ONCE(task->group_leader)->comm),
+		 call_name(call, sizeof(call), asks), asks && now > since ? div_u64(now - since, NSEC_PER_MSEC) : 0,
+		 task_state_to_char(task), task->nvcsw + task->nivcsw, READ_ONCE(task->thread.carried),
+		 READ_ONCE(task->thread.sleeps_for), given[0], given[1], given[2], given[3], where);
+}
+
+static void say_tasks(void)
+{
+	/* The first processor alone is here, in its interrupt. */
+	static char line[640], where[384];
+	struct task_struct *process, *task;
+	unsigned int said = 0, all = 0;
+
+	pr_info("hosted_tasks: the kernel's code begins at %px\n", _stext);
+	rcu_read_lock();
+	for_each_process_thread(process, task) {
+		unsigned int state = READ_ONCE(task->__state);
+
+		if ((task->flags & PF_KTHREAD) && (task == current || (state && !sleeps_for_good(state))))
+			continue;
+		if (all++ >= TASKS_SAID)
+			continue;
+		task_line(task, line, sizeof(line), where, sizeof(where));
+		pr_info("hosted_tasks: task: %s\n", line);
+		said++;
+	}
+	rcu_read_unlock();
+	pr_info("hosted_tasks: %u of %u tasks\n", said, all);
+}
+
+/* What the process of `mm` has yet to do with its memory, in `line`. */
+static void process_line(struct mm_struct *mm, pid_t pid, const char *name, char *line, size_t room)
+{
+	const struct hosted_queue *queue = (const struct hosted_queue *)READ_ONCE(mm->context.queue);
+	unsigned long at, written, applied, capacity;
+	char shown[TASK_COMM_LEN];
+	size_t length;
+
+	length = scnprintf(line, room, "%d|%s|%lx", pid, plain(shown, name),
+			   atomic_long_read(&mm->mmap_lock.count));
+	if (!queue)
+		return;
+	written = READ_ONCE(queue->written);
+	applied = READ_ONCE(queue->applied);
+	capacity = READ_ONCE(queue->capacity);
+	length += scnprintf(line + length, room - length, "|%lu|%lu|%lu|%lu|%x|%x|%lu|%lu|%lu|%lu|", written, applied,
+			    READ_ONCE(queue->needed), READ_ONCE(queue->dropped), READ_ONCE(queue->turn),
+			    READ_ONCE(queue->open), READ_ONCE(queue->entered), READ_ONCE(queue->left),
+			    READ_ONCE(queue->took), READ_ONCE(queue->owed));
+	for (at = applied; capacity && at < written && at < applied + CHANGES_SAID; at++) {
+		const struct hosted_change *change = &queue->changes[at % capacity];
+
+		length += scnprintf(line + length, room - length, " %lx+%lu at %lx %lx", READ_ONCE(change->guest),
+				    READ_ONCE(change->pages), READ_ONCE(change->at), READ_ONCE(change->flags));
+	}
+}
+
+/*
+ * The value that a task's futex has, which it waits with another one for. The page may have to come back to the
+ * kernel for that, so this is behind all the rest, and not done where the process's mappings are held.
+ */
+static void say_futex(struct task_struct *task, struct mm_struct *mm)
+{
+	unsigned int asks = READ_ONCE(task->thread.asks);
+	unsigned long given[6];
+	u32 there;
+
+	if (asks != __NR_futex + 1 || !READ_ONCE(task->__state))
+		return;
+	syscall_get_arguments(task, task_pt_regs(task), given);
+	if (!mmap_read_trylock(mm)) {
+		pr_info("hosted_tasks: futex: %d|%lx|%x|its mappings are held\n", task->pid, given[0], (u32)given[2]);
+		return;
+	}
+	mmap_read_unlock(mm);
+	if (access_process_vm(task, given[0], &there, sizeof(there), 0) == sizeof(there))
+		pr_info("hosted_tasks: futex: %d|%lx|%x|%x\n", task->pid, given[0], (u32)given[2], there);
+	else
+		pr_info("hosted_tasks: futex: %d|%lx|%x|-\n", task->pid, given[0], (u32)given[2]);
+}
+
+/* The task with the lowest number from `from` on, held, or NULL. */
+static struct task_struct *task_from(pid_t from)
+{
+	struct task_struct *task = NULL;
+	struct pid *pid;
+
+	rcu_read_lock();
+	while ((pid = find_ge_pid(from, &init_pid_ns))) {
+		task = pid_task(pid, PIDTYPE_PID);
+		if (task) {
+			get_task_struct(task);
+			break;
+		}
+		from = pid_nr(pid) + 1;
+	}
+	rcu_read_unlock();
+	return task;
+}
+
+static void each_with_memory(bool futexes)
+{
+	static char line[512];
+	struct task_struct *task;
+	unsigned int said = 0;
+	pid_t from = 1;
+
+	while (said < TASKS_SAID && (task = task_from(from))) {
+		struct mm_struct *mm = futexes || thread_group_leader(task) ? get_task_mm(task) : NULL;
+
+		from = task->pid + 1;
+		if (mm && futexes) {
+			say_futex(task, mm);
+		} else if (mm) {
+			process_line(mm, task->pid, task->comm, line, sizeof(line));
+			pr_info("hosted_tasks: process: %s\n", line);
+		}
+		if (mm) {
+			mmput(mm);
+			said++;
+		}
+		put_task_struct(task);
+		cond_resched();
+	}
+}
+
+static void say_processes(struct work_struct *work)
+{
+	each_with_memory(false);
+	each_with_memory(true);
+	pr_info("hosted_tasks: that was all\n");
+}
+static DECLARE_WORK(processes_work, say_processes);
+
+/* The tasks are told of here: a guest that does not go on may have no worker that does. */
+void hosted_tasks_interrupt(void)
+{
+	say_tasks();
+	queue_work(system_unbound_wq, &processes_work);
 }
 
 static int __init waits_start(void)
@@ -570,6 +757,57 @@ static int __init long_test(void)
 	return 0;
 }
 late_initcall_sync(long_test);
+
+/*
+ * nfr4_the_kernel_says_where_every_task_waits_when_asked
+ *
+ * A thread that sleeps where no signal reaches it has a line with its state, the time of its request and the
+ * functions it is in, while it sleeps.
+ */
+static int __init tasks_test(void)
+{
+	struct lasting it = { TASK_UNINTERRUPTIBLE };
+	char *line = kmalloc(1024, GFP_KERNEL), start[48];
+	const char *wrong = NULL, *rest = NULL;
+	struct task_struct *task;
+
+	init_completion(&it.begun);
+	init_completion(&it.over);
+	task = line ? kthread_create(lasts, &it, "hosted_tasks") : ERR_PTR(-ENOMEM);
+	if (IS_ERR(task))
+		panic("hosted_tasks: no thread for the test");
+	get_task_struct(task);
+	wake_up_process(task);
+	wait_for_completion(&it.begun);
+	wait_task_inactive(task, TASK_UNINTERRUPTIBLE);
+	msleep(20);
+	task_line(task, line, 640, line + 640, 384);
+	snprintf(start, sizeof(start), "%d|%d|hosted_tasks|hosted_tasks|other|", task->pid, task->tgid);
+	if (!strstarts(line, start))
+		wrong = "a task is not told of by its name and its request";
+	else
+		rest = line + strlen(start);
+	if (rest && simple_strtoul(rest, NULL, 10) < 10)
+		wrong = "how long its request lasts is not told";
+	else if (rest && !strstr(rest, "|D|"))
+		wrong = "its state is not told";
+	else if (rest && !strrchr(rest, '|')[1])
+		wrong = "the functions that it sleeps in are not told";
+	complete(&it.over);
+	kthread_stop(task);
+	put_task_struct(task);
+	/* All of it once, as the host's question has it. */
+	local_irq_disable();
+	say_tasks();
+	local_irq_enable();
+	say_processes(NULL);
+	pr_info("hosted_tasks: %s: %s\n", wrong ? "FAILED" : "PASSED", wrong ?: "the kernel says where a task waits");
+	if (wrong)
+		pr_info("hosted_tasks: it said: %s\n", line);
+	kfree(line);
+	return 0;
+}
+late_initcall_sync(tasks_test);
 
 /*
  * nfr4_the_kernel_says_whom_a_named_thread_waited_for

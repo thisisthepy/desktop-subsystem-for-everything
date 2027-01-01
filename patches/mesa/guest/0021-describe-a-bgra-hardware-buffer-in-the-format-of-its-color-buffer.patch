@@ -1,0 +1,23 @@
+diff --git a/src/gfxstream/guest/vulkan_enc/AndroidHardwareBuffer.cpp b/src/gfxstream/guest/vulkan_enc/AndroidHardwareBuffer.cpp
+--- a/src/gfxstream/guest/vulkan_enc/AndroidHardwareBuffer.cpp
++++ b/src/gfxstream/guest/vulkan_enc/AndroidHardwareBuffer.cpp
+@@ -91,6 +91,19 @@ VkResult getAndroidHardwareBufferPropertiesANDROID(
+             case AHARDWAREBUFFER_FORMAT_R5G6B5_UNORM:
+                 ahbFormatProps->format = VK_FORMAT_R5G6B5_UNORM_PACK16;
+                 ahbFormatProps->externalFormat = DRM_FORMAT_RGB565;
+                 break;
++            case GFXSTREAM_AHB_FORMAT_B8G8R8A8_UNORM:
++                // A BGRA_8888 buffer (minigbm's ARGB8888) has a BGRA ColorBuffer on the host, so
++                // its image is B8G8R8A8 as well. Without this case the buffer was described as
++                // VK_FORMAT_UNDEFINED with no external format, ANGLE refused an EGL image of it
++                // (EGL_BAD_PARAMETER), and SurfaceFlinger could not make a texture of it: the
++                // mouse pointer's sprite is such a buffer, and a SurfaceFlinger that treats a
++                // buffer it cannot wrap as fatal ended at every boot with a mouse. The name is
++                // gfxstream's own copy of the value (5), as the NDK's AHardwareBuffer header
++                // keeps AHARDWAREBUFFER_FORMAT_B8G8R8A8_UNORM to the vendor one.
++                ahbFormatProps->format = VK_FORMAT_B8G8R8A8_UNORM;
++                ahbFormatProps->externalFormat = DRM_FORMAT_ARGB8888;
++                break;
+             case AHARDWAREBUFFER_FORMAT_R16G16B16A16_FLOAT:
+                 ahbFormatProps->format = VK_FORMAT_R16G16B16A16_SFLOAT;
+                 ahbFormatProps->externalFormat = DRM_FORMAT_ABGR16161616F;

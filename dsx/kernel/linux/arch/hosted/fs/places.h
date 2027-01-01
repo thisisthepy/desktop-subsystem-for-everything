@@ -31,6 +31,16 @@ static inline unsigned long place_at(unsigned long place)
 {
 	return 0;
 }
+
+static inline unsigned long places_rest(void)
+{
+	return 0;
+}
+
+static inline unsigned long places_records(void)
+{
+	return 0;
+}
 #else
 /* Whether the host shows files at all. */
 bool places_exist(void);
@@ -43,6 +53,15 @@ void place_give(unsigned long place);
 
 /* Where a place is, from the start of physical memory. */
 unsigned long place_at(unsigned long place);
+
+/*
+ * Gives the host the memory of the records of places that nothing is shown in, and says of how many bytes. They
+ * are made anew as such a place is taken. May wait for a program of the guest's.
+ */
+unsigned long places_rest(void);
+
+/* How many bytes of records of places are there. */
+unsigned long places_records(void);
 #endif
 
 #endif

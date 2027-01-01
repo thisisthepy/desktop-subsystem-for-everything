@@ -35,14 +35,21 @@ config HOSTED
 	select ARCH_HAS_VDSO_TIME_DATA
 	select ARCH_STACKWALK
 	select ARCH_USES_PG_ARCH_2 if HOSTED_ARM64
+	# A name or another object is held and let go of by one change of its lock and count together, while
+	# the lock is nobody's. Otherwise all who open files of one folder wait for its lock in turn.
+	select ARCH_USE_CMPXCHG_LOCKREF
 	select ARCH_WANT_DEFAULT_BPF_JIT if !HOSTED_WASM
 	select ARCH_WANT_DEFAULT_TOPDOWN_MMAP_LAYOUT if HOSTED_ARM64
 	select ARCH_WANT_FRAME_POINTERS if !HOSTED_WASM
+	# A path is read by words (asm/word-at-a-time.h).
+	select DCACHE_WORD_ACCESS
 	select GENERIC_CPU_DEVICES
 	select GENERIC_GETTIMEOFDAY
 	select GENERIC_IRQ_SHOW
 	select GENERIC_TIME_VSYSCALL
 	select GENERIC_VDSO_OVERFLOW_PROTECT
+	# The records of two words that change together are at multiples of their size (asm/cmpxchg_x86_64.h).
+	select HAVE_ALIGNED_STRUCT_PAGE if HOSTED_X86_64
 	select HAVE_ARCH_MMAP_RND_BITS
 	select HAVE_ARCH_SECCOMP_FILTER
 	select HAVE_ARCH_TRACEHOOK
@@ -144,9 +151,10 @@ config GENERIC_HWEIGHT
 config STACKTRACE_SUPPORT
 	def_bool y
 
+# The tables of pages are small, and so there is one level more of them (asm/pgtable.h).
 config PGTABLE_LEVELS
 	int
-	default 4
+	default 5
 
 config SMP
 	bool "More than one processor"
@@ -176,6 +184,8 @@ config HOSTED_LOCK_WAIT
 	bool "Sleep on the host while a lock is another processor's" if !HOSTED_INSIDE
 	depends on SMP
 	default y if HOSTED_INSIDE
+	# Who wants a mutex or a semaphore waits awake for a moment while its holder runs, before it sleeps.
+	select ARCH_SUPPORTS_ATOMIC_RMW
 	select TRACEPOINTS
 	help
 	  For a kernel whose code runs in the processes of its programs, where the host may keep the
@@ -192,6 +202,27 @@ config HOSTED_TEST_LOCK_WAIT
 	  one for ever, and says what a lock costs that nobody else wants, beside the generic one.
 	  For a kernel that is made to be tested.
 
+config HOSTED_TEST_PAGES_USED
+	bool "End the kernel where a page that is used is taken for a free one"
+	depends on DEBUG_LIST
+	help
+	  Keeps which pages are allocated beside the allocator's own records, and panics where one of them
+	  is allocated once more, or its memory is about to go to the host. Where a list of pages is wrong,
+	  it says who allocated or freed the pages there last and what was done to the list. It also panics
+	  where a list of free pages is changed without the lock of its zone, and where a change of it is not
+	  there as that lock is let go of. For a kernel that is made to be tested: it takes 32 bytes for each
+	  page that was ever used, 7 MiB for the changes, and time for each page that is allocated.
+
+config HOSTED_TEST_ONE_PROCESSOR
+	bool "End the kernel where two run as one processor"
+	depends on HOSTED_LOCK_WAIT
+	help
+	  A lock says who has it by the number of a processor, and the kernel's code runs as a processor on
+	  the host's thread and in the compartment of the program that the thread waits for. Were both to run
+	  at once, or one after the other had finished its work, a lock would keep neither out. Each lock that
+	  is taken or let go of checks that, and the kernel panics with the names of the two.
+	  For a kernel that is made to be tested: every lock costs more.
+
 config NR_CPUS
 	int "The most processors the kernel runs"
 	range 1 1 if !SMP
@@ -203,7 +234,8 @@ config NR_CPUS
 	  many as the host has processors, in all its groups. 8192 is the most any of Linux's
 	  architectures allows (x86-64 with CPUMASK_OFFSTACK). Above 256 the masks of processors
 	  are allocated, as ARM64 has them, as large as the processors there are, so that one is
-	  not too large for a kernel stack.
+	  not too large for a kernel stack. The record of each thread has a mask of its own that
+	  is as long as this number says, whatever processors there are.
 
 config HOSTED_GRANULE_16K
 	bool "The host maps the kernel's memory in pages of 16 KiB"
@@ -232,6 +264,14 @@ config HOSTED_DISK
 	  Files in the folders the host shares can be disks to read only, named on the kernel's
 	  command line. A file system on one uses the host's own pages of the file. A disk the
 	  guest writes is encrypted with a key the host gives for it.
+
+config HOSTED_LATER
+	def_bool y
+	depends on XFS_FS=y && BTRFS_FS=y && VFAT_FS=y && PROC_FS && !ASYNC_CORE && !HOSTED_WASM
+	help
+	  XFS, Btrfs and VFAT begin as the first disk with one is mounted, and not as the kernel
+	  starts. What adds up the blocks of a RAID begins with Btrfs, unless another part of the
+	  kernel (ASYNC_CORE) needs it as well.
 
 config HOSTED_DATA
 	bool "The guest's data, with what its files hold in files of the host"
@@ -277,6 +317,16 @@ config HOSTED_FENCE
 	  The device /dev/dsa_sync, for the guest's driver of a GPU whose work a program of the
 	  host does: it gives out sync files at once and signals them when the host is done.
 
+config HOSTED_RENDER_NODE
+	bool "A render node where a program of the host draws"
+	depends on DRM
+	select DMA_SHARED_BUFFER
+	help
+	  /dev/dri/renderD128, for a guest whose programs look for a GPU by its render node, as
+	  those of a Linux distribution do. It is there only when the host has a program for the
+	  link "graphics", which the guest's own Vulkan driver draws through. The node itself gives
+	  only names for the pictures drawn there (asm/hosted_picture.h).
+
 config HOSTED_SU_GUARD
 	bool "Show the guest's su only to the users the host allows"
 	depends on SECURITY && SECURITYFS
@@ -287,9 +337,33 @@ config HOSTED_SU_GUARD
 	  drives it through /sys/kernel/security/dsa_su/control. CONFIG_LSM has to name it,
 	  before selinux, so that what is hidden is missing and not refused.
 
+config HOSTED_SELINUX_AND_APPARMOR
+	bool "Have SELinux and AppArmor at work together"
+	depends on SECURITY_SELINUX && SECURITY_APPARMOR
+	help
+	  Linux starts one of the two and leaves the other out. With this both start when CONFIG_LSM
+	  (or lsm=) names both, and a call is allowed only when both allow it. For a guest that has
+	  Android with its SELinux policy beside a distribution with its AppArmor profiles. SELinux
+	  has to be named first: where a program asks for a label and does not say whose, as with
+	  SO_PEERSEC, the first one answers, and binder's calls carry SELinux's alone.
+
+config HOSTED_STATES
+	bool
+
+config HOSTED_SAID_STATES
+	bool "Let the guest's programs say which app's windows the user sees"
+	select HOSTED_STATES
+	help
+	  A device, dsx-state, to which the guest's program that shows windows writes when the user
+	  sees no window of a process any more and when one again, and the one that plays sound
+	  when a process is heard. The host gives a process that is away a lower priority, unless a
+	  process of the same cgroup is heard, or a sound of nobody knows whom. For a guest without a manager of apps that writes oom_score_adj for this, such as
+	  a Linux distribution.
+
 config HOSTED_PROCESS_STATES
 	bool "Tell the host which of the guest's processes the user uses"
 	select TRACEPOINTS
+	select HOSTED_STATES
 	help
 	  For a guest whose manager of apps writes each process's oom_score_adj when its state
 	  changes, on Android's scale: up to 200 the user notices it, from 900 on it does nothing
@@ -412,6 +486,20 @@ config HOSTED_TEST_RESIDENT
 	  kernel are those of one that ships. HOSTED_TEST_SPENT takes some 20 MiB: do not have both when
 	  the totals matter. For a kernel that is made to be measured.
 
+config HOSTED_TEST_SHORTAGE
+	bool "Choose what the kernel does as the host's memory runs short"
+	depends on PAGE_REPORTING && MMU && !HOSTED_WASM
+	help
+	  With hosted_shortage_test= on its command line the kernel does only some of what it does then, each
+	  time and however little there is to take,
+	  to find which of them something comes of: "files" drops files that nobody used lately, "walks"
+	  gives back new pages that no program used, and "round" tells the host at once of what is free.
+	  Several are named with commas between them, and "none" is none of them. With "used" files that
+	  were used lately go too, and with "look" every table of every program is compared with the
+	  records of the pages it names, before and after. hosted_shortage_again= has the kernel told
+	  of a shortage every so many milliseconds, whatever memory the host has. For a kernel that is
+	  made to be tested.
+
 config HOSTED_TEST_DATA_CALLS
 	bool "Count what files of /data cost the host"
 	depends on HOSTED_DATA && PROC_FS && TRACEPOINTS
@@ -464,7 +552,8 @@ config HOSTED_TEST_PROCESS_STATES
 	  Checks, once as the kernel starts, that the host is told once what a process is to the user
 	  each time its oom_score_adj says something else, that a system process that carries the
 	  sound counts as noticed, by the whole name of its program's file, and that a process that
-	  is waited for does too. For a kernel that is made to be tested.
+	  is waited for does too. With HOSTED_SAID_STATES also what is said of a process whose
+	  windows the user does not see. For a kernel that is made to be tested.
 
 config HOSTED_TEST_GRAPHICS_MEMORY
 	bool "Test who gets the guest's graphics memory"

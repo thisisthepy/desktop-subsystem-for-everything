@@ -89,6 +89,9 @@ struct Seat {
     asked: Mutex<Option<Asked>>,
     /// The processor's own thread, or the thread that has the number now.
     thread: Mutex<Option<Thread>>,
+    /// How often that thread was woken. A park may end without one.
+    #[cfg(test)]
+    wakes: AtomicU32,
 }
 
 impl Seat {
@@ -167,6 +170,8 @@ impl Seat {
     fn wake(&self) {
         let thread = self.thread.lock().unwrap_or_else(|held| held.into_inner());
         if let Some(thread) = &*thread {
+            #[cfg(test)]
+            self.wakes.fetch_add(1, Ordering::SeqCst);
             thread.unpark();
         }
     }
@@ -250,13 +255,18 @@ impl Seats {
     }
 
     /// Who has the number `index`, plus 1, has the lock at `word`, and no place among those that wait
-    /// for it. The number of the one that has waited longest, or 0 when none has a place.
+    /// for it. The number of the one that has waited longest, or 0 when none has a place, with [`FIRST`]
+    /// where that was `index` until now.
     pub(crate) fn got(&self, index: usize, word: *const AtomicU32) -> u32 {
         let word = word as u64;
+        let longest = |places: &[Place]| {
+            let one = places.iter().find(|place| place.word == word);
+            one.map(|place| place.index)
+        };
         let mut places = self.places();
+        let first = longest(&places) == Some(index);
         places.retain(|place| place.word != word || place.index != index);
-        let longest = places.iter().find(|place| place.word == word);
-        longest.map_or(0, |place| place.index as u32 + 1)
+        longest(&places).map_or(0, |index| index as u32 + 1) | if first { FIRST } else { 0 }
     }
 
     /// A number for the calling thread, which is no processor's and takes locks of the kernel's. The
@@ -340,6 +350,31 @@ impl Seats {
         }
     }
 
+    /// The lock that `processor` sleeps for, and who has it as its word says, for a report of one that stands
+    /// still. `None` when it sleeps for none.
+    pub(crate) fn sleeps_for(&self, processor: usize) -> Option<String> {
+        // A lock that somebody sleeps for stays, but one that was got just now may go: only a place says that
+        // somebody waits still, and `got` waits until this is over.
+        let Ok(places) = self.places.try_lock() else {
+            return Some("somebody has the list of those that sleep for locks".to_owned());
+        };
+        let at = (self.seats.get()?.get(processor)?.word).load(Ordering::SeqCst);
+        if !(places.iter()).any(|place| place.word == at && place.index == processor) {
+            return (at != 0).then(|| format!("it sleeps for the word at {at:#x}, with no place"));
+        }
+        // SAFETY: as above.
+        let word = unsafe { &*(at as *const AtomicU32) }.load(Ordering::SeqCst);
+        let who = match word & OWNER {
+            0 => "nobody".to_owned(),
+            owner if owner as usize == processor + 1 => "itself".to_owned(),
+            owner if owner as usize <= self.processors => format!("processor {}", owner - 1),
+            owner => format!("thread {} that is no processor", owner - 1),
+        };
+        Some(format!(
+            "it sleeps for the lock at {at:#x}, whose word is {word:#x}: {who} has it"
+        ))
+    }
+
     /// A task sleeps for what the thread that is inside for `processor` has, and no word here is waited
     /// for. Whether the host kept the thread from running: it is run from here on, until it comes out.
     /// One that nothing keeps back is left as it is, since such a lock may be wanted often.
@@ -387,10 +422,35 @@ impl Seats {
 }
 
 /// The bits of a lock's word, as the kernel has them (`asm/change_queue.h`): who has it, whether somebody
-/// sleeps, and from which bit on who gets it next.
+/// waits awake, whether somebody sleeps, and from which bit on who gets it next or, with the last bit, how
+/// often it was taken since the one that has waited longest is that.
 const OWNER: u32 = 0x3fff;
+const AWAKE: u32 = 0x4000;
 const SLEEPS: u32 = 0x8000;
 const NEXT: u32 = 16;
+const COUNTS: u32 = 1 << 31;
+
+/// After how many of those times that one is woken, and after how many it is made the next.
+const WAKES: u32 = 16;
+const PASSES: u32 = 64;
+
+/// What [`Seats::got`] says beside a number: who asked had waited longest.
+const FIRST: u32 = 1 << 31;
+
+/// Who gets the lock next, or 0 where the word names nobody.
+fn next_of(word: u32) -> u32 {
+    if word & COUNTS != 0 {
+        return 0;
+    }
+    word >> NEXT
+}
+
+fn passed_of(word: u32) -> u32 {
+    if word & COUNTS == 0 {
+        return 0;
+    }
+    word >> NEXT & OWNER
+}
 
 /// How often a waiter looks before it sleeps, as in the kernel (`asm/change_queue.h`).
 const LOOKS: u32 = if cfg!(target_arch = "aarch64") {
@@ -398,6 +458,9 @@ const LOOKS: u32 = if cfg!(target_arch = "aarch64") {
 } else {
     128
 };
+/// How often while the same one has the lock, and how often in all.
+const SAME: u32 = 2 * LOOKS;
+const MOST: u32 = 8 * LOOKS;
 
 fn put(word: &AtomicU32, old: u32, new: u32) -> bool {
     word.compare_exchange(old, new, Ordering::SeqCst, Ordering::SeqCst)
@@ -408,7 +471,8 @@ impl Seats {
     /// Whoever has the number `me` takes the lock that `word` is, as the kernel's
     /// `hosted_spin_lock_slow()` does. `sleep` is its sleep while the word has a value, for an owner.
     fn take(&self, word: &AtomicU32, me: u32, mut sleep: impl FnMut(u32, u64)) {
-        let (mut place, mut looks) = (false, 0);
+        let (mut place, mut mine, mut asked) = (false, false, false);
+        let (mut same, mut looks, mut last) = (0, 0, 0);
         loop {
             let seen = word.load(Ordering::SeqCst);
             let owner = seen & OWNER;
@@ -417,42 +481,75 @@ impl Seats {
             }
             if owner == 0 {
                 let sleeps = if place { SLEEPS } else { seen & SLEEPS };
-                if !put(word, seen, me | sleeps) {
+                let passed = (passed_of(seen) + 1).min(PASSES);
+                let count = match sleeps {
+                    0 => 0,
+                    _ => COUNTS | passed << NEXT,
+                };
+                if !put(word, seen, me | sleeps | count) {
                     continue;
                 }
-                if sleeps != 0 {
+                // One that said that somebody waits, and had no place yet, sees to it that it is so.
+                if sleeps != 0 && (place || asked || passed == PASSES) {
                     self.settle(word, me, false);
                 }
                 return;
             }
             debug_assert!(owner != me, "the thread has the lock already");
-            if seen & SLEEPS == 0 {
-                if !place && looks < LOOKS {
-                    looks += 1;
-                    std::hint::spin_loop();
-                } else {
-                    word.fetch_or(SLEEPS, Ordering::SeqCst);
+            if owner != last {
+                (last, same) = (owner, 0);
+            }
+            if same < SAME && looks < MOST {
+                if seen & (AWAKE | SLEEPS) == SLEEPS {
+                    mine |= put(word, seen, seen | AWAKE);
                 }
+                (same, looks) = (same + 1, looks + 1);
+                std::hint::spin_loop();
+                continue;
+            }
+            if mine && seen & AWAKE != 0 {
+                mine = !put(word, seen, seen & !AWAKE);
+                continue;
+            }
+            if seen & SLEEPS == 0 {
+                asked = true;
+                word.fetch_or(SLEEPS, Ordering::SeqCst);
                 continue;
             }
             sleep(seen, u64::from(owner));
             place = true;
+            (same, looks) = (0, 0);
         }
     }
 
     /// Who has the number `me` has the lock, and its word says that somebody waits, as the kernel's
     /// `settle()` has it: one that was not `given` the lock makes the one that has waited longest the
-    /// next, and when nobody waits the word says so.
+    /// next where that was passed by often enough, and when nobody waits the word says so.
     fn settle(&self, word: &AtomicU32, me: u32, given: bool) {
         let index = me as usize - 1;
-        let next = self.got(index, word);
-        if next != 0 {
-            if !given {
-                put(word, me | SLEEPS, me | SLEEPS | next << NEXT);
+        let said = self.got(index, word);
+        let next = said & OWNER;
+        loop {
+            let seen = word.load(Ordering::SeqCst);
+            let new = if next == 0 {
+                me
+            } else if given {
+                // It may have said itself that it waits awake.
+                me | SLEEPS
+            } else if said & FIRST != 0 {
+                me | seen & (AWAKE | SLEEPS)
+            } else if passed_of(seen) >= PASSES {
+                me | seen & (AWAKE | SLEEPS) | next << NEXT
+            } else {
+                return;
+            };
+            if put(word, seen, new) {
+                break;
             }
+        }
+        if next != 0 {
             return;
         }
-        put(word, me | SLEEPS, me);
         // One that got its place since may have said so before the word was changed here.
         if self.got(index, word) != 0 {
             word.fetch_or(SLEEPS, Ordering::SeqCst);
@@ -464,9 +561,15 @@ impl Seats {
         loop {
             let had = word.load(Ordering::SeqCst);
             debug_assert_eq!(had & OWNER, me);
-            let next = had >> NEXT;
-            if put(word, had, next | had & SLEEPS) {
-                if had & !OWNER != 0 {
+            let next = next_of(had);
+            let new = match next {
+                0 => had & !OWNER,
+                _ => next | had & (AWAKE | SLEEPS),
+            };
+            if put(word, had, new) {
+                // One that waits awake takes it, and to wake another takes longer than that.
+                let wakes = had & AWAKE == 0 || passed_of(had) == WAKES;
+                if next != 0 || had & SLEEPS != 0 && wakes {
                     self.kick(word, u64::from(next));
                 }
                 return;
@@ -593,6 +696,35 @@ mod tests {
         seats.let_go(word, processor as u32 + 1);
     }
 
+    /// A report of a processor that stands still says which lock it sleeps for and who has that, also when it has
+    /// it itself, which is the one case where nobody ever lets it go.
+    #[test]
+    fn nfr5_a_processor_that_sleeps_for_a_lock_says_who_has_it() {
+        for (owner, who) in [
+            (3, "processor 2"),
+            (1, "itself"),
+            (4, "thread 3 that is no processor"),
+        ] {
+            // A processor has one thread for good, so each round has processors of its own.
+            let seats = seats(3);
+            let had = owner | SLEEPS;
+            let lock = AtomicU32::new(had);
+            assert_eq!(seats.sleeps_for(0), None);
+            let says = std::thread::scope(|scope| {
+                scope.spawn(|| seats.wait(0, (&lock, had), 0, None, true));
+                sleeps(&seats, 0, &lock);
+                let says = seats.sleeps_for(0);
+                lock.store(1, Ordering::SeqCst);
+                seats.kick(&lock, ALL);
+                says
+            });
+            let says = says.expect("it sleeps for the lock");
+            assert!(says.ends_with(&format!("{had:#x}: {who} has it")), "{says}");
+            seats.got(0, &lock);
+            assert_eq!(seats.sleeps_for(0), None);
+        }
+    }
+
     #[test]
     fn xfr33_more_waiters_than_processors_each_get_a_lock_that_others_take_without_a_pause() {
         const ROUNDS: usize = 200;
@@ -627,12 +759,51 @@ mod tests {
         assert_eq!(lock.load(Ordering::SeqCst), 0);
     }
 
+    /// One lets go of the lock just as the other one said that it is about to sleep. Whichever of the two is
+    /// faster, once nobody waits any more the word says nothing: who only tries a lock looks for that.
+    #[test]
+    fn xfr33_a_lock_that_nobody_waits_for_says_so() {
+        const ROUNDS: usize = 20_000;
+        let seats = seats(2);
+        let lock = AtomicU32::new(0);
+        let both = std::sync::Barrier::new(2);
+        // Told at the end: the other one would wait for ever for one that gave up between.
+        let mut left = None;
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..ROUNDS {
+                    both.wait();
+                    take(&seats, &lock, 1);
+                    let_go(&seats, &lock, 1);
+                    both.wait();
+                }
+            });
+            for round in 0..ROUNDS {
+                take(&seats, &lock, 0);
+                both.wait();
+                while lock.load(Ordering::SeqCst) & SLEEPS == 0 {
+                    std::hint::spin_loop();
+                }
+                let_go(&seats, &lock, 0);
+                both.wait();
+                let word = lock.swap(0, Ordering::SeqCst);
+                if word != 0 {
+                    left.get_or_insert((round, word));
+                }
+            }
+        });
+        assert_eq!(
+            left, None,
+            "the first round that left something in the word, and what"
+        );
+    }
+
     /// Processor 0 waits for a lock that two others take again and again, and an interrupt comes to it
     /// whenever the lock is let go of, so it is in its interrupt then and not asleep. When it looks at
     /// the lock again, one of the others is already the next.
     #[test]
     fn xfr33_a_waiter_that_interrupts_keep_from_sleeping_has_a_limit_to_being_passed_by() {
-        const ENOUGH: usize = 50;
+        const ENOUGH: usize = 2 * PASSES as usize;
         // The fourth has the lock first.
         let seats = seats(4);
         let lock = AtomicU32::new(0);
@@ -691,23 +862,87 @@ mod tests {
                     Some(release) => release.send(()).unwrap(),
                     None => let_go(&seats, &lock, owner),
                 }
-                let mut now = owner as u32 + 1;
-                while now == 0 || now == owner as u32 + 1 {
+                // The same one may be the first again.
+                let next = loop {
+                    if lock.load(Ordering::SeqCst) & OWNER == 1 {
+                        break 0;
+                    }
+                    if let Ok(next) = had.try_recv() {
+                        break next;
+                    }
                     std::thread::yield_now();
-                    now = lock.load(Ordering::SeqCst) & OWNER;
-                }
-                if now == 1 {
+                };
+                if next == 0 {
                     break;
                 }
                 passed += 1;
-                owner = had.recv().unwrap();
+                owner = next;
                 other = 3 - owner;
                 sleeps(&seats, other, &lock);
             }
             over.store(true, Ordering::SeqCst);
         });
-        // None was before it, and one may be faster.
-        assert!(passed <= 1, "it was passed by {passed} times");
+        // None was before it.
+        assert!(passed <= PASSES as usize, "it was passed by {passed} times");
+    }
+
+    /// To wake one that sleeps takes far longer than another one has the lock. While somebody waits awake
+    /// nobody is woken for it, but for the one that was passed by often.
+    #[test]
+    fn nfr4_a_lock_that_somebody_waits_awake_for_wakes_nobody() {
+        let seats = seats(2);
+        let me = 2;
+        let wakes = |had: u32| {
+            let lock = AtomicU32::new(had);
+            seats.has_place(0, &lock);
+            // It sleeps for the lock, and its thread is this one.
+            let seat = seats.seat(0).unwrap();
+            seat.is_mine();
+            seat.word
+                .store(std::ptr::from_ref(&lock) as u64, Ordering::SeqCst);
+            seats.let_go(&lock, me);
+            seat.word.store(0, Ordering::SeqCst);
+            seats.got(0, &lock);
+            // Not by when a park of this thread is over: a park may end for no wake of its own.
+            let woken = seat.wakes.swap(0, Ordering::SeqCst);
+            (lock.load(Ordering::SeqCst), woken)
+        };
+        let count = |passed: u32| COUNTS | passed << NEXT;
+        assert_eq!(wakes(me | SLEEPS), (SLEEPS, 1));
+        let held = SLEEPS | AWAKE | count(3);
+        assert_eq!(wakes(me | held), (held, 0));
+        let often = SLEEPS | AWAKE | count(WAKES);
+        assert_eq!(wakes(me | often), (often, 1));
+        // One that was made the next has the lock, whoever is awake.
+        let next = me | SLEEPS | AWAKE | 1 << NEXT;
+        assert_eq!(wakes(next), (1 | SLEEPS | AWAKE, 1));
+    }
+
+    /// One that takes the lock beside others that sleep counts that, and only the one that has waited
+    /// longest has the count begin anew.
+    #[test]
+    fn xfr33_the_one_that_waited_longest_is_the_next_after_it_was_passed_by_often() {
+        let seats = seats(3);
+        let lock = AtomicU32::new(SLEEPS);
+        seats.has_place(0, &lock);
+        for passed in 1..PASSES {
+            take(&seats, &lock, 2);
+            let held = 3 | SLEEPS | COUNTS | passed << NEXT;
+            assert_eq!(lock.load(Ordering::SeqCst), held);
+            let_go(&seats, &lock, 2);
+        }
+        take(&seats, &lock, 2);
+        assert_eq!(lock.load(Ordering::SeqCst), 3 | SLEEPS | 1 << NEXT);
+        let_go(&seats, &lock, 2);
+        assert_eq!(lock.load(Ordering::SeqCst), 1 | SLEEPS);
+        seats.settle(&lock, 1, true);
+        assert_eq!(lock.load(Ordering::SeqCst), 1);
+        // The first of two that wait has the lock: the other one is the first from here on.
+        lock.store(1 | SLEEPS | COUNTS | 9 << NEXT, Ordering::SeqCst);
+        seats.has_place(0, &lock);
+        seats.has_place(1, &lock);
+        seats.settle(&lock, 1, false);
+        assert_eq!(lock.load(Ordering::SeqCst), 1 | SLEEPS);
     }
 
     #[test]
@@ -811,7 +1046,7 @@ mod tests {
             assert_eq!(last, [1, 3]);
             // One that came back has its place until it says that it has the lock.
             assert_eq!(seats.got(1, &word), 1);
-            assert_eq!(seats.got(0, &word), 3);
+            assert_eq!(seats.got(0, &word), 3 | FIRST);
         });
     }
 

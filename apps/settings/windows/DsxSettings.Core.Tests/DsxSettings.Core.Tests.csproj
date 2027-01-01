@@ -14,9 +14,23 @@
     <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" PrivateAssets="all" />
   </ItemGroup>
 
+  <!-- What setup does about this app, which is a program that no test can take apart. -->
+  <ItemGroup>
+    <Compile Include="..\..\..\..\dsx\setup\window.mingw\SettingsAfterSetup.cs" Link="Setup\SettingsAfterSetup.cs" />
+    <Compile Include="..\..\..\..\dsx\setup\window.mingw\tests\Fr1SetupSettingsOpeningTests.cs" Link="Setup\Fr1SetupSettingsOpeningTests.cs" />
+  </ItemGroup>
+
   <!-- The pages as they are written, for the test of the words that are not in the texts. -->
   <ItemGroup>
-    <EmbeddedResource Include="..\DsxSettings\*.xaml" LogicalName="pages/%(Filename).xaml" WithCulture="false" />
+    <EmbeddedResource Include="..\DsxSettings\**\*.xaml" LogicalName="pages/%(Filename).xaml" WithCulture="false" />
+    <EmbeddedResource Include="..\..\..\..\dsx\settings\window.mingw\*.xaml" LogicalName="pages/%(Filename).xaml" WithCulture="false" />
+  </ItemGroup>
+
+  <!-- The tests of the window that every settings app shares. -->
+  <Import Project="..\..\..\..\dsx\settings\window.mingw\tests\Tests.props" />
+
+  <ItemGroup>
+    <Using Include="Dsx.Setup.UiLanguage" Alias="UiLanguage" />
   </ItemGroup>
 
   <ItemGroup>

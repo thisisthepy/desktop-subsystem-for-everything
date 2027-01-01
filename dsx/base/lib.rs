@@ -34,6 +34,7 @@
 //! - [`percent`]: percent-encoded text.
 //! - `permissions` (macOS): the user's permission for the camera and the microphone.
 //! - [`png`]: PNG images in and out.
+//! - `process_states` (Linux, as a guest): which processes' windows the user sees, and which are heard.
 //! - [`resize_trace`]: a trace of where the time goes between a window taking a new size and
 //!   showing a frame of it.
 //! - [`sandbox`]: when a guest is a sandbox, and how its apps are named then.
@@ -44,6 +45,7 @@
 //! - `user` (Windows): the host's users, their tokens and the sessions they are signed in to.
 //! - `user_folders` (Windows): where a user's own folders are, whoever started the program.
 //! - `wait` (Windows): timed waits on kernel objects that never end before their deadline.
+//! - [`web_link`]: which links of a guest the host opens in the user's browser.
 //! - [`wiped_heap`]: a program's heap whose blocks are overwritten as they are let go of.
 
 pub mod allowed;
@@ -89,8 +91,12 @@ pub mod percent;
 #[path = "permissions.macos.rs"]
 pub mod permissions;
 pub mod png;
+#[cfg(target_os = "linux")]
+#[path = "process_states.linux.rs"]
+pub mod process_states;
 pub mod resize_trace;
 pub mod sandbox;
+pub mod secret;
 #[cfg(target_os = "macos")]
 #[path = "security.macos.rs"]
 pub mod security;
@@ -105,6 +111,7 @@ pub mod user_folders;
 #[cfg(windows)]
 #[path = "wait.mingw.rs"]
 pub mod wait;
+pub mod web_link;
 #[cfg(windows)]
 #[path = "windows_build.mingw.rs"]
 pub mod windows_build;

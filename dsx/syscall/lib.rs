@@ -59,6 +59,10 @@ pub mod compartment;
 #[path = "compartment.linuxX64.rs"]
 pub mod compartment;
 pub mod counter;
+#[path = "defences_x86_64.rs"]
+pub mod defences;
+#[path = "defences_aarch64.rs"]
+pub mod defences_arm64;
 // The instructions of the ARM64 way are built and tested on every ARM64 host.
 #[cfg(any(all(windows, target_arch = "x86_64"), target_arch = "aarch64"))]
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
@@ -125,7 +129,7 @@ pub mod trap;
 pub mod x86_64;
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-pub use channel::{Call, Channel, Frame, Reply, Request, DEBUG_PAIRS, KEYS};
+pub use channel::{Call, Channel, Frame, Reply, Request, ALL_WENT, DEBUG_PAIRS, KEYS};
 #[cfg(feature = "counts")]
 #[cfg(any(
     all(windows, any(target_arch = "x86_64", target_arch = "aarch64")),

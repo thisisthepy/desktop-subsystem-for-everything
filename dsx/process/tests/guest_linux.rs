@@ -1972,6 +1972,18 @@ fn nfr1_a_change_of_memory_wakes_no_other_thread() {
 
 /// What is looked at is the descriptors and the mappings a guest process has while its program
 /// waits, not what a program could do to get others.
+/// The host says that a process ended only once its core is written, which takes long with a guest's memory.
+#[test]
+#[ignore = "needs a kernel image and a static host process (DSX_TEST_KERNEL_IMAGE, DSX_TEST_PROCESS_KERNEL)"]
+fn nfr5_the_host_writes_no_core_of_a_guest_process() {
+    while_it_runs("guest-core", |guest| {
+        let limits = std::fs::read_to_string(format!("/proc/{guest}/limits")).unwrap();
+        let core = (limits.lines()).find(|line| line.starts_with("Max core file size"));
+        let words: Vec<_> = core.unwrap().split_whitespace().skip(4).take(2).collect();
+        assert_eq!(words, ["1", "1"], "{limits}");
+    });
+}
+
 #[test]
 #[ignore = "needs a kernel image and a static host process (DSX_TEST_KERNEL_IMAGE, DSX_TEST_PROCESS_KERNEL)"]
 fn fr49_a_guest_process_has_no_descriptor_of_the_kernels_memory() {

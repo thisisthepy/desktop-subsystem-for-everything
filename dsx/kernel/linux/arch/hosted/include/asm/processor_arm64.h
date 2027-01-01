@@ -33,9 +33,9 @@
  * The thread's last exception as a signal's frame shows it (esr_context): what the processor
  * said of it (ESR, fault_code) and the address it was about (FAR, fault_address).
  *
- * A debugger's breakpoints and watchpoints of the thread, as ptrace's NT_ARM_HW_BREAK and
- * NT_ARM_HW_WATCH set them. debug_given is what the thread's host thread has, and debug_any
- * whether any of it is on (kernel/hw_breakpoint_arm64.c). debug_skip: the thread runs one
+ * What breakpoints and watchpoints the thread has or had (debugged), NULL for a thread that never had one,
+ * as nearly none has. It would be 768 bytes in the record of each. debug_any: whether any of what its host
+ * thread has is on (kernel/hw_breakpoint_arm64.c), and never without `debugged`. debug_skip: the thread runs one
  * instruction with none of them on, past a breakpoint or a watchpoint of perf's that it met.
  * debug_hit: a debugger's breakpoint or watchpoint was met, and is the debugger's signal.
  *
@@ -47,9 +47,7 @@
 #define HOSTED_THREAD_CPU						\
 	unsigned long fault_address;					\
 	unsigned long fault_code;					\
-	struct perf_event *ptrace_bps[HOSTED_BREAKPOINTS_MOST];		\
-	struct perf_event *ptrace_wps[HOSTED_WATCHPOINTS_MOST];		\
-	unsigned long debug_given[HOSTED_DEBUG_WORDS];			\
+	struct hosted_debugged *debugged;				\
 	bool debug_any;							\
 	bool debug_skip;						\
 	bool debug_hit;							\
@@ -61,6 +59,27 @@
 
 #ifndef __ASSEMBLY__
 struct pt_regs;
+struct perf_event;
+
+/*
+ * A debugger's breakpoints and watchpoints of a thread, as ptrace's NT_ARM_HW_BREAK and
+ * NT_ARM_HW_WATCH set them, and what the thread's host thread has. It is there from the first one on,
+ * until the task's record goes.
+ */
+struct hosted_debugged {
+	struct perf_event *ptrace_bps[HOSTED_BREAKPOINTS_MOST];
+	struct perf_event *ptrace_wps[HOSTED_WATCHPOINTS_MOST];
+	unsigned long given[HOSTED_DEBUG_WORDS];
+};
+
+struct thread_struct;
+
+/*
+ * Has the thread have the place for its breakpoints (struct hosted_debugged). Only the thread itself and the
+ * debugger that has it stopped ask. False without memory, which `flags` can rule out.
+ */
+bool hosted_debug_place(struct thread_struct *thread, gfp_t flags);
+
 /*
  * Does the system register instruction a program's code trapped on, as ARM64's Linux does for
  * the ID registers a program may read: the host processor's own values (kernel/cpu_arm64.c).

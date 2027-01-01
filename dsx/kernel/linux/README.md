@@ -8,6 +8,11 @@ memory management, SELinux) is the kernel's own code, unchanged.
 The kernel's source is not kept here. `build.sh` fetches the revision that `revision` names
 into `.scratch/kernel-core/` and copies `arch/hosted/` into it.
 
+Before a newer revision is taken, `tests/defences.sh source` says whether the kernel chooses other guards
+for its branches than before on some processor. `build.sh` asks it too and stops then: read what changed,
+follow it here and in `dsx/syscall/`, and write `tests/defences.sums` anew. After the build it looks in the
+machine code whether the guards are there (`tests/defences.sh built`).
+
 ## Status
 
 The kernel starts: `build.sh vmlinux` makes an ELF of the real kernel with this architecture,
@@ -86,6 +91,14 @@ shortens no file that is shown, so the kernel takes the pages from every process
 or syncs the file, and gives the file back when its last mapping goes. No file in such a folder
 may be run as a program: the host has no permission for that to tell the guest of.
 
+With `links=<folder>` the links of the host are links in the guest too, and the guest makes links and gives a file
+further names (`folder_symlink`, `folder_link`). The kernel follows them itself, by what the guest has at their text, so
+none leads to anything of the host's that the guest is not shown. `<folder>` is where the guest has the host's drives.
+On Windows links are read and written as WSL has them on the same volume (`dsx/files/folder_links.mingw.rs`), and so
+are names with letters that Windows refuses, such as `a:b`. A mode that WSL wrote beside a file (its option `metadata`)
+is the file's as long as the guest has no record of it; whose the file is stays the mount's. Without the option, as for Android's shared storage, there
+are no links: a name is the file that the link leads to, when that is in the folder.
+
 On Windows its own rules hold too: a name is found by any spelling in large and small letters, a
 folder cannot be renamed while something in it is open, and a file that a program opened without
 sharing it cannot be opened (`EBUSY`).
@@ -101,6 +114,11 @@ What such a file holds may come to the host only as it is read: where the host s
 it does not come (`fs/pieces.c`). Nobody waits with a lock that others need. A piece goes again when the host asks
 for that (`file_goes`): it is taken from every program first, and stays when one uses it meanwhile. A write that finds
 the host's volume full waits until such pieces made room (`room_want`), and fails only when none could go.
+
+A page of a file that is used this way is not the kernel's, but its record is, and so is the inode that has it.
+Nobody says when the last use of one is over. So when the host says that nobody looks at the guest any more, what is
+shown goes of which no program has a page, with the records of the pages (`hosted_pieces_rest()`, `fs/places.c`), and
+the inodes can go with the others that nothing uses. What is asked for next is shown again, 64 KiB at a time.
 
 `hosted_disk_writable=` names a disk the guest may write in the same way. It has no `dax`, and what
 was written is on the host's disk once the guest flushed it. What the guest discards takes no room
@@ -168,6 +186,11 @@ for it.
 The guest's first files can come from the host too (`first_files` in `asm/host.h`): an archive at the
 end of the kernel's memory, which the kernel unpacks beside the files it carries inside itself, as
 it does with a boot loader's. `dsx-process-kernel --first-files` gives one.
+
+A kernel can have SELinux and AppArmor at work at once (`CONFIG_HOSTED_SELINUX_AND_APPARMOR`,
+`security/labels.c`), of which Linux starts only one. It is off unless a guest's options ask for it. `tests/labels/`
+starts such a kernel with a small policy for each. Look at that file again with every new revision of
+the kernel: it clears a mark in a table that Linux means for itself, and stands in for four of its functions.
 
 ## Building
 

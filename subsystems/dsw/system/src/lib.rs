@@ -55,6 +55,11 @@ pub mod zone;
 
 use std::path::{Path, PathBuf};
 
+/// The driver of the guest's screen, which this library has in itself. Empty where it was built without.
+pub const SCREEN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dswscreen.sys"));
+/// That of its keyboard and mouse, in the same way.
+pub const INPUT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dswinput.sys"));
+
 pub use dsw_nt::linked::Files;
 use dsw_nt::release::Release;
 
@@ -193,8 +198,13 @@ pub fn ready(says: &(dyn Fn(&str) + Sync)) -> Result<bool, String> {
 pub fn unread() -> Result<parts::unread::Unread, String> {
     match source::choose(&facts())? {
         source::Source::Host {
-            folder, edition, ..
-        } => parts::made::unread(&parts::Installed(folder), &edition, &|_| {}),
+            folder,
+            release,
+            edition,
+        } => {
+            let installed = parts::Installed(folder);
+            parts::made::unread(&installed, &edition, release.build, &|_| {})
+        }
         source::Source::Image { why } => {
             Err(format!("this computer's own files cannot be used: {why}"))
         }

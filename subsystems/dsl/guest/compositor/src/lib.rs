@@ -7,12 +7,15 @@
 //! for Linux alone, as is the program.
 
 pub mod apps;
+pub mod away;
 pub mod clips;
 pub mod clock;
 pub mod frame;
 pub mod gfx;
 pub mod keymap;
 pub mod loans;
+pub mod maximize;
+pub mod paint;
 pub mod picture;
 pub mod text;
 pub mod units;

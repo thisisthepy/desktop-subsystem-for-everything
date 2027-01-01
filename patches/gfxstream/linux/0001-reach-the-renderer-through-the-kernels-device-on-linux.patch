@@ -1,0 +1,20 @@
+Subject: Reach the renderer through the kernel's device in a guest of plain Linux too
+
+A guest that is no Android has no property that says how the renderer is reached. Where its kernel
+is a program of the host there is one way, which the build says.
+
+diff --git a/guest/renderControl_enc/GfxStreamRenderControl.cpp b/guest/renderControl_enc/GfxStreamRenderControl.cpp
+index 3d7d820..f4cdce5 100644
+--- a/guest/renderControl_enc/GfxStreamRenderControl.cpp
++++ b/guest/renderControl_enc/GfxStreamRenderControl.cpp
+@@ -25,7 +25,9 @@ static bool sNeedInit = true;
+ static gfxstream::guest::IOStream* sProcessStream = nullptr;
+ 
+ GfxStreamTransportType renderControlGetTransport() {
+-#if defined(__Fuchsia__) || defined(LINUX_GUEST_BUILD)
++#if defined(DSX_HOSTED_GUEST)
++    return GFXSTREAM_TRANSPORT_HYPERV_SOCKET;
++#elif defined(__Fuchsia__) || defined(LINUX_GUEST_BUILD)
+     return GFXSTREAM_TRANSPORT_VIRTIO_GPU_ADDRESS_SPACE;
+ #else
+     std::string transport;

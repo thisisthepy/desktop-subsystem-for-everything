@@ -30,6 +30,7 @@ const SEGMENT_NOTE: u32 = 4;
 const NOTE_NAME: &[u8] = b"DSX\0";
 const NOTE_BLOCK: u32 = 1;
 const NOTE_STACKS: u32 = 2;
+const NOTE_BRANCHES: u32 = 3;
 
 const DYNAMIC_END: u64 = 0;
 const DYNAMIC_RELOCATIONS: u64 = 7;
@@ -93,6 +94,8 @@ pub enum ImageError {
     NoBlock,
     /// The words of the kernel's stacks are not where the host reads them.
     Stacks(Stacks),
+    /// The image has no set of branches of this kind ([`Image::uses_branches`]).
+    Branches(u32),
     /// The memory given to [`Image::place`] is smaller than [`Image::span`].
     TooSmall { needed: usize, given: usize },
 }
@@ -129,6 +132,11 @@ impl fmt::Display for ImageError {
                  with the word for interrupts {} and the one for the processor {} below their end, \
                  and this host reads other places",
                 said.size, said.after, said.interrupts_on, said.processor
+            ),
+            ImageError::Branches(kind) => write!(
+                f,
+                "the kernel image has no way to branch of kind {kind}, which it needs on this \
+                 computer's processor. Build the kernel again"
             ),
             ImageError::TooSmall { needed, given } => write!(
                 f,
@@ -173,6 +181,7 @@ pub struct Image<'a> {
     dynamic: Option<(u64, u64)>,
     block: Option<u64>,
     stacks: Stacks,
+    branches: Option<Branches>,
 }
 
 /// Where the kernel's stacks are and what their last words say. The host finds the stack that a
@@ -203,6 +212,19 @@ impl Stacks {
         processor: 24,
         mapped: false,
     };
+}
+
+/// Where an x86-64 image has the functions that its indirect branches and returns go by
+/// (`asm/branches.h`): one set for each kind of processor, of which the first in the code is the one that
+/// runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Branches {
+    /// Where the one that runs is.
+    at: u64,
+    /// Where all of them are, one after the other, and how long each is.
+    sets: u64,
+    len: u64,
+    count: u64,
 }
 
 /// The image as it sits in memory after [`Image::place`].
@@ -248,6 +270,7 @@ impl<'a> Image<'a> {
         let mut dynamic = None;
         let mut block = None;
         let mut stacks = Stacks::LINUX;
+        let mut branches = None;
         let mut span = 0u64;
         for index in 0..count {
             let start = usize::try_from(table)
@@ -308,6 +331,7 @@ impl<'a> Image<'a> {
                         }
                         block = Some(said);
                     }
+                    branches = said_in(notes, NOTE_BRANCHES).or(branches);
                     if let Some([size, after, interrupts_on, processor, mapped]) =
                         said_in(notes, NOTE_STACKS)
                     {
@@ -323,6 +347,26 @@ impl<'a> Image<'a> {
                 _ => {}
             }
         }
+        if let Some([at, sets, len, count]) = branches {
+            // Each is among the bytes of a part that the kernel never writes.
+            let held = |at: u64, len: Option<u64>| {
+                let end = len.and_then(|len| at.checked_add(len));
+                end.is_some_and(|end| {
+                    segments.iter().any(|it: &Segment| {
+                        !it.access.write && it.address <= at && end <= it.address + it.file_size
+                    })
+                })
+            };
+            if count == 0 || !held(at, Some(len)) || !held(sets, len.checked_mul(count)) {
+                return Err(ImageError::OutOfBounds("set of branches"));
+            }
+        }
+        let branches = branches.map(|[at, sets, len, count]| Branches {
+            at,
+            sets,
+            len,
+            count,
+        });
         if segments.is_empty() {
             return Err(ImageError::NotAnImage("it has nothing to load"));
         }
@@ -347,6 +391,7 @@ impl<'a> Image<'a> {
             dynamic,
             block,
             stacks,
+            branches,
         })
     }
 
@@ -509,8 +554,40 @@ impl<'a> Image<'a> {
         })
     }
 
-    /// The first of the image's bytes that depends on where the image is ([`Image::place`] writes it), or
-    /// where the image ends. What is before it is in memory as it is in the file.
+    /// Has the image that is in `memory` ([`Image::place`]) use its set of branches of the kind `kind`, before
+    /// any of its code runs. An error when it has none of that kind: it was built for other processors.
+    pub fn uses_branches(&self, memory: &mut [u8], kind: u32) -> Result<(), ImageError> {
+        let Some(branches) = self.branches else {
+            return match kind {
+                0 => Ok(()),
+                _ => Err(ImageError::Branches(kind)),
+            };
+        };
+        if u64::from(kind) >= branches.count {
+            return Err(ImageError::Branches(kind));
+        }
+        let from = branches.sets + u64::from(kind) * branches.len;
+        let set = from as usize..(from + branches.len) as usize;
+        // Checked in parse: both are inside the image.
+        if memory.len() < self.span() {
+            return Err(ImageError::TooSmall {
+                needed: self.span(),
+                given: memory.len(),
+            });
+        }
+        if u32_at(memory, set.start) != kind {
+            return Err(ImageError::Branches(kind));
+        }
+        // The first is there as the image was built.
+        if u32_at(memory, branches.at as usize) != kind {
+            memory.copy_within(set, branches.at as usize);
+        }
+        Ok(())
+    }
+
+    /// The first of the image's bytes that is written before it runs: it depends on where the image is
+    /// ([`Image::place`]) or on the processor ([`Image::uses_branches`]). Or where the image ends. What is
+    /// before it is in memory as it is in the file.
     pub fn first_moved(&self) -> Result<u64, ImageError> {
         // The image is not placed yet, so each word is read where the file has it.
         let word = |at: usize| {
@@ -523,7 +600,12 @@ impl<'a> Image<'a> {
         };
         let (table, size) = self.relocations(word)?.unwrap_or_default();
         let places = (0..size / RELOCATION_SIZE).map(|index| word(table + index * RELOCATION_SIZE));
-        Ok(places.min().unwrap_or(u64::MAX).min(self.span))
+        let branches = self.branches.map_or(u64::MAX, |it| it.at);
+        Ok(places
+            .min()
+            .unwrap_or(u64::MAX)
+            .min(branches)
+            .min(self.span))
     }
 
     /// Where the image's relocation table is and how long, from its dynamic table. `word` gives the eight

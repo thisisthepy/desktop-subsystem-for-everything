@@ -5,8 +5,8 @@
 //! the default, which is on, except in a sandbox: there nothing of the host is seen until the
 //! user turns it on.
 //!
-//! [`Sharing`] is what they see while DSL runs. This service opens the files itself for the
-//! kernel's process ([`Offered`]), whose container is let into none of these folders, so one is
+//! [`Sharing`] is what they see while DSL runs. This service opens the files itself for the process of
+//! each kernel ([`Offered`]), which is offered what its own distribution sees and nothing else. Its container is let into none of these folders, so one is
 //! there the moment it is turned on and closed the moment it is turned off.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,6 +20,7 @@ use dsx_files::file_share::{ShareHost, FOLDERS};
 use dsx_files::folder::{Offered, EVERY_DRIVE};
 
 use super::{lock, say};
+use crate::systems::kernel_of;
 use crate::{layout, own_settings};
 
 /// The word the drives are chosen by.
@@ -283,41 +284,60 @@ pub(super) fn host_folders() -> Option<Box<dyn ShareHost>> {
 /// What every distribution sees while DSL runs.
 pub struct Sharing {
     state: PathBuf,
-    offered: Arc<Offered>,
+    /// What each kernel that runs is offered.
+    offered: Mutex<BTreeMap<String, Arc<Offered>>>,
     seen: Mutex<AllShares>,
     /// Held by whoever changes what is seen, until the guest has it so.
     switching: Mutex<()>,
 }
 
-/// The folders all of them take. One folder that two distributions see is one of the kernel's.
-fn taken(all: &AllShares) -> BTreeMap<String, PathBuf> {
-    all.values().flat_map(Shares::folders).collect()
+/// The folders that the systems of `kernel` take. One folder that two of them see is one of the kernel's.
+fn taken(all: &AllShares, kernel: &str) -> BTreeMap<String, PathBuf> {
+    let its = all.iter().filter(|(id, _)| kernel_of(id) == kernel);
+    its.flat_map(|(_, shares)| shares.folders()).collect()
+}
+
+fn offer(offered: &Offered, name: &str, path: &Path) {
+    if let Err(why) = offered.add(name, path) {
+        say(&format!("{} is not shared: {why}", path.display()));
+    }
 }
 
 impl Sharing {
-    /// Offers the kernel's process what `distributions` see by their choices in `state`.
+    /// What `distributions` see by their choices in `state`.
     pub fn new(state: &Path, distributions: &[String]) -> Sharing {
         let seen: AllShares = distributions
             .iter()
             .map(|id| (id.clone(), Shares::now(&Chosen::read(state, id))))
             .collect();
-        let offered = Offered::new();
-        for (name, path) in taken(&seen) {
-            if let Err(why) = offered.add(&name, &path) {
-                say(&format!("{} is not shared: {why}", path.display()));
-            }
-        }
         Sharing {
             state: state.to_owned(),
-            offered: Arc::new(offered),
+            offered: Mutex::default(),
             seen: Mutex::new(seen),
             switching: Mutex::default(),
         }
     }
 
-    /// What opens the files for the kernel's process.
-    pub fn offered(&self) -> Arc<Offered> {
-        Arc::clone(&self.offered)
+    /// Where the choices are kept.
+    pub(crate) fn state(&self) -> &Path {
+        &self.state
+    }
+
+    /// What opens the files for the process of `kernel`, which is about to start.
+    pub fn kernel_starts(&self, kernel: &str) -> Arc<Offered> {
+        let _one_at_a_time = lock(&self.switching);
+        let offered = Arc::new(Offered::new());
+        for (name, path) in taken(&lock(&self.seen), kernel) {
+            offer(&offered, &name, &path);
+        }
+        lock(&self.offered).insert(kernel.to_owned(), Arc::clone(&offered));
+        offered
+    }
+
+    /// Its process is gone.
+    pub fn kernel_is_gone(&self, kernel: &str) {
+        let _one_at_a_time = lock(&self.switching);
+        lock(&self.offered).remove(kernel);
     }
 
     /// The words that tell the guest what the distribution `id` sees as it starts.
@@ -333,6 +353,14 @@ impl Sharing {
         shares?.told(path)
     }
 
+    /// The other systems on the kernel of `distribution`, which see the same folders.
+    pub fn others(&self, distribution: &str) -> Vec<String> {
+        let seen = lock(&self.seen);
+        let is_other =
+            |id: &&String| *id != distribution && kernel_of(id) == kernel_of(distribution);
+        seen.keys().filter(is_other).cloned().collect()
+    }
+
     pub fn has(&self, distribution: &str) -> bool {
         lock(&self.seen).contains_key(distribution)
     }
@@ -341,7 +369,7 @@ impl Sharing {
     /// the first words' mounts away and make the second's, and waits until it did.
     ///
     /// What is turned off is closed for the kernel's process before the guest hears of it, unless
-    /// another distribution still sees it.
+    /// another system of the same kernel still sees it.
     pub fn switch(
         &self,
         distribution: &str,
@@ -363,14 +391,14 @@ impl Sharing {
         let after: AllShares = (distributions.iter())
             .map(|id| (id.clone(), seen(id)))
             .collect();
-        let (had, has) = (taken(&before), taken(&after));
-        for (name, path) in has.iter().filter(|(name, _)| !had.contains_key(*name)) {
-            if let Err(why) = self.offered.add(name, path) {
-                say(&format!("{} is not shared: {why}", path.display()));
+        for (kernel, offered) in lock(&self.offered).iter() {
+            let (had, has) = (taken(&before, kernel), taken(&after, kernel));
+            for (name, path) in has.iter().filter(|(name, _)| !had.contains_key(*name)) {
+                offer(offered, name, path);
             }
-        }
-        for name in had.keys().filter(|name| !has.contains_key(*name)) {
-            self.offered.remove(name);
+            for name in had.keys().filter(|name| !has.contains_key(*name)) {
+                offered.remove(name);
+            }
         }
         *lock(&self.seen) = after;
     }
@@ -406,11 +434,15 @@ impl Sharing {
         let mut after = before.clone();
         after.insert(distribution.to_owned(), shares);
 
-        let (had, has) = (taken(&before), taken(&after));
+        let kernel = kernel_of(distribution);
+        let (had, has) = (taken(&before, kernel), taken(&after, kernel));
+        // A kernel that does not run is offered it as it starts. A folder that cannot be is refused now.
+        let offered = lock(&self.offered).get(kernel).cloned();
+        let offered = offered.unwrap_or_else(|| Arc::new(Offered::new()));
         let mut added: Vec<&String> = Vec::new();
         let mut done = Ok(());
         for (name, path) in has.iter().filter(|(name, _)| !had.contains_key(*name)) {
-            done = (self.offered.add(name, path)).map_err(|e| format!("{}: {e}", path.display()));
+            done = (offered.add(name, path)).map_err(|e| format!("{}: {e}", path.display()));
             if done.is_err() {
                 break;
             }
@@ -427,12 +459,12 @@ impl Sharing {
         if done.is_err() {
             // Nothing changed then, for the kernel's process either.
             for name in added {
-                self.offered.remove(name);
+                offered.remove(name);
             }
             return done;
         }
         for name in had.keys().filter(|name| !has.contains_key(*name)) {
-            self.offered.remove(name);
+            offered.remove(name);
         }
         *lock(&self.seen) = after;
         let removed: Vec<String> = was.difference(&is).cloned().collect();
@@ -488,17 +520,19 @@ mod tests {
     }
 
     #[test]
-    fn x_fr21_a_folder_two_distributions_see_is_shared_once() {
+    fn x_fr21_a_folder_two_systems_of_a_kernel_see_is_shared_once() {
         let work = folder("c");
         let mut chosen = Chosen::default();
         chosen.set(work.to_str().unwrap(), true).unwrap();
         let shares = Shares::of(&chosen, true, &|_| None);
-        let all: AllShares = [("a", shares.clone()), ("b", shares.clone())]
+        let all: AllShares = [("a", shares.clone()), ("a+z", shares.clone())]
             .map(|(id, shares)| (id.to_owned(), shares))
             .into();
-        let taken = taken(&all);
+        // Another kernel is offered none of it.
+        assert!(taken(&all, "b").is_empty());
+        let taken = taken(&all, "a");
         assert_eq!(taken.len(), 1);
-        assert_ne!(shares.words("a"), shares.words("b"));
+        assert_ne!(shares.words("a"), shares.words("a+z"));
 
         let inside = work.join("x").join("y.txt");
         let told = shares.told_with(&inside, &Vec::new).unwrap();
@@ -516,10 +550,11 @@ mod tests {
         let none = |id: &str| (id.to_owned(), Shares::default());
         let sharing = Sharing {
             state: state.clone(),
-            offered: Arc::new(Offered::new()),
-            seen: Mutex::new([none("a"), none("b")].into()),
+            offered: Mutex::default(),
+            seen: Mutex::new([none("a"), none("a+z"), none("b")].into()),
             switching: Mutex::default(),
         };
+        let (offered, others) = (sharing.kernel_starts("a"), sharing.kernel_starts("b"));
         let now = |chosen: &Chosen| Shares::of(chosen, true, &|_| None);
         let switch = |id: &str, on| {
             let mut told = (Vec::new(), Vec::new());
@@ -529,7 +564,7 @@ mod tests {
             });
             done.map(|()| told)
         };
-        let name = || taken(&lock(&sharing.seen)).into_keys().next();
+        let name = || taken(&lock(&sharing.seen), "a").into_keys().next();
         let (removed, added) = switch("a", true).unwrap();
         assert_eq!((removed.len(), added.len()), (0, 1));
         assert_eq!(sharing.words("a"), added);
@@ -537,18 +572,19 @@ mod tests {
         assert!(sharing.told("a", &work.join("x")).is_some());
         assert_eq!(sharing.told("b", &work.join("x")), None);
         let shared = name().unwrap();
-        assert!(sharing.offered.add(&shared, &work).is_err());
+        assert!(offered.add(&shared, &work).is_err());
+        assert!(!others.remove(&shared), "another kernel has it");
 
         // Turned on again nothing changes, and off for one it stays for the other.
         assert_eq!(switch("a", true).unwrap(), (Vec::new(), Vec::new()));
-        switch("b", true).unwrap();
+        switch("a+z", true).unwrap();
         assert_eq!(switch("a", false).unwrap(), (added, Vec::new()));
-        assert!(sharing.offered.add(&shared, &work).is_err());
+        assert!(offered.add(&shared, &work).is_err());
         assert!(Chosen::read(&state, "a").folders.is_empty());
 
         // Nobody sees it: the kernel's process has it no more.
-        switch("b", false).unwrap();
-        assert!(!sharing.offered.remove(&shared));
+        switch("a+z", false).unwrap();
+        assert!(!offered.remove(&shared));
         assert!(switch("c", true).is_err());
         std::fs::remove_dir_all(state).unwrap();
     }
@@ -575,7 +611,7 @@ mod tests {
         let sees = |id: &str| (id.to_owned(), now(&Chosen::read(&state, id)));
         let sharing = Sharing {
             state: state.clone(),
-            offered: Arc::new(Offered::new()),
+            offered: Mutex::default(),
             seen: Mutex::new([sees("a"), sees("b")].into()),
             switching: Mutex::default(),
         };

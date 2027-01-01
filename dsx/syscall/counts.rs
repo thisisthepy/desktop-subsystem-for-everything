@@ -183,8 +183,8 @@ pub enum Work {
     PieceAttached,
     PieceAttaching,
     /// The ways out of the middle of the kernel's code, for the kernel's process to go on: at a fault,
-    /// which is how that code leaves by itself and calls the host, when the host stopped it, and where
-    /// it was not to have a piece. Then those of them that were in no call: a touch or an interrupt.
+    /// which is how that code calls the host, when the host stopped it, and where
+    /// it was not to have a piece. Those by the function that is there for it are the last count. Then those of them that were in no call: a touch or an interrupt.
     LeftAtFault,
     LeftStopped,
     LeftWithoutPiece,
@@ -221,8 +221,22 @@ pub enum Work {
     CallingTakeUp,
     CalledLook,
     CallingLook,
+    /// How long the runs lasted by the clock, and all the other calls but those that are in the passes.
+    LastedRun,
+    LastedOthers,
+    /// How often the thread waited for the process's memory to be left alone, outside of the passes, and how
+    /// long, and the same for what only this count does.
+    Stood,
+    Standing,
+    StoodToLook,
+    StandingToLook,
+    /// The answers to it that came while another thread of the guest's had the other half of its core, as far
+    /// as where each of them asked last says it.
+    BesideAnother,
+    /// The ways out of the kernel's code that it took by itself, by the function that is there for that.
+    LeftByItself,
 }
-const WORKS: usize = 102;
+const WORKS: usize = 110;
 
 /// What had a thread apply the kernel's changes to the address space.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -317,7 +331,31 @@ pub(super) struct Kept {
     passes: [[AtomicU64; PASSES]; Why::ALL.len()],
     asked_on: [AtomicU32; PROCESSORS],
     taken_on: [AtomicU32; PROCESSORS],
+    /// The host's processor that it asked on last.
+    asked_last_on: AtomicU32,
     numbers: [Number; NUMBERS],
+}
+
+/// Which threads of the guest's run on which of the host's processors, as the kernel's process sees it: from an
+/// answer until the thread asks again, on the processor that it asked on last.
+struct Running([AtomicU64; PROCESSORS]);
+
+static RUNNING: Running = Running([const { AtomicU64::new(0) }; PROCESSORS]);
+
+impl Running {
+    /// `thread` runs on `processor` from here on. Whether another one runs on the processor `beside` it, which
+    /// is of the same core.
+    fn begins(&self, thread: u64, processor: usize, beside: Option<usize>) -> bool {
+        self.0[processor % PROCESSORS].store(thread, Ordering::Relaxed);
+        beside.is_some_and(|other| {
+            ![0, thread].contains(&self.0[other % PROCESSORS].load(Ordering::Relaxed))
+        })
+    }
+
+    fn ends(&self, thread: u64, processor: usize) {
+        let of = &self.0[processor % PROCESSORS];
+        let _ = of.compare_exchange(thread, 0, Ordering::Relaxed, Ordering::Relaxed);
+    }
 }
 
 fn add(to: &AtomicU64, more: u64) {
@@ -366,20 +404,57 @@ impl Kept {
         }
         let away_for = now.saturating_sub(self.answered_at.load(Ordering::Relaxed));
         self.away_for.store(away_for, Ordering::Relaxed);
-        self.asked_on[host::processor() % PROCESSORS].fetch_add(1, Ordering::Relaxed);
+        let processor = host::processor();
+        self.asked_on[processor % PROCESSORS].fetch_add(1, Ordering::Relaxed);
+        self.asked_last_on
+            .store(processor as u32, Ordering::Relaxed);
         self.asked_at.store(now, Ordering::Relaxed);
+    }
+
+    /// The thread is another one of the guest's from here on: nothing of the one before it is counted, and
+    /// not how long the host's thread waited in between.
+    pub(super) fn begins_anew(&self) {
+        // SAFETY: all fields are atomics, any bytes are values of theirs, and the structure is as long as a
+        // number of the longer ones and aligned as those are.
+        let words = unsafe {
+            let first = std::ptr::from_ref(self).cast::<AtomicU64>();
+            std::slice::from_raw_parts(first, size_of::<Self>() / size_of::<AtomicU64>())
+        };
+        let taken_at = self.taken_at.load(Ordering::Relaxed);
+        let host_thread = self.host_thread.load(Ordering::Relaxed);
+        for word in words {
+            word.store(0, Ordering::Relaxed);
+        }
+        for moment in [&self.asked_at, &self.taken_at, &self.began] {
+            moment.store(taken_at, Ordering::Relaxed);
+        }
+        self.host_thread.store(host_thread, Ordering::Relaxed);
     }
 
     /// The kernel's side has the request, for which it `slept` or not.
     pub(super) fn takes(&self, slept: bool) {
         self.taken_on[host::processor() % PROCESSORS].fetch_add(1, Ordering::Relaxed);
+        RUNNING.ends(self.itself(), self.last_on());
         self.taker_slept.store(slept.into(), Ordering::Relaxed);
         self.taken_at.store(host::now(), Ordering::Relaxed);
     }
 
     /// The kernel's side answers now. Before the answer can be seen.
     pub(super) fn answers(&self) {
+        let processor = self.last_on();
+        if RUNNING.begins(self.itself(), processor, host::beside(processor)) {
+            self.did(Work::BesideAnother, 1);
+        }
         self.answered_at.store(host::now(), Ordering::Relaxed);
+    }
+
+    /// A number that no other thread's has in the kernel's process.
+    fn itself(&self) -> u64 {
+        std::ptr::from_ref(self) as u64
+    }
+
+    fn last_on(&self) -> usize {
+        self.asked_last_on.load(Ordering::Relaxed) as usize
     }
 
     /// The thread has the answer to `asking`, for which it `slept` or not. `result` is what a

@@ -225,7 +225,7 @@ mod tests {
             file.seek(SeekFrom::Start(1 << 41)).unwrap();
             file.write_all(b"in the middle").unwrap();
         }
-        copy(&from, &to, &mut Computer).unwrap();
+        copy(&from, &to, &mut Computer::default()).unwrap();
         assert_eq!(std::fs::read(to.join("settings")).unwrap(), b"");
         assert!(std::fs::read(to.join("files/contents/0/a")).unwrap() == bytes);
         let names = to.join("files/names.img");

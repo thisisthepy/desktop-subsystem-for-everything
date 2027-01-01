@@ -2,9 +2,14 @@
 """The licences of the sources that the files of this folder are made from, for whoever is given the
 files: for each source the text its repository has, and the notices that single files of it carry.
 Much of Apple's C library, for one, is from the BSDs, and each such file has its own.
+
+    licences.py <source's folder> <file to write>
+                                        those of one source alone, such as the kernel's
 """
 
+import pathlib
 import re
+import sys
 
 # A repository's own text, by the start of its name.
 TEXTS = ("apple_license", "license", "licence", "copying", "notice")
@@ -61,3 +66,13 @@ def write(src, pins, into):
         (into / f"{folder.name}.txt").write_text(
             f"{folder.name}: {url} at commit {revision}\n\n{text}", encoding="utf-8")
     return unnamed
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 3:
+        sys.exit("usage: licences.py <source's folder> <file to write>")
+    source = pathlib.Path(sys.argv[1])
+    told = text_of(source.name, source)
+    if not told:
+        sys.exit(f"licences.py: {source} names no licence")
+    pathlib.Path(sys.argv[2]).write_text(told, encoding="utf-8")

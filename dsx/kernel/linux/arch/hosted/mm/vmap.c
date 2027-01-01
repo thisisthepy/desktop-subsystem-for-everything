@@ -31,6 +31,7 @@
 #include <linux/vmalloc.h>
 
 #include <asm/cacheflush.h>
+#include <asm/aside.h>
 #include <asm/host.h>
 #include <asm/records.h>
 #include <asm/pgtable.h>
@@ -135,19 +136,11 @@ static void kernel_sync(unsigned long start, unsigned long end, bool present)
 	}
 	end = min(HOSTED_GRANULE_ALIGN(end), VMALLOC_END);
 	for (; address < end; address = next) {
-		p4d_t *p4d = p4d_offset(pgd_offset_k(address), address);
-		pud_t *pud;
-		pmd_t *pmd;
+		pmd_t *pmd = hosted_pmd_of(&init_mm, address, end, &next);
 		pte_t *ptep;
 
-		next = pgd_addr_end(address, end);
-		if (p4d_none(*p4d))
+		if (!pmd)
 			continue;
-		pud = pud_offset(p4d, address);
-		next = pud_addr_end(address, end);
-		if (pud_none(*pud))
-			continue;
-		pmd = pmd_offset(pud, address);
 		next = pmd_addr_end(address, end);
 		if (pmd_none(*pmd))
 			continue;
@@ -175,6 +168,15 @@ static void kernel_sync(unsigned long start, unsigned long end, bool present)
  * Mapping in units of the host's page is what HAVE_ARCH_HUGE_VMAP gives; no level of the tables
  * above the last maps a block itself.
  */
+int p4d_set_huge(p4d_t *p4d, phys_addr_t addr, pgprot_t prot)
+{
+	return 0;
+}
+
+void p4d_clear_huge(p4d_t *p4d)
+{
+}
+
 int pud_set_huge(pud_t *pud, phys_addr_t addr, pgprot_t prot)
 {
 	return 0;
@@ -224,7 +226,7 @@ int __meminit vmemmap_populate(unsigned long start, unsigned long end, int node,
 /* Takes away the memory behind the records of some pages that came later and are gone. */
 void __ref vmemmap_free(unsigned long start, unsigned long end, struct vmem_altmap *altmap)
 {
-	hosted_host->kernel_free(start, end - start);
+	hosted_aside_one(HOSTED_ASIDE_KERNEL_FREE, start, end - start);
 }
 
 void flush_cache_vmap(unsigned long start, unsigned long end)

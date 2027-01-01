@@ -1,17 +1,20 @@
 //! The GPU buffers of the guests' windows. On a Linux host an app draws on the GPU itself, so
 //! its buffers are the host's: the kernel hands each one's descriptor over with the message that
-//! describes it, and the desktop shows them as they are.
+//! describes it, and the desktop shows them as they are. Where no GPU draws, the compositor of the
+//! guest draws in memory it shares with the host, a connection for each picture, and the desktop shows
+//! that.
 
-use std::io;
+use std::io::{self, Write};
 use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
-use dsl_windows_protocol::types::{buffer_message::Body, WindowFrame, WindowImage};
-use dsl_windows_protocol::{check, decode_buffer_message, local_hello, LONGEST_BUFFER_MESSAGE};
 use dsx_files::passing::Passing;
-use dsx_process::link_listener::{Carries, LinkListener};
+use dsx_guest_windows::types::{buffer_message::Body, WindowFrame, WindowImage};
+use dsx_guest_windows::{check, decode_buffer_message, local_hello, LONGEST_BUFFER_MESSAGE};
+use dsx_process::link_listener::{take_memory, Carries, LinkListener};
 use dsx_transport::accept_wait::serve_each;
 use dsx_transport::{Stop, TransportError};
 
@@ -21,6 +24,8 @@ use crate::channels::{self, Caller};
 pub enum BufferEvent {
     /// An image a window's frames will be in.
     Image(WindowImage, OwnedFd),
+    /// The same in memory, whose rows the file has.
+    Memory(WindowImage, OwnedFd),
     /// No frame will be in this image again.
     Gone {
         display: u32,
@@ -42,13 +47,27 @@ pub struct Buffers {
 impl Buffers {
     /// Takes the buffers of every compositor that connects to `place`, until this is dropped.
     pub fn take(place: &Path, shows: Arc<dyn Shows>) -> Result<Buffers, String> {
+        Buffers::run(place, move |listener, over| accept(listener, over, shows))
+    }
+
+    /// The same for the pictures the compositors draw in memory they share.
+    pub fn share(place: &Path, shows: Arc<dyn Shows>) -> Result<Buffers, String> {
+        Buffers::run(place, move |listener, over| {
+            accept_shared(listener, over, shows)
+        })
+    }
+
+    fn run(
+        place: &Path,
+        accept: impl FnOnce(LinkListener, &Stop) + Send + 'static,
+    ) -> Result<Buffers, String> {
         let place = place.to_string_lossy();
         let listener = channels::bind(&place, Carries::Frames, Caller::Guest)?;
         let ends = Stop::new();
         let over = ends.clone();
         let taking = std::thread::Builder::new()
             .name("dsl-buffers".into())
-            .spawn(move || accept(listener, &over, shows))
+            .spawn(move || accept(listener, &over))
             .map_err(|why| format!("{place}: {why}"))?;
         Ok(Buffers {
             ends,
@@ -66,12 +85,48 @@ impl Drop for Buffers {
     }
 }
 
-fn accept(mut listener: LinkListener, over: &Stop, shows: Arc<dyn Shows>) {
-    let failed = |why: &TransportError| {
-        if *why != TransportError::Closed {
-            eprintln!("dsl-hostd: a distribution's pictures are not taken: {why}");
+fn failed(why: &TransportError) {
+    if *why != TransportError::Closed {
+        eprintln!("dsl-hostd: a distribution's pictures are not taken: {why}");
+    }
+}
+
+fn accept_shared(mut listener: LinkListener, over: &Stop, shows: Arc<dyn Shows>) {
+    let serve = move |_hold, link| {
+        if let Err(error) = read_shared(link, &*shows) {
+            eprintln!("dsl-hostd: a distribution's picture is not taken: {error}");
         }
     };
+    let (accept, name) = (LinkListener::accept_sharing, "dsl-picture-guest");
+    if let Err(why) = serve_each(&mut listener, accept, over, name, failed, serve) {
+        eprintln!("dsl-hostd: no more memory is taken from the distributions: {why}");
+    }
+}
+
+/// Takes the one picture of a connection, and answers once whoever shows it has it: its frames come
+/// another way.
+fn read_shared(mut link: UnixStream, shows: &dyn Shows) -> io::Result<()> {
+    let memory = take_memory(&mut link)?;
+    let mut said = Passing::new(link.try_clone()?);
+    let mut next = || match said.receive()? {
+        Some((message, _)) if message.len() <= LONGEST_BUFFER_MESSAGE => {
+            decode_buffer_message(&message).map_err(io::Error::other)
+        }
+        Some(_) => Err(io::Error::other("a message longer than any there is")),
+        None => Err(io::ErrorKind::UnexpectedEof.into()),
+    };
+    let Body::Hello(hello) = next()? else {
+        return Err(io::Error::other("the first message was not a Hello"));
+    };
+    check(&hello, &local_hello("dsl-hostd", "")).map_err(|(_, detail)| io::Error::other(detail))?;
+    let Body::Image(image) = next()? else {
+        return Err(io::Error::other("memory that is no picture"));
+    };
+    shows.show(BufferEvent::Memory(image, memory));
+    link.write_all(&[1])
+}
+
+fn accept(mut listener: LinkListener, over: &Stop, shows: Arc<dyn Shows>) {
     let serve = move |_hold, link| {
         if let Err(error) = read(link, &*shows) {
             eprintln!("dsl-hostd: a distribution's pictures end: {error}");
@@ -118,12 +173,11 @@ fn read(mut link: Passing, shows: &dyn Shows) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dsl_windows_protocol::frame_buffer_message as framed;
-    use dsl_windows_protocol::types::BufferPlane;
+    use dsx_guest_windows::frame_buffer_message as framed;
+    use dsx_guest_windows::types::BufferPlane;
     use std::fs::File;
-    use std::io::{Read, Write};
+    use std::io::Read;
     use std::os::unix::fs::MetadataExt;
-    use std::os::unix::net::UnixStream;
     use std::path::PathBuf;
     use std::sync::{mpsc, Mutex};
 
@@ -216,6 +270,78 @@ mod tests {
             }
         ));
         drop(buffers);
+        assert!(!place.exists());
+    }
+
+    #[test]
+    fn l_fr4_a_picture_in_shared_memory_is_there_before_its_guest_hears_so() {
+        use dsx_kernel::links::lent::{Access, Head, TAKEN};
+        use std::os::fd::{AsRawFd, FromRawFd};
+
+        let place = std::env::temp_dir().join(format!("dsl-shared-{}", std::process::id()));
+        let (sender, shown) = mpsc::channel();
+        let screen = Arc::new(Screen(Mutex::new(sender)));
+        let pictures = Buffers::share(&place, screen).unwrap();
+        let mut guest = UnixStream::connect(&place).unwrap();
+        // SAFETY: a new descriptor, which is owned from here on.
+        let memory = unsafe { File::from_raw_fd(libc::memfd_create(c"test".as_ptr(), 0)) };
+        memory.set_len(65536).unwrap();
+        let head = Head {
+            length: 4096,
+            access: Access::Write,
+            handles: vec![0],
+        };
+        let head = head.encode();
+        // The kernel puts the memory beside the first byte.
+        let mut first = [head[0]];
+        let mut part = libc::iovec {
+            iov_base: first.as_mut_ptr().cast(),
+            iov_len: 1,
+        };
+        let mut beside = [0u64; 4];
+        // SAFETY: a message of this frame's, with room for a header and one descriptor.
+        unsafe {
+            let one = libc::CMSG_LEN(size_of::<libc::c_int>() as u32) as usize;
+            let mut message: libc::msghdr = std::mem::zeroed();
+            message.msg_iov = &mut part;
+            message.msg_iovlen = 1;
+            message.msg_control = beside.as_mut_ptr().cast();
+            message.msg_controllen = one as _;
+            let header = libc::CMSG_FIRSTHDR(&message);
+            (*header).cmsg_level = libc::SOL_SOCKET;
+            (*header).cmsg_type = libc::SCM_RIGHTS;
+            (*header).cmsg_len = one as _;
+            let descriptor = libc::CMSG_DATA(header).cast::<libc::c_int>();
+            descriptor.write_unaligned(memory.as_raw_fd());
+            assert_eq!(libc::sendmsg(guest.as_raw_fd(), &message, 0), 1);
+        }
+        guest.write_all(&head[1..]).unwrap();
+        let mut taken = [0; 8];
+        guest.read_exact(&mut taken).unwrap();
+        assert_eq!(taken, TAKEN);
+
+        let image = WindowImage {
+            display_id: 3,
+            image: 8,
+            width: 32,
+            height: 32,
+            planes: vec![BufferPlane::default()],
+            ..Default::default()
+        };
+        let hello = local_hello("test", "");
+        guest.write_all(&framed(Body::Hello(hello))).unwrap();
+        let about = framed(Body::Image(image.clone()));
+        guest.write_all(&about).unwrap();
+        guest.read_exact(&mut [0]).unwrap();
+        match shown.try_recv().unwrap() {
+            BufferEvent::Memory(about, descriptor) => {
+                assert_eq!(about, image);
+                let same = File::from(descriptor).metadata().unwrap();
+                assert_eq!(same.ino(), memory.metadata().unwrap().ino());
+            }
+            other => panic!("{other:?}"),
+        }
+        drop(pictures);
         assert!(!place.exists());
     }
 }

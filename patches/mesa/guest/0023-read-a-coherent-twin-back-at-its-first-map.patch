@@ -1,0 +1,68 @@
+diff --git a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+--- a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
++++ b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+@@ -1769,9 +1769,10 @@
+ void ResourceTracker::invalidateShadowedMemory(VkEncoder* enc, VkDevice device) {
+     // Only memory of a type the guest reports coherent comes back (dsx_memory_types.h): the
+     // app never invalidates it. A non-coherent type comes back when the app invalidates it,
+-    // as Vulkan asks, so its user does not wait for a read back at every fence. A type the
+-    // host does not cache is never coherent: reading back memory the guest only writes
+-    // would overwrite what it wrote since its last submit.
++    // as Vulkan asks, so its user does not wait for a read back at every fence. A coherent
++    // type the host does not cache (a discrete GPU's device-local host-visible memory) comes
++    // back the same way: a read back takes only what the device changed and keeps what the
++    // app wrote since its last submit.
+     //
+     // This runs at every fence the app sees signalled, so it must cost what the device
+     // wrote, not what the app has mapped. Each allocation is asked for in pieces: the host
+@@ -5086,17 +5087,18 @@
+                                                            deviceMemoryInfo.shadowSize));
+         }
+         // The guest's copy was not kept in step while the app had not mapped it, so the
+-        // device's writes are read back first, for a type the host caches, as every later
+-        // read back is (dsx_shadow_memory.h).
+-        bool cached = false;
++        // device's writes are read back first, for a type the host caches or the guest
++        // reports coherent, as every later read back is (dsx_shadow_memory.h,
++        // dsx_memory_types.h).
++        bool readBack = false;
+         auto deviceIt = info_VkDevice.find(device);
+         if (deviceIt != info_VkDevice.end() &&
+             deviceMemoryInfo.memoryTypeIndex < VK_MAX_MEMORY_TYPES) {
+-            cached = deviceIt->second.memProps.memoryTypes[deviceMemoryInfo.memoryTypeIndex]
+-                         .propertyFlags &
+-                     VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
++            readBack = dsx::readBackAtFirstMap(
++                deviceIt->second.memProps.memoryTypes[deviceMemoryInfo.memoryTypeIndex]
++                    .propertyFlags);
+         }
+-        if (cached) {
++        if (readBack) {
+             // NOTE: must not hold lock while calling into the encoder.
+             lock.unlock();
+             const VkMappedMemoryRange range = {VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr,
+diff --git a/src/gfxstream/guest/vulkan_enc/goldfish_vk_transform_guest.cpp b/src/gfxstream/guest/vulkan_enc/goldfish_vk_transform_guest.cpp
+--- a/src/gfxstream/guest/vulkan_enc/goldfish_vk_transform_guest.cpp
++++ b/src/gfxstream/guest/vulkan_enc/goldfish_vk_transform_guest.cpp
+@@ -407,15 +407,16 @@
+     // which Vulkan requires of every device (the CTS fails it: "required property flags
+     // VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT not found"),
+     // and an app that asks for such memory, as most do for uniform buffers, would find none
+-    // and stop. The guest keeps its own copy of a type the host caches in step both ways:
++    // and stop. The guest keeps its own copy of host-visible memory in step both ways:
+     // what the app wrote goes to the host at every submit, and what the device wrote comes
+-    // back when the guest reads it back. Each such type is reported twice: as the host
++    // back when the guest reads it back. Each host-visible type is reported as the host
+     // reports it, read back when the app invalidates, which a driver that takes the first
+     // type that fits takes; and after the host's types as a coherent twin, read back
+     // whenever the app learns that the device's work finished (a fence, a semaphore or a
+-    // wait for the queue or the device), which is what coherence promises
+-    // (dsx_memory_types.h). A type the host does not cache is not read back, so it stays as
+-    // the host said, and the app invalidates it itself.
++    // wait for the queue or the device), which is what coherence promises. A type the host
++    // does not cache gets a twin too unless a cached type already has its flags, so a
++    // discrete GPU's device-local host-visible memory is there coherent, as an engine that
++    // takes every device unified (Unreal Engine on Android) asks for (dsx_memory_types.h).
+     if (resourceTracker && !resourceTracker->usingDirectMapping()) {
+         resourceTracker->splitMemoryTypes(toTransform);
+     }

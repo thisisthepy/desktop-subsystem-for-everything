@@ -16,7 +16,9 @@
 #
 # Both systems need `uv` and a GPU of NVIDIA's that they see. Nothing else should use the GPU
 # meanwhile: what does is recorded, with the driver, the versions and the temperature before each
-# run. The numbers of every run, the medians and the environment are written to -Output. It ends
+# run. The numbers of every run, the medians and the environment are written to -Output, and a table
+# of the three subsystems is shown. WSL1 is in it without a time: it has no kernel that a driver
+# of a GPU could join, so CUDA is not there. It ends
 # with 0 when DSL's median is not longer than WSL2's, 1 when it is longer, and 2 when they could
 # not be compared.
 param(
@@ -31,10 +33,10 @@ param(
     [string[]]$Dsl = @('dsl', 'shell', '--')
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'guests.ps1')
 
 $place = (Resolve-Path -LiteralPath $Folder).Path
-if ($place -notmatch '^([A-Za-z]):\\') { throw "$place is not on a drive that both systems see" }
-$seen = '/mnt/' + $Matches[1].ToLowerInvariant() + '/' + ($place.Substring(3) -replace '\\', '/')
+$seen = ConvertTo-Seen $place
 if (-not $Command) {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'training.py') -Destination $place
     $Command = 'uv run --quiet --script training.py --data data'
@@ -44,26 +46,6 @@ $systems = [ordered]@{
     'WSL2' = @('wsl.exe', '-d', $WslDistribution, '--exec')
     'DSL'  = $Dsl
 }
-
-# Runs `Text` in the bash of a system: what it wrote, and how it ended.
-function Invoke-Guest([string[]]$System, [string]$Text) {
-    $start = [System.Diagnostics.ProcessStartInfo]::new($System[0])
-    foreach ($word in @($System | Select-Object -Skip 1) + 'bash', '-l', '-s') { $start.ArgumentList.Add($word) }
-    $utf8 = [System.Text.UTF8Encoding]::new($false)
-    $start.UseShellExecute = $false
-    $start.RedirectStandardInput = $true
-    $start.RedirectStandardOutput = $true
-    $start.StandardInputEncoding = $utf8
-    $start.StandardOutputEncoding = $utf8
-    $process = [System.Diagnostics.Process]::Start($start)
-    $written = $process.StandardOutput.ReadToEndAsync()
-    $process.StandardInput.Write(($Text -replace "`r", '') + "`n")
-    $process.StandardInput.Close()
-    $process.WaitForExit()
-    [pscustomobject]@{ Text = $written.Result -replace "`r", ''; Code = $process.ExitCode }
-}
-
-function ConvertTo-Quoted([string]$Text) { "'" + $Text.Replace("'", "'\''") + "'" }
 
 $there = if ($Inside) { '"$HOME/dsl-training"' } else { ConvertTo-Quoted $seen }
 $prepare = if ($Inside) { "mkdir -p $there && cp -r $(ConvertTo-Quoted $seen)/. $there/" } else { 'true' }
@@ -168,7 +150,19 @@ $ratio = [math]::Round($medians['DSL'] / $medians['WSL2'], 4)
     runs        = @($measured)
     median      = $medians
     dsl_to_wsl2 = $ratio
+    wsl1        = 'no CUDA there'
 } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $Output -Encoding utf8
-Write-Host ('median: WSL2 {0:n3} s, DSL {1:n3} s, DSL/WSL2 {2}' -f $medians['WSL2'], $medians['DSL'], $ratio)
+$counted = "median of $Runs runs, from the start of the training program to its end"
+@(
+    [pscustomobject]@{ Subsystem = 'WSL1'; Training = 'no CUDA there'; 'Against WSL2' = 'cannot be compared' }
+    foreach ($name in @($systems.Keys)) {
+        [pscustomobject]@{
+            Subsystem      = $name
+            Training       = '{0:n3} s' -f $medians[$name]
+            'Against WSL2' = '{0:n2} times as long' -f ($medians[$name] / $medians['WSL2'])
+        }
+    }
+) | Format-Table -AutoSize | Out-String | Write-Host
+Write-Host "Training: $counted"
 Write-Host "written to $Output"
 exit [int]($medians['DSL'] -gt $medians['WSL2'])

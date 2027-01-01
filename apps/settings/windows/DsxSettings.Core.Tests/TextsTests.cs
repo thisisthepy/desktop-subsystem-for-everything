@@ -35,18 +35,36 @@ public class TextsTests
     public void x_fr20_every_text_a_page_names_is_there()
     {
         var english = Texts.Table(UiLanguage.English);
-        foreach (var page in new[] { "MainWindow", "InstancesView", "InstanceView" })
+        var pages = typeof(TextsTests).Assembly.GetManifestResourceNames()
+            .Where(name => name.StartsWith("pages/", StringComparison.Ordinal)).ToList();
+        Assert.Contains("pages/GeneralPage.xaml", pages);
+        Assert.Contains("pages/GuideWindow.xaml", pages);
+        foreach (var page in pages)
         {
-            var named = Regex.Matches(Page(page), @"\{l:Text (\w+)\}").Cast<Match>().Select(match => match.Groups[1].Value).ToList();
-            Assert.NotEmpty(named);
+            var words = Page(page.Substring("pages/".Length, page.Length - "pages/.xaml".Length));
+            var named = Regex.Matches(words, @"\{l:Text ([\w-]+)\}").Cast<Match>().Select(match => match.Groups[1].Value);
             Assert.All(named, key => Assert.Contains(key, english.Keys));
         }
     }
 
+    /// <summary>What the parts that every settings app shares ask of their app.</summary>
+    [Theory]
+    [InlineData("Close")]
+    [InlineData("Cancel")]
+    [InlineData("Minimize")]
+    [InlineData("Maximize")]
+    [InlineData("Restore")]
+    [InlineData("Toggle_On")]
+    [InlineData("Toggle_Off")]
+    [InlineData("Pane_Toggle")]
+    [InlineData("Item_Name")]
+    [InlineData("Notice")]
+    public void x_fr20_the_shared_window_has_its_words(string key) => Assert.Contains(key, Texts.Table(UiLanguage.English).Keys);
+
     [Fact]
     public void x_fr22_the_app_shows_winfsps_notice_with_its_link()
     {
-        var page = Page("InstancesView");
+        var page = Page("Notices");
         Assert.Contains("Text=\"WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos\"", page);
         Assert.Contains("NavigateUri=\"https://github.com/winfsp/winfsp\"", page);
     }

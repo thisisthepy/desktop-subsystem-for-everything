@@ -7,11 +7,19 @@ use crate::drivers::{self, Driver};
 use crate::firmware;
 use crate::handed::{hand, Faults, Given, Letters, TESTSIGNING};
 use crate::hive::Hive;
+#[cfg(target_arch = "x86_64")]
+use crate::input::{self, Input};
+#[cfg(target_arch = "x86_64")]
+use crate::link::{self, Link};
 use crate::linked::{link, link_with, Files, Linked, Place as Came, Program};
 use crate::processor::{self, Area};
 use crate::release::Release;
+#[cfg(target_arch = "x86_64")]
+use crate::screen::{self, Screen};
 use crate::space::{Holds, Space, Stretch, KERNEL, SHARED_WITH_PROGRAMS};
 use crate::symbols::Symbols;
+#[cfg(target_arch = "x86_64")]
+use crate::unit::{self, Unit};
 use crate::Result;
 use dsx_memory::{Access, Pool, PAGE};
 use dsx_syscall::bare::Start;
@@ -19,6 +27,8 @@ use dsx_syscall::bare::Start;
 use dsx_syscall::bare::{Bare, Controller, Counts, Fault, Left, Standing, Stopper};
 use dsx_syscall::x86_64::{Reg, Value};
 use std::collections::BTreeMap;
+#[cfg(target_arch = "x86_64")]
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 #[cfg(target_arch = "x86_64")]
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -84,7 +94,7 @@ fn letters(settings: &Hive<'_>, files: &dyn Files) -> Result<Letters> {
 /// Makes the kernel of the system in `files` ready in `memory`, which is new. `symbols` is the file of
 /// symbols that belongs to the kernel.
 ///
-/// With `own` it starts from that disk. Its driver is signed for a test, and the system is told to take such ones.
+/// With `own` it starts from that disk. The drivers there are signed for a test, and the system is told to take such ones.
 pub fn prepare(
     memory: &Pool,
     files: &dyn Files,
@@ -101,7 +111,7 @@ pub fn prepare(
         None => needed(files, SYSTEM)?,
         Some(Some(settings)) => settings.map_err(|why| said("the settings on the disk", why))?,
         Some(None) => {
-            let settings = disk::for_a_start(&needed(files, SYSTEM)?);
+            let settings = disk::for_a_start(&needed(files, SYSTEM)?, disk::OnDisk::default());
             settings.map_err(|why| said(SYSTEM, why))?
         }
     };
@@ -117,17 +127,18 @@ pub fn prepare(
         drivers: &drivers::first(&hive, &current(&hive)?, own.map(|_| disk::FILE_SYSTEM)),
         disk: own.map(|own| own.disk),
     };
-    let driver = own.map(|own| own.driver);
+    let drivers = own.map_or(&[][..], |own| own.drivers);
     let read = begun.elapsed();
-    let mut ready = make_ready(memory, &WithOwn { files, driver }, symbols, found, &options)?;
+    let files = WithOwn { files, drivers };
+    let mut ready = make_ready(memory, &files, symbols, found, &options)?;
     ready.spent.insert(0, ("reading the settings", read));
     Ok(ready)
 }
 
-/// The files of the system and our own driver, which is no file of its.
+/// The files of the system and our own drivers, which are no files of its.
 struct WithOwn<'a> {
     files: &'a dyn Files,
-    driver: Option<&'a [u8]>,
+    drivers: &'a [(&'a str, &'a [u8])],
 }
 
 impl Files for WithOwn<'_> {
@@ -148,9 +159,11 @@ impl Files for WithOwn<'_> {
     }
 
     fn driver(&self, path: &str) -> Result<Option<Program>> {
-        match self.driver.filter(|_| path == disk::PATH) {
+        match self.drivers.iter().find(|(own, _)| *own == path) {
+            // One that this program was built without.
+            Some((_, [])) => Ok(None),
             // It is a part of this very program, so nobody has to say whose it is.
-            Some(driver) => Ok(Some(Program {
+            Some((_, driver)) => Ok(Some(Program {
                 bytes: driver.to_vec(),
                 is_checked: true,
             })),
@@ -213,7 +226,7 @@ pub fn make_ready(
             "the file of symbols is not this kernel's: it was made with {name}"
         ));
     }
-    let tables = acpi::put(&mut space, 1)?;
+    let tables = acpi::put(&mut space, 1, found.disk.map(|disk| disk.id()))?;
     // The processor's own things come first: what the kernel is handed tells of all memory.
     let mut start = processor::start(&mut space, &Area::of(&symbols)?, kernel.entry)?;
     let shared = space.take(PAGE, PAGE, Holds::Data)?;
@@ -311,7 +324,7 @@ pub struct Asked {
     pub written: Vec<u32>,
     /// The ports it used, of which no device is at any, and how often.
     pub ports: BTreeMap<u16, u64>,
-    /// What it asked the disk for, and what of that was wrong, the first few.
+    /// What it asked the disk for, and what of that and of what it told the screen was wrong, the first few.
     pub disk: disk::Counts,
     pub wrong: Vec<String>,
 }
@@ -341,7 +354,14 @@ pub struct Watch<'a> {
     /// The stretches of memory that are looked at, and who hears of every touch of their pages. Not together
     /// with `from`.
     pub looks: Option<Looks<'a>>,
+    /// The addresses of functions that the code is told of as it goes into them, whichever program it does so for, and who
+    /// hears how it stands there and says whether it goes on.
+    pub heard: Option<Heard<'a>>,
 }
+
+/// Addresses of functions, and who hears of whoever goes into one.
+#[cfg(target_arch = "x86_64")]
+pub type Heard<'a> = (Vec<u64>, &'a mut dyn FnMut(&Standing) -> bool);
 
 /// Stretches of memory, each its first byte and its length, and who hears of every touch of their pages.
 #[cfg(target_arch = "x86_64")]
@@ -403,6 +423,8 @@ pub struct Ran {
     /// How often something else ran in the stretch that everything is told of ([`Watch::within`]), before an
     /// instruction of it was done.
     pub interrupted: u32,
+    /// How the unit for the interrupts of devices stands ([`Unit::tells`]).
+    pub unit: Vec<String>,
 }
 
 /// An address that leads to `at` for a processor that stands so, where the host does not tell it: one near what the
@@ -484,22 +506,39 @@ fn its_own(
     touched
 }
 
+/// Ends the way to the guest's programs with the run.
+#[cfg(target_arch = "x86_64")]
+struct Over<'a>(Option<&'a Link>);
+
+#[cfg(target_arch = "x86_64")]
+impl Drop for Over<'_> {
+    fn drop(&mut self) {
+        if let Some(link) = self.0 {
+            link.over();
+        }
+    }
+}
+
 /// Runs the kernel in a compartment of this process, with `memory` as its memory, until it stops. With
 /// `watch` its last faults are kept, on a host that has a way for that.
 #[cfg(target_arch = "x86_64")]
 pub fn run(memory: &Pool, start: &Start, watch: Option<Watch<'_>>) -> Result<Ran> {
-    run_from(memory, start, watch, None)
+    run_from(memory, start, watch, None, None, None, None)
 }
 
-/// As [`run`], with the disk that the kernel starts from.
+/// As [`run`], with the disk that the kernel starts from, the screen that it shows its picture on, the user's keyboard and
+/// mouse, and the way between its programs and the host.
 #[cfg(target_arch = "x86_64")]
 pub fn run_from(
     memory: &Pool,
     start: &Start,
     mut watch: Option<Watch<'_>>,
     disk: Option<&dyn Disk>,
+    screen: Option<&dyn Screen>,
+    input: Option<&Input>,
+    link: Option<&Link>,
 ) -> Result<Ran> {
-    /// How many of the things that went wrong with the disk are kept.
+    /// How many of the things that went wrong with the disk, the screen and the input are kept.
     const KEPT: usize = 8;
     let failed = |why: std::io::Error| format!("the kernel's compartment: {why}");
     let made = match &watch {
@@ -513,6 +552,22 @@ pub fn run_from(
     };
     let mut bare = made.map_err(failed)?;
     bare.start(start).map_err(failed)?;
+    let unit = Arc::new(Unit::default());
+    let raiser = bare.raiser();
+    unit.begins(Box::new(move |vector| raiser.raise(vector)));
+    let registers = Arc::clone(&unit);
+    let registers = move |place, value| registers.register(place, value);
+    (bare.answers(unit::AT, Box::new(registers))).map_err(failed)?;
+    if let Some(input) = input {
+        let unit = Arc::clone(&unit);
+        input.begins(Box::new(move || unit.raise(input::LINE)));
+    }
+    if let Some(link) = link {
+        let unit = Arc::clone(&unit);
+        link.begins(Box::new(move || unit.raise(link::LINE)));
+    }
+    // However the run ends, whoever waits for a program of the guest's hears that there is none any more.
+    let _over = Over(link);
     if let Some(watch) = &mut watch {
         if let Some((stretches, _)) = &watch.looks {
             bare.look_at(stretches).map_err(failed)?;
@@ -520,6 +575,10 @@ pub fn run_from(
         // Whoever goes into the function touches its page. The kernel's code is as far from its address as the
         // start put it.
         if let Some(place) = watch.from.and_then(|from| from.checked_sub(KERNEL)) {
+            bare.look_at(&[(place, 1)]).map_err(failed)?;
+        }
+        let heard = watch.heard.iter().flat_map(|(heard, _)| heard);
+        for place in heard.filter_map(|at| at.checked_sub(KERNEL)) {
             bare.look_at(&[(place, 1)]).map_err(failed)?;
         }
         (watch.begins)(bare.stopper().ok());
@@ -534,6 +593,7 @@ pub fn run_from(
         counts: bare.counts(),
         controller: bare.controller(),
         interrupted: interrupted.get(),
+        unit: unit.tells(),
     };
     let is_watched = watch.is_some();
     let mut place = Place::Outside;
@@ -608,6 +668,48 @@ pub fn run_from(
                     }
                     None => continue,
                 };
+                if let Some(why) = why.filter(|_| asked.wrong.len() < KEPT) {
+                    asked.wrong.push(why);
+                }
+                bare.give(answer.into()).map_err(failed)?;
+            }
+            Left::PortRead {
+                port: screen::PORT, ..
+            } if screen.is_some() => {
+                let standing = bare.standing().map_err(failed)?;
+                let Some(screen) = screen else {
+                    continue;
+                };
+                let (tables, given) = (standing.tables, standing.given);
+                let (answer, why) = screen::answer(screen, memory, tables, given);
+                if let Some(why) = why.filter(|_| asked.wrong.len() < KEPT) {
+                    asked.wrong.push(why);
+                }
+                bare.give(answer.into()).map_err(failed)?;
+            }
+            Left::PortRead {
+                port: input::PORT, ..
+            } if input.is_some() => {
+                let standing = bare.standing().map_err(failed)?;
+                let Some(input) = input else {
+                    continue;
+                };
+                let (tables, given) = (standing.tables, standing.given);
+                let (answer, why) = input::answer(input, memory, tables, given);
+                if let Some(why) = why.filter(|_| asked.wrong.len() < KEPT) {
+                    asked.wrong.push(why);
+                }
+                bare.give(answer.into()).map_err(failed)?;
+            }
+            Left::PortRead {
+                port: link::PORT, ..
+            } if link.is_some() => {
+                let standing = bare.standing().map_err(failed)?;
+                let Some(link) = link else {
+                    continue;
+                };
+                let (tables, given) = (standing.tables, standing.given);
+                let (answer, why) = link::answer(link, memory, tables, given);
                 if let Some(why) = why.filter(|_| asked.wrong.len() < KEPT) {
                     asked.wrong.push(why);
                 }
@@ -815,6 +917,19 @@ pub fn run_from(
                 }
             }
             Left::Touch {
+                from, runs: true, ..
+            } if (watch.as_ref())
+                .and_then(|it| it.heard.as_ref())
+                .is_some_and(|(heard, _)| heard.contains(&from)) =>
+            {
+                let standing = bare.standing().map_err(failed)?;
+                let heard = watch.as_mut().and_then(|watch| watch.heard.as_mut());
+                if heard.is_some_and(|(_, hears)| !hears(&standing)) {
+                    let why = "it was asked to".to_owned();
+                    return Ok(ran(&bare, Ended::Stopped(why, standing), &asked, &faults));
+                }
+            }
+            Left::Touch {
                 at, write, from, ..
             } => {
                 let mut had = [0; 8];
@@ -944,6 +1059,7 @@ mod tests {
                     before: 0,
                     within: None,
                     looks: None,
+                    heard: None,
                 }),
             );
             let Ended::Stopped(_, standing) = ran.unwrap().ended else {
@@ -1563,6 +1679,7 @@ mod tests {
                 looks: Some((vec![(data - KERNEL, 8)], &mut |touch| {
                     told.push((touch.had, touch.write))
                 })),
+                heard: None,
             };
             let ended = run(&memory, &ready.start, Some(watch)).unwrap().ended;
             assert_eq!(ended, Ended::Returned(40));
@@ -1638,6 +1755,7 @@ mod tests {
                     before: 0,
                     within: None,
                     looks: None,
+                    heard: None,
                 };
                 let ran = run(&memory, &ready.start, Some(watch)).unwrap();
                 drop(done);
@@ -1674,6 +1792,7 @@ mod tests {
                 before: 0,
                 within: None,
                 looks: None,
+                heard: None,
             };
             let ended = run(&memory, &ready.start, Some(watch)).unwrap().ended;
             assert_eq!(ended, Ended::Returned(7));
@@ -1717,6 +1836,7 @@ mod tests {
                 before: 0,
                 within: Some((entry + 10, &mut touched)),
                 looks: None,
+                heard: None,
             };
             let ended = run(&memory, &ready.start, Some(watch)).unwrap().ended;
             assert_eq!(ended, Ended::Returned(7));
@@ -1758,6 +1878,7 @@ mod tests {
                 before: 0,
                 within: Some((entry + 7, &mut touched)),
                 looks: None,
+                heard: None,
             };
             let ended = run(&memory, &ready.start, Some(watch)).unwrap().ended;
             assert_eq!(ended, Ended::Returned(7));
@@ -1766,6 +1887,49 @@ mod tests {
                 told,
                 [(0, stack, true), (5, stack, true), (6, stack, false)]
             );
+        }
+
+        #[cfg(windows)]
+        #[test]
+        #[ignore = "needs a hypervisor of the host's"]
+        fn w_fr1_whoever_goes_into_a_function_is_heard_of_and_may_be_the_last() {
+            // `mov ecx, 5`, `call` to the byte 32, `mov ecx, 6`, the same again, `ret`; and at 32 `mov eax, ecx`, `ret`.
+            let mut code = vec![0xB9, 5, 0, 0, 0, 0xE8, 22, 0, 0, 0];
+            code.extend([0xB9, 6, 0, 0, 0, 0xE8, 12, 0, 0, 0, 0xC3]);
+            code.resize(32, 0xCC);
+            code.extend([0x89, 0xC8, 0xC3]);
+            let own = Program {
+                base: 0x1_8000_0000,
+                code,
+                exports: vec![("Own", Gives::At(CODE))],
+                ..Program::default()
+            };
+            let files = Files([("hal.dll", own.file())].into());
+            for (most, expected) in [(u64::MAX, vec![5, 6]), (5, vec![5])] {
+                // Memory is new at each start.
+                let memory = Pool::create(64 << 20).unwrap();
+                let ready = function(&memory, &files, "hal.dll", "Own", &[]).unwrap();
+                let entry = ready.linked.libraries[0].export("Own").unwrap();
+                let mut told = Vec::new();
+                let mut hears = |standing: &Standing| {
+                    assert_eq!(standing.at, entry + 32);
+                    told.push(standing.given[0] & 0xFFFF_FFFF);
+                    standing.given[0] & 0xFFFF_FFFF != most
+                };
+                let watch = Watch {
+                    begins: &mut |_| {},
+                    stands: &mut |_| true,
+                    steps: None,
+                    from: None,
+                    before: 0,
+                    within: None,
+                    looks: None,
+                    heard: Some((vec![entry + 32], &mut hears)),
+                };
+                let ended = run(&memory, &ready.start, Some(watch)).unwrap().ended;
+                assert_eq!(matches!(ended, Ended::Returned(6)), most == u64::MAX);
+                assert_eq!(told, expected);
+            }
         }
 
         /// The interrupt of the next test's code.
@@ -1860,6 +2024,7 @@ mod tests {
                     before: 0,
                     within: Some((begins_at + 19, &mut touched)),
                     looks: None,
+                    heard: None,
                 };
                 let ran = run(&memory, &ready.start, Some(watch)).unwrap();
                 drop(done);
@@ -1924,6 +2089,7 @@ mod tests {
                 before: 1,
                 within: None,
                 looks: None,
+                heard: None,
             };
             let ended = run(&memory, &ready.start, Some(watch)).unwrap().ended;
             assert_eq!(ended, Ended::Returned(7));
@@ -1946,6 +2112,7 @@ mod tests {
                 before: 0,
                 within: None,
                 looks: None,
+                heard: None,
             };
             let ended = run(&memory, &ready.start, Some(watch)).unwrap().ended;
             assert_eq!(ended, Ended::Returned(42));
@@ -2013,7 +2180,8 @@ mod tests {
                 // The stack has room below what is used of it, which is not on the edge of a page.
                 let into = register(&ready.start, Reg::Rsp) - LEN - PAGE - 8;
                 ready.start.registers.push((Reg::R9, Value::Word(into)));
-                let ran = run_from(&memory, &ready.start, None, Some(&disk)).unwrap();
+                let ran =
+                    run_from(&memory, &ready.start, None, Some(&disk), None, None, None).unwrap();
                 let tables = register(&ready.start, Reg::Cr3);
                 let read = |at: u64| crate::space::read(&memory, tables, into + at).unwrap();
                 (ran.ended, ran.asked, read(0), read(len.saturating_sub(8)))
@@ -2045,6 +2213,74 @@ mod tests {
             // Behind its end there is nothing, and the driver hears it.
             let (ended, asked, ..) = asks(1, 1 << 20, 512);
             assert_eq!((ended, asked.wrong.len()), (Ended::Returned(1), 1));
+        }
+
+        #[test]
+        #[ignore = "needs a hypervisor of the host's"]
+        fn w_fr6_a_processor_that_waits_goes_on_when_a_key_is_pressed() {
+            const VECTOR: u8 = 0x81;
+            const CONTROLLER: u64 = KERNEL + dsx_syscall::bare::LOCAL_APIC;
+            const UNIT: u64 = KERNEL + unit::AT;
+            const HANDLER: usize = 160;
+            let mut code = Vec::new();
+            // The unit, as a kernel uses it: `mov rax, UNIT`, `mov dword ptr [rax], 1`, `mov ebx, [rax + 0x10]`.
+            code.extend([0x48, 0xB8]);
+            code.extend(UNIT.to_le_bytes());
+            code.extend([0xC7, 0x00, 1, 0, 0, 0, 0x8B, 0x58, 0x10]);
+            // The entry of the line is the number of the interrupt: `mov dword ptr [rax], register`, `mov edx, VECTOR`,
+            // `mov [rax + 0x10], edx`.
+            code.extend([0xC7, 0x00, 0x10 + 2 * input::LINE as u8, 0, 0, 0]);
+            code.extend([0xBA, VECTOR, 0, 0, 0, 0x89, 0x50, 0x10]);
+            // `mov rax, CONTROLLER`, `mov dword ptr [rax + 0xF0], 0x1FF`: it is on.
+            code.extend([0x48, 0xB8]);
+            code.extend(CONTROLLER.to_le_bytes());
+            code.extend([0xC7, 0x80, 0xF0, 0, 0, 0, 0xFF, 1, 0, 0]);
+            // `xor ecx, ecx`, `mov edx, VECTOR`, `in eax, port`: it hears that one.
+            code.extend([0x31, 0xC9, 0xBA, VECTOR, 0, 0, 0, 0xE5, input::PORT as u8]);
+            // `mov ecx, 2`, `xor edx, edx`, `xor r8d, r8d`, `in eax, port`: a step, which has the host press a key.
+            code.extend([0xB9, 2, 0, 0, 0, 0x31, 0xD2, 0x45, 0x31, 0xC0]);
+            code.extend([0xE5, input::PORT as u8]);
+            // `xor eax, eax`, then `sti`, `hlt` and `cli` until something came: `test eax, eax`, `jz`.
+            code.extend([0x31, 0xC0, 0xFB, 0xF4, 0xFA, 0x85, 0xC0, 0x74, 0xF9]);
+            // `out 0xF4, al`, `hlt`.
+            code.extend([0xE6, RETURNED as u8, 0xF4]);
+            assert!(code.len() <= HANDLER);
+            code.resize(HANDLER, 0xCC);
+            // `mov eax, ebx`, `iretq`: what the unit said of its lines.
+            code.extend([0x89, 0xD8, 0x48, 0xCF]);
+
+            let memory = Pool::create(64 << 20).unwrap();
+            let mut space = Space::new(&memory).unwrap();
+            let linked = link(&mut space, KERNEL_FILE, &kernel(code)).unwrap();
+            let entry = linked.libraries[0].entry;
+            let at = dsx_syscall::bare::LOCAL_APIC;
+            (space.map(CONTROLLER, at, PAGE, Access::READ_WRITE)).unwrap();
+            (space.map(UNIT, unit::AT, PAGE, Access::READ_WRITE)).unwrap();
+            let stack = space.give(&[0; 4 * PAGE as usize], Holds::Stack).unwrap();
+            let mut start = processor::start(&mut space, &Area::PLAIN, entry).unwrap();
+            processor::enter(&mut start, 0, stack + 4 * PAGE);
+            let handler = entry + HANDLER as u64;
+            let low = handler & 0xFFFF | 0x10 << 16 | 0x8E00 << 32 | (handler >> 16 & 0xFFFF) << 48;
+            let gate = [low, handler >> 32].map(u64::to_le_bytes).concat();
+            let at = start.gates.base + u64::from(VECTOR) * 16;
+            let tables = register(&start, Reg::Cr3);
+            crate::space::write(&memory, tables, at, &gate).unwrap();
+
+            // Another thread presses it, while the processor waits or before.
+            let (says, hears) = std::sync::mpsc::channel();
+            let input = Input::new(move |_| says.send(()).unwrap());
+            let ran = std::thread::scope(|threads| {
+                let input = &input;
+                threads.spawn(move || {
+                    hears.recv().unwrap();
+                    assert!(input.key(30, true));
+                });
+                run_from(&memory, &start, None, None, None, Some(input), None).unwrap()
+            });
+            assert_eq!(
+                (ran.ended, ran.asked),
+                (Ended::Returned(0x0017_0020), Asked::default())
+            );
         }
 
         #[test]
@@ -2084,6 +2320,7 @@ mod tests {
                 before: 0,
                 within: None,
                 looks: None,
+                heard: None,
             };
             let ran = run(&memory, &ready.start, Some(watch)).unwrap();
             assert_eq!(ran.ended, Ended::Returned(3));
@@ -2110,6 +2347,7 @@ mod tests {
                     before: 0,
                     within: None,
                     looks: None,
+                    heard: None,
                 }),
             )
             .unwrap();

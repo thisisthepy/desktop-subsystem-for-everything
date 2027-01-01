@@ -1,0 +1,93 @@
+Subject: Offer null descriptors where the host has them
+
+Mesa's OpenGL over Vulkan (Zink) starts only on a driver with the nullDescriptor feature of
+VK_EXT_robustness2, since Mesa 25. The host's drivers of every GPU have it and the calls for it are
+made already, but the driver did not pass the extension on, so every OpenGL app drew with the CPU. An
+app that has the feature gives null for a buffer, which three calls did not expect.
+
+diff --git a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+index 51a60b1..3af5d87 100644
+--- a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
++++ b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+@@ -2633,6 +2633,10 @@ VkResult ResourceTracker::on_vkEnumerateDeviceExtensionProperties(
+         "VK_KHR_synchronization2",
+         "VK_EXT_private_data",
+         "VK_EXT_color_write_enable",
++#if defined(DSX_HOSTED_GUEST)
++        // Mesa's OpenGL over Vulkan starts only with a null descriptor.
++        "VK_EXT_robustness2",
++#endif
+     };
+ 
+     VkEncoder* enc = (VkEncoder*)context;
+@@ -7998,7 +8016,9 @@ void ResourceTracker::on_vkUpdateDescriptorSetWithTemplate(
+                 VkDescriptorBufferInfo* internalBufferInfo =
+                     (VkDescriptorBufferInfo*)(((uint8_t*)bufferInfos) + currBufferInfoOffset);
+                 VK_FROM_HANDLE(gfxstream_vk_buffer, gfxstream_buffer, internalBufferInfo->buffer);
+-                internalBufferInfo->buffer = gfxstream_buffer->internal_object;
++                // Null is a descriptor with nothing in it (VK_EXT_robustness2).
++                internalBufferInfo->buffer =
++                    gfxstream_buffer ? gfxstream_buffer->internal_object : VK_NULL_HANDLE;
+ #endif
+                 currBufferInfoOffset += sizeof(VkDescriptorBufferInfo);
+             }
+diff --git a/src/gfxstream/guest/vulkan_enc/func_table.cpp b/src/gfxstream/guest/vulkan_enc/func_table.cpp
+index 0b76541..6c3bdd2 100644
+--- a/src/gfxstream/guest/vulkan_enc/func_table.cpp
++++ b/src/gfxstream/guest/vulkan_enc/func_table.cpp
+@@ -1347,7 +1347,9 @@ void gfxstream_vk_CmdBindVertexBuffers(VkCommandBuffer commandBuffer, uint32_t f
+         for (uint32_t i = 0; i < bindingCount; ++i) {
+             if (pBuffers) {
+                 VK_FROM_HANDLE(gfxstream_vk_buffer, gfxstream_pBuffers, pBuffers[i]);
+-                internal_pBuffers[i] = gfxstream_pBuffers->internal_object;
++                // Null is a binding with nothing in it (VK_EXT_robustness2).
++                internal_pBuffers[i] =
++                    gfxstream_pBuffers ? gfxstream_pBuffers->internal_object : VK_NULL_HANDLE;
+             }
+         }
+         vkEnc->vkCmdBindVertexBuffers(gfxstream_commandBuffer->internal_object, firstBinding,
+@@ -2912,7 +2914,9 @@ void gfxstream_vk_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer, uint32_t
+         for (uint32_t i = 0; i < bindingCount; ++i) {
+             if (pBuffers) {
+                 VK_FROM_HANDLE(gfxstream_vk_buffer, gfxstream_pBuffers, pBuffers[i]);
+-                internal_pBuffers[i] = gfxstream_pBuffers->internal_object;
++                // Null is a binding with nothing in it (VK_EXT_robustness2).
++                internal_pBuffers[i] =
++                    gfxstream_pBuffers ? gfxstream_pBuffers->internal_object : VK_NULL_HANDLE;
+             }
+         }
+         vkEnc->vkCmdBindVertexBuffers2(gfxstream_commandBuffer->internal_object, firstBinding,
+@@ -4559,7 +4563,9 @@ void gfxstream_vk_CmdBindTransformFeedbackBuffersEXT(VkCommandBuffer commandBuff
+         std::vector<VkBuffer> internal_pBuffers(bindingCount);
+         for (uint32_t i = 0; i < bindingCount; ++i) {
+             VK_FROM_HANDLE(gfxstream_vk_buffer, gfxstream_pBuffers, pBuffers[i]);
+-            internal_pBuffers[i] = gfxstream_pBuffers->internal_object;
++            // Null is a binding with nothing in it (VK_EXT_robustness2).
++            internal_pBuffers[i] =
++                gfxstream_pBuffers ? gfxstream_pBuffers->internal_object : VK_NULL_HANDLE;
+         }
+         vkEnc->vkCmdBindTransformFeedbackBuffersEXT(
+             gfxstream_commandBuffer->internal_object, firstBinding, bindingCount,
+@@ -4583,7 +4589,10 @@ void gfxstream_vk_CmdEndTransformFeedbackEXT(VkCommandBuffer commandBuffer,
+         for (uint32_t i = 0; i < counterBufferCount; ++i) {
+             if (pCounterBuffers) {
+                 VK_FROM_HANDLE(gfxstream_vk_buffer, gfxstream_pCounterBuffers, pCounterBuffers[i]);
+-                internal_pCounterBuffers[i] = gfxstream_pCounterBuffers->internal_object;
++                // Null is a binding with nothing in it (VK_EXT_robustness2).
++                internal_pCounterBuffers[i] =
++                    gfxstream_pCounterBuffers ? gfxstream_pCounterBuffers->internal_object
++                                              : VK_NULL_HANDLE;
+             }
+         }
+         vkEnc->vkCmdEndTransformFeedbackEXT(
+@@ -4813,7 +4822,9 @@ void gfxstream_vk_CmdBindVertexBuffers2EXT(VkCommandBuffer commandBuffer, uint32
+         for (uint32_t i = 0; i < bindingCount; ++i) {
+             if (pBuffers) {
+                 VK_FROM_HANDLE(gfxstream_vk_buffer, gfxstream_pBuffers, pBuffers[i]);
+-                internal_pBuffers[i] = gfxstream_pBuffers->internal_object;
++                // Null is a binding with nothing in it (VK_EXT_robustness2).
++                internal_pBuffers[i] =
++                    gfxstream_pBuffers ? gfxstream_pBuffers->internal_object : VK_NULL_HANDLE;
+             }
+         }
+         vkEnc->vkCmdBindVertexBuffers2EXT(gfxstream_commandBuffer->internal_object, firstBinding,

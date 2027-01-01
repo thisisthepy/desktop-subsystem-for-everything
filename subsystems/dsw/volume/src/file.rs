@@ -253,12 +253,13 @@ impl Place {
         }
     }
 
-    /// Whether as much as `len` bytes can be written in its place, which only its file system makes longer.
-    pub fn has_room(&self, len: u64) -> bool {
-        match &self.held {
-            Held::Here(_) => false,
-            Held::There(all) => len <= self.written && all.iter().all(|(at, _)| at.is_some()),
-        }
+    /// How many bytes from its beginning can be written in its place, which only its file system makes longer.
+    pub fn room(&self) -> u64 {
+        let Held::There(all) = &self.held else {
+            return 0;
+        };
+        let all = all.iter().map_while(|(at, long)| at.map(|_| long));
+        self.written.min(all.sum())
     }
 
     /// Each part of its first `len` bytes: where it is on the volume, from where on in the file, and how long.

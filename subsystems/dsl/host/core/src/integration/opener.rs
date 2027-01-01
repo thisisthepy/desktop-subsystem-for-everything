@@ -6,9 +6,10 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use dsl_integration_protocol::{
-    decode, encode, greet, AskMemory, Body, ChangeFeatures, Distribution, DistributionMemory,
-    ExportDistribution, NotGreeted, OpenApp, OpenShell, ReadInstalled, ReleaseDistribution,
-    ShareFolder, StartDistribution, StopDistribution, UseDefaultUser, WatchDistributions,
+    decode, encode, greet, AskMemory, Body, ChangeFeatures, DiskBrought, DiskMounted, Distribution,
+    DistributionMemory, ExportDistribution, MountDisk, NotGreeted, OpenApp, OpenShell,
+    ReadInstalled, ReleaseDistribution, ShareFolder, StartDistribution, StopDistribution,
+    UnmountDisk, UseDefaultUser, WatchDistributions,
 };
 use dsx_base::percent::decode_text;
 use dsx_process::link_listener::connect;
@@ -214,6 +215,48 @@ pub fn export(state: &Path, id: &str) -> Result<Box<dyn Connection>, String> {
 pub fn shell(state: &Path, asked: OpenShell) -> Result<Box<dyn Connection>, String> {
     let distribution = asked.distribution.clone();
     started(state, None, &distribution, Body::OpenShell(asked))
+}
+
+/// Gives a distribution a disk, which starts when it is off. `bring` has a device opened that only an
+/// administrator may open, and given to the service at the place and with the key that it gets.
+pub fn mount(
+    state: &Path,
+    asked: MountDisk,
+    bring: impl Fn(&str, &[u8]) -> Result<(), String>,
+) -> Result<DiskMounted, String> {
+    let distribution = asked.distribution.clone();
+    let mut connection = started(state, None, &distribution, Body::MountDisk(asked))?;
+    loop {
+        let frame = connection.recv(None).map_err(|_| STOPPED.to_owned())?;
+        match decode(&frame)? {
+            Some(Body::BringDisk(asked)) => {
+                bring(&asked.place, &asked.key)?;
+                if !say(&mut *connection, Body::DiskBrought(DiskBrought {}))? {
+                    return Err(STOPPED.to_owned());
+                }
+            }
+            Some(Body::DiskMounted(mounted)) if mounted.error.is_empty() => return Ok(mounted),
+            Some(Body::DiskMounted(mounted)) => return Err(mounted.error),
+            _ => {}
+        }
+    }
+}
+
+/// Takes a disk away from the distribution that has it, or every one when `disk` is empty. `false` when no
+/// service runs: no distribution has any then.
+pub fn unmount(state: &Path, disk: &str) -> Result<bool, String> {
+    let Some(mut connection) = running(state)? else {
+        return Ok(false);
+    };
+    let body = Body::UnmountDisk(UnmountDisk {
+        request: 1,
+        disk: disk.to_owned(),
+    });
+    match ask(&mut *connection, body) {
+        // It ended, and every disk was let go of with its distribution.
+        Err(why) if why == STOPPED => Ok(false),
+        done => done.map(|()| true),
+    }
 }
 
 /// How much memory the programs of each distribution that runs use. None when no service runs.

@@ -285,6 +285,7 @@ mod pointer {
     pub const IS_MANAGED: u32 = 8;
     pub const RANGE_START_ADDR: u32 = 11;
     pub const RANGE_SIZE: u32 = 12;
+    pub const ALLOWED_HANDLE_TYPES: u32 = 14;
 }
 /// `CU_MEMORYTYPE_HOST` and `CU_MEMORYTYPE_DEVICE`.
 const HOST: u32 = 1;
@@ -343,6 +344,12 @@ unsafe fn pointer_attribute(to: *mut u8, which: u32, of: u64) -> i32 {
             ));
             if kind == HOST {
                 return error::INVALID_VALUE;
+            }
+            if which == pointer::ALLOWED_HANDLE_TYPES {
+                let mut kinds = 0u64;
+                done!(attribute(OF_POINTER, of, which, (&raw mut kinds).cast()));
+                give(to, u64::from(crate::sharing::kinds(kinds as u32)));
+                return 0;
             }
             attribute(OF_POINTER, of, which, to)
         };

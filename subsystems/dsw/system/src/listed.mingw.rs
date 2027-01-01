@@ -18,7 +18,7 @@ use crate::rights::Rights;
 use dsw_volume::table::Table;
 use dsw_volume::tree::{Contents, Extended, Name, Node, Times, Tree, Which, MOST_OF_EXTENDED, TOP};
 use windows_sys::Wdk::Storage::FileSystem::NtQueryEaFile;
-use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_FILES};
+use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_FILES, FILETIME};
 use windows_sys::Win32::Security::{
     GetKernelObjectSecurity, DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION,
     LABEL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
@@ -31,6 +31,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_READ_ATTRIBUTES, FILE_READ_EA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     FILE_STANDARD_INFO, READ_CONTROL,
 };
+use windows_sys::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
 
 /// The folders of the system whose files a guest's disk has.
 pub use crate::parts::places::FOLDERS;
@@ -39,7 +40,8 @@ pub use crate::parts::places::FOLDERS;
 const PARTS: &str = "WinSxS";
 
 /// What in them is this computer's and its users', and no guest is given: the settings, the journals and what was done.
-const OF_THIS_COMPUTER: [&str; 15] = [
+const OF_THIS_COMPUTER: [&str; 16] = [
+    r"system32\appmgmt",
     r"system32\catroot2",
     r"system32\config",
     r"system32\logfiles",
@@ -95,20 +97,24 @@ pub struct Before<'a> {
 pub enum Look {
     /// These alone, by their numbers in the table.
     At(HashSet<Which>),
-    /// Any. One that has the time it had has the files that it had, and the time of a folder is told by the one that it
-    /// is in, so those are read that have folders.
+    /// Any. One that has the time it had has the files that it had. Each says its time itself: NTFS writes what the
+    /// folder above says of it down only later. Those are read that have folders.
     ByTimes,
 }
 
 impl Before<'_> {
-    /// Whether the folder `which`, which is now as `node` says, may have others in it than before.
-    fn may_differ(&self, which: Which, node: &Node) -> bool {
+    /// Whether the folder `which`, which is at `path` and is now as `node` says, may have others in it than before.
+    fn may_differ(&self, which: Which, node: &Node, path: &Path) -> bool {
         match &self.look {
             Look::At(folders) => folders.contains(&which),
             Look::ByTimes => {
-                let is_same = same(&self.table.node(which), node);
+                let was = self.table.node(which);
                 let mut inside = self.table.in_folder(which);
-                !is_same || inside.any(|(_, one)| self.table.node(one).is_folder)
+                if was.id != node.id || inside.any(|(_, one)| self.table.node(one).is_folder) {
+                    return true;
+                }
+                let now = open(path, FILE_READ_ATTRIBUTES).and_then(|folder| own_times(&folder));
+                now.map_or(true, |now| moments(&was.times) != moments(&now))
             }
         }
     }
@@ -116,9 +122,47 @@ impl Before<'_> {
 
 /// Whether nothing of a file changed between two looks, but when it was last read.
 fn same(one: &Node, other: &Node) -> bool {
-    let times = |node: &Node| (node.times.made, node.times.written, node.times.changed);
     (one.id, one.is_folder, one.len) == (other.id, other.is_folder, other.len)
-        && times(one) == times(other)
+        && moments(&one.times) == moments(&other.times)
+}
+
+/// Those that say whether something changed.
+fn moments(times: &Times) -> [u64; 3] {
+    [times.made, times.written, times.changed]
+}
+
+fn times(told: &FILE_BASIC_INFO) -> Times {
+    Times {
+        made: told.CreationTime as u64,
+        written: told.LastWriteTime as u64,
+        changed: told.ChangeTime as u64,
+        read: told.LastAccessTime as u64,
+    }
+}
+
+/// The times of `file` as it says them itself.
+fn own_times(file: &File) -> io::Result<Times> {
+    ask(file, FileBasicInfo).map(|told| times(&told))
+}
+
+/// The time now, as files have it.
+fn now() -> u64 {
+    let mut now = FILETIME::default();
+    // SAFETY: there is room for the answer.
+    unsafe { GetSystemTimePreciseAsFileTime(&mut now) };
+    u64::from(now.dwHighDateTime) << 32 | u64::from(now.dwLowDateTime)
+}
+
+/// `times` as a later look may go by them. The clock that files have theirs from goes on in steps, so one that changed just
+/// `now` may change again and keep its time. It is told as a moment older than that, which it will never say of itself.
+fn settled(times: Times, now: u64) -> Times {
+    /// Twice the longest step, which is 1/64 of a second.
+    const STEPS: u64 = 2 * 156_250;
+    let is_new = now.saturating_sub(times.changed) < STEPS;
+    Times {
+        changed: times.changed - u64::from(is_new && times.changed > 0),
+        ..times
+    }
 }
 
 /// One that is in a folder.
@@ -285,10 +329,10 @@ fn held<T>(all: &Mutex<T>) -> MutexGuard<'_, T> {
 /// How the file at `path` is, with who may do what with it, which no list of a folder says.
 fn node(path: &Path, known: &Known) -> io::Result<Node> {
     let file = open(path, FILE_READ_ATTRIBUTES | FILE_READ_EA | READ_CONTROL)?;
-    let times: FILE_BASIC_INFO = ask(&file, FileBasicInfo)?;
+    let told: FILE_BASIC_INFO = ask(&file, FileBasicInfo)?;
     let len: FILE_STANDARD_INFO = ask(&file, FileStandardInfo)?;
     let (id, rights) = (id(&file)?, rights(&file)?);
-    let is_folder = times.FileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+    let is_folder = told.FileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
     let extended = (!is_folder).then(|| where_signed(&file)).flatten();
     let extended = extended.map(|one| {
         let mut all = held(&known.extended);
@@ -300,26 +344,22 @@ fn node(path: &Path, known: &Known) -> io::Result<Node> {
     Ok(Node {
         is_folder,
         len: if is_folder { 0 } else { len.EndOfFile as u64 },
-        attributes: times.FileAttributes,
-        times: Times {
-            made: times.CreationTime as u64,
-            written: times.LastWriteTime as u64,
-            changed: times.ChangeTime as u64,
-            read: times.LastAccessTime as u64,
-        },
+        attributes: told.FileAttributes,
+        times: times(&told),
         rights: *all.entry(rights).or_insert(next),
         extended,
         id,
     })
 }
 
-/// The names in the folder at `path`, with how each file is as far as the folder says it: not its rights. For a file with
+/// The times of the folder at `path` before anything in it was read, and the names in it, with how each file is as far as the folder says it: not its rights. For a file with
 /// more names the folder may say how it once was.
 ///
 /// Short names of the DOS kind are not asked for: NTFS looks up each by itself, which took 160 seconds for the 37,000 names
 /// of one folder of the system's, and without them it is 50 milliseconds.
-fn names(path: &Path) -> io::Result<Vec<(String, Node)>> {
-    let folder = open(path, FILE_LIST_DIRECTORY)?;
+fn names(path: &Path) -> io::Result<(Times, Vec<(String, Node)>)> {
+    let folder = open(path, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)?;
+    let times = settled(own_times(&folder)?, now());
     let mut room = vec![0u64; 8 << 10];
     let mut all = Vec::new();
     loop {
@@ -336,7 +376,7 @@ fn names(path: &Path) -> io::Result<Vec<(String, Node)>> {
         if done == 0 {
             let why = io::Error::last_os_error();
             return match why.raw_os_error() {
-                Some(code) if code == ERROR_NO_MORE_FILES as i32 => Ok(all),
+                Some(code) if code == ERROR_NO_MORE_FILES as i32 => Ok((times, all)),
                 _ => Err(why),
             };
         }
@@ -398,6 +438,8 @@ struct Waiting {
 /// What a folder has, and what of it was left out.
 #[derive(Default)]
 struct Found {
+    /// Its own times, where it was read.
+    times: Option<Times>,
     seen: Vec<Seen>,
     left_out: Vec<(PathBuf, String)>,
     spent: Spent,
@@ -410,7 +452,10 @@ fn look(system: &Path, below: &Path, known: &Known, before: Option<&Before<'_>>)
     found.spent.on_folders = begun.elapsed();
     found.spent.folders = 1;
     let all = match all {
-        Ok(all) => all,
+        Ok((times, all)) => {
+            found.times = Some(times);
+            all
+        }
         Err(why) => {
             found.left_out.push((below.to_owned(), why.to_string()));
             return found;
@@ -464,8 +509,10 @@ fn from_before(before: &Before<'_>, which: Which) -> Found {
         node: before.table.node(one),
         was: Some(one),
     });
-    // What the disk was given is not this computer's system's, and is given anew.
-    let seen = seen.filter(|one| one.node.id != 0);
+    // What the disk was given is not this computer's system's, and is given anew. Of a file that is one of its own there
+    // the number is the part's, which has it first.
+    let is_systems = |one: &Seen| one.was.is_some() && one.was == before.table.by_id(one.node.id);
+    let seen = seen.filter(is_systems);
     Found {
         seen: seen.collect(),
         ..Found::default()
@@ -531,7 +578,8 @@ pub fn list(system: &Path, folders: &[&str], before: Option<&Before<'_>>) -> io:
             };
             let node = &tree.nodes[one.which as usize];
             let as_before = before.zip(one.was);
-            let as_before = as_before.filter(|(before, was)| !before.may_differ(*was, node));
+            let path = system.join(&one.below);
+            let as_before = as_before.filter(|(before, was)| !before.may_differ(*was, node, &path));
             *held(&found[index]) = match as_before {
                 Some((before, was)) => from_before(before, was),
                 None => look(system, &one.below, &known, before),
@@ -549,6 +597,9 @@ pub fn list(system: &Path, folders: &[&str], before: Option<&Before<'_>>) -> io:
             let found = found.into_inner().unwrap_or_else(PoisonError::into_inner);
             left_out.extend(found.left_out);
             spent.add(found.spent);
+            if let Some(times) = found.times {
+                tree.nodes[folder.which as usize].times = times;
+            }
             for one in found.seen {
                 let next = tree.nodes.len() as Which;
                 let of = match one.node.is_folder {
@@ -779,11 +830,12 @@ fn is_another(why: &io::Error) -> bool {
 #[cfg(test)]
 pub(crate) fn unread(table: &Table, system: &Path, given: &Path) -> Vec<String> {
     let files = (0..table.count()).filter(|one| !table.node(*one).is_folder);
-    let wrong = files.filter_map(|one| {
+    let files: Vec<Which> = files.collect();
+    let wrong = each(&files, |one| {
         let held = Held::new(system.to_owned(), given.to_owned());
-        Some(held.file(table, one).err()?.to_string())
+        Ok(held.file(table, *one).err().map(|why| why.to_string()))
     });
-    wrong.collect()
+    wrong.unwrap().into_iter().flatten().collect()
 }
 
 impl Held {
@@ -815,8 +867,9 @@ impl Held {
 
     /// The system's file that is `known`, by the first of its names that is its name on this computer too. Not all are:
     /// where a file of the system's may be changed, the guest has the part's own under that name, and this computer
-    /// perhaps another one.
+    /// perhaps another one. One that is a file of its own there holds what the part's does, which has the same number.
     fn by_any_name(&self, table: &Table, file: Which, known: &Node) -> io::Result<File> {
+        let file = table.by_id(known.id).unwrap_or(file);
         let mut wrong: Vec<io::Error> = Vec::new();
         for (folder, name) in table.names_of(file) {
             let path = format!(r"{}\{name}", table.path(folder));
@@ -1069,11 +1122,89 @@ mod tests {
         fs::remove_dir_all(system).unwrap();
     }
 
+    #[test]
+    fn w_fr8_a_file_of_its_own_holds_what_the_parts_does_and_is_not_the_systems() {
+        let system = std::env::temp_dir().join(format!("dsw-own-{}", std::process::id()));
+        fs::create_dir_all(system.join("System32")).unwrap();
+        fs::create_dir_all(system.join("WinSxS/part")).unwrap();
+        fs::write(system.join("WinSxS/part/hosts"), "words").unwrap();
+        let mut tree = list(&system, &FOLDERS, None).unwrap().tree;
+        let of = |name: &str| tree.names.iter().find(|one| one.name == name).unwrap().of;
+        let (folder, part) = (of("System32"), of("hosts"));
+        let own = tree.nodes.len() as Which;
+        tree.nodes.push(Node {
+            attributes: 6,
+            ..tree.nodes[part as usize].clone()
+        });
+        tree.names.push(Name {
+            folder,
+            of: own,
+            name: "hosts".to_owned(),
+        });
+        let table = Table::new(tree, form()).unwrap();
+        let which = table.find(r"Windows\System32\hosts").unwrap();
+        assert_ne!(Some(which), table.find(r"Windows\WinSxS\part\hosts"));
+        let held = Held::new(system.clone(), PathBuf::new());
+        let mut read = [0; 5];
+        held.read(&table, which, 0, &mut read).unwrap();
+        assert_eq!(&read, b"words");
+        // Nothing changed, so the folder is taken from the table: without the file that only the disk has.
+        let before = Before {
+            table: &table,
+            look: Look::At(HashSet::new()),
+        };
+        let again = list(&system, &FOLDERS, Some(&before)).unwrap().tree;
+        let found: Vec<_> = again.names.iter().filter(|it| it.name == "hosts").collect();
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            again.nodes[found[0].of as usize],
+            table.node(table.by_id(table.node(which).id).unwrap())
+        );
+        fs::remove_dir_all(system).unwrap();
+    }
+
+    #[test]
+    fn w_fr8_a_folder_that_changed_just_now_is_looked_into_again() {
+        let at = |changed: u64| Times {
+            made: 1,
+            written: 2,
+            changed,
+            read: 3,
+        };
+        let now = 1 << 40;
+        // Within a step of the clock it may change again and say the same time.
+        for ago in [0, 156_250] {
+            let told = settled(at(now - ago), now);
+            assert_eq!(told.changed, now - ago - 1);
+            assert_ne!(moments(&told), moments(&at(now - ago)));
+        }
+        let old = at(now - 10_000_000);
+        assert_eq!(moments(&settled(at(old.changed), now)), moments(&old));
+        assert_eq!(settled(at(0), 0).changed, 0);
+    }
+
+    #[test]
+    #[ignore = "opens every file of this computer's system"]
+    fn w_fr8_every_file_is_the_one_that_the_list_of_its_folder_tells_of() {
+        let system = crate::facts().windows.unwrap().folder;
+        let listed = list(&system, &FOLDERS, None).unwrap();
+        let form = Form {
+            sectors: 1 << 31,
+            ..form()
+        };
+        let table = Table::new(listed.tree, form).unwrap();
+        let begun = Instant::now();
+        let wrong = unread(&table, &system, Path::new(""));
+        println!("all were opened in {:?}", begun.elapsed());
+        assert_eq!(wrong, [""; 0]);
+    }
+
     /// Every folder where a system keeps what is its computer's or its users', on the computer that this runs on.
     #[test]
     #[ignore = "looks through all of this computer's system"]
     fn w_fr8_nothing_of_this_computer_and_its_users_is_the_guests() {
-        const ITS: [&str; 24] = [
+        const ITS: [&str; 25] = [
+            r"System32\appmgmt",
             r"System32\config",
             r"SysWOW64\config",
             r"System32\LogFiles",
@@ -1116,14 +1247,16 @@ mod tests {
             let read = Rights::read(rights).unwrap();
             assert_eq!(read.clone().without_accounts(), read);
         }
+        // Folders of a user are called by the user's number, which has the computer's in it.
+        let names = listed.tree.names.iter().map(|one| one.name.to_string());
+        let of_users = names.filter(|name| name.contains("S-1-5-21-"));
+        assert_eq!(of_users.count(), 0);
         // The files are more than the volume of the other tests has room for.
         let form = Form {
             sectors: 1 << 31,
             ..form()
         };
         let table = Table::new(listed.tree, form).unwrap();
-        // What a list of a folder says of each is what the file says that is opened for the guest.
-        assert_eq!(unread(&table, &system, Path::new("")), [""; 0]);
         let (mut count, mut wrong) = (0, Vec::new());
         let mut inside: HashMap<&str, usize> = HashMap::new();
         for which in 0..table.count() {

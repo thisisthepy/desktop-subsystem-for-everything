@@ -11,7 +11,7 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 
-use dsl_windows_protocol::types::envelope::Body;
+use dsx_guest_windows::types::envelope::Body;
 use dsx_protocol::control;
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::allocator::Buffer as _;
@@ -40,9 +40,12 @@ use smithay::wayland::shm::with_buffer_contents;
 use smithay::wayland::single_pixel_buffer::get_single_pixel_buffer;
 
 use super::direct::Direct;
-use super::link::Graphics;
+use super::drawn::Drawn;
 use super::memory::Memory;
+use super::mixed::{has_renderer, Mixed};
 use super::pictures::{Pictures, Screen};
+use super::windows::Role;
+use super::x11_over::Overs;
 use super::State;
 use crate::frame::{frame_size, History, Layer, Plan};
 use crate::gfx::{
@@ -87,7 +90,8 @@ pub struct Frames {
     out: bool,
     /// Something changed since that frame.
     waiting: bool,
-    callbacks: Vec<WlCallback>,
+    /// What the app hears at the next refresh, so that it draws on.
+    pub callbacks: Vec<WlCallback>,
     feedback: Vec<PresentationFeedbackCallback>,
     /// The size of the last frame.
     pub size: Option<(u32, u32)>,
@@ -173,7 +177,7 @@ fn turn(transform: Transform) -> Turn {
 }
 
 /// Copies `rect` of what an app drew with the CPU out in rows, a bounded piece at a time.
-fn rows(
+pub fn rows(
     buffer: &WlBuffer,
     rect: Rect,
     pixel: usize,
@@ -322,6 +326,53 @@ fn see(
     })
 }
 
+/// The surfaces over a window of X11, back to front, and where each lies in it.
+fn over<'a>(
+    overs: &'a Overs,
+    role: &Role,
+) -> impl Iterator<Item = (&'a WlSurface, (i32, i32))> + 'a {
+    let window = match role {
+        Role::X11(window) => Some(window.window_id()),
+        _ => None,
+    };
+    (window.into_iter()).flat_map(|window| overs.of(window))
+}
+
+/// `surface` and those below it, back to front, with its corner at `place`.
+fn see_all(surface: &WlSurface, place: Point<i32, Logical>, kept: &KeptSurfaces) -> Vec<Seen> {
+    let mut seen: Vec<Seen> = Vec::new();
+    with_surface_tree_upward(
+        surface,
+        place,
+        |_, states, at| {
+            let view = states
+                .data_map
+                .get::<RendererSurfaceStateUserData>()
+                .and_then(|state| state.lock().ok()?.view());
+            match view {
+                Some(view) => TraversalAction::DoChildren(*at + view.offset),
+                None => TraversalAction::SkipChildren,
+            }
+        },
+        |surface, states, at| {
+            let Some(state) = states.data_map.get::<RendererSurfaceStateUserData>() else {
+                return;
+            };
+            let Ok(state) = state.lock() else { return };
+            let Some(view) = state.view() else { return };
+            seen.extend(see(
+                surface,
+                &state,
+                &view,
+                *at + view.offset,
+                kept.get(&surface.id()),
+            ));
+        },
+        |_, _, _| true,
+    );
+    seen
+}
+
 /// Brings an image up to what the app drew in a surface. `alone`: the image is the window's
 /// whole frame, so the one the host shows is not drawn over.
 fn upload(pictures: &mut Pictures, kept: &mut Kept, one: &mut Seen, alone: bool) -> io::Result<()> {
@@ -407,37 +458,46 @@ impl State {
         self.follow_screen();
     }
 
+    /// [`State::draw`], when what the window is made of is other than before.
+    pub fn draw_whole(&mut self, id: i32) {
+        if let Some(window) = self.windows.get_mut(&id) {
+            window.frames.history.forget();
+        }
+        self.draw(id);
+    }
+
     /// Takes the callbacks the window's surfaces asked for since the last commit.
     fn collect(&mut self, id: i32) {
         let Some(window) = self.windows.get_mut(&id) else {
             return;
         };
-        let Some(surface) = window.surface() else {
-            return;
-        };
+        let own = window.surface();
+        let over = over(&self.overs, &window.role).map(|(surface, _)| surface.clone());
         let frames = &mut window.frames;
-        with_surface_tree_downward(
-            &surface,
-            (),
-            |_, _, _| TraversalAction::DoChildren(()),
-            |_, states, _| {
-                frames.callbacks.append(
-                    &mut states
-                        .cached_state
-                        .get::<SurfaceAttributes>()
-                        .current()
-                        .frame_callbacks,
-                );
-                frames.feedback.append(
-                    &mut states
-                        .cached_state
-                        .get::<PresentationFeedbackCachedState>()
-                        .current()
-                        .callbacks,
-                );
-            },
-            |_, _, _| true,
-        );
+        for surface in own.into_iter().chain(over) {
+            with_surface_tree_downward(
+                &surface,
+                (),
+                |_, _, _| TraversalAction::DoChildren(()),
+                |_, states, _| {
+                    frames.callbacks.append(
+                        &mut states
+                            .cached_state
+                            .get::<SurfaceAttributes>()
+                            .current()
+                            .frame_callbacks,
+                    );
+                    frames.feedback.append(
+                        &mut states
+                            .cached_state
+                            .get::<PresentationFeedbackCachedState>()
+                            .current()
+                            .callbacks,
+                    );
+                },
+                |_, _, _| true,
+            );
+        }
     }
 
     fn send_frame(&mut self, id: i32) {
@@ -458,7 +518,7 @@ impl State {
 
     /// Sends the window's frame. `false` when there is nothing to send, or nowhere yet.
     fn try_frame(&mut self, id: i32) -> io::Result<bool> {
-        let Some(geometry) = self.geometry(id) else {
+        let Some(picture) = self.picture(id) else {
             return Ok(false);
         };
         let (Some(pictures), Some(window)) = (self.pictures.as_mut(), self.windows.get_mut(&id))
@@ -470,41 +530,20 @@ impl State {
             return Ok(false);
         };
         let kept = &mut self.kept;
-        let mut seen: Vec<Seen> = Vec::new();
-        with_surface_tree_upward(
-            &surface,
-            Point::<i32, Logical>::from((0, 0)) - geometry.loc,
-            |_, states, at| {
-                let view = states
-                    .data_map
-                    .get::<RendererSurfaceStateUserData>()
-                    .and_then(|state| state.lock().ok()?.view());
-                match view {
-                    Some(view) => TraversalAction::DoChildren(*at + view.offset),
-                    None => TraversalAction::SkipChildren,
-                }
-            },
-            |surface, states, at| {
-                let Some(state) = states.data_map.get::<RendererSurfaceStateUserData>() else {
-                    return;
-                };
-                let Ok(state) = state.lock() else { return };
-                let Some(view) = state.view() else { return };
-                seen.extend(see(
-                    surface,
-                    &state,
-                    &view,
-                    *at + view.offset,
-                    kept.get(&surface.id()),
-                ));
-            },
-            |_, _, _| true,
-        );
+        let mut seen = see_all(&surface, Point::from((0, 0)) - picture.loc, kept);
+        for (surface, (x, y)) in over(&self.overs, &window.role) {
+            let units = 1.0 / window.scale;
+            for mut one in see_all(surface, Point::from((x, y)), kept) {
+                // Its app draws in the X server's pixels, whatever units the window has.
+                one.layer.place = one.layer.place.map(|side| side * units);
+                seen.push(one);
+            }
+        }
         if seen.is_empty() {
             return Ok(false);
         }
         let scale = window.scale;
-        let drawn = (geometry.size.w, geometry.size.h);
+        let drawn = (picture.size.w, picture.size.h);
         let size = frame_size(drawn, window.asked, scale);
         let alone = seen.len() == 1;
         for one in &mut seen {
@@ -691,19 +730,18 @@ impl State {
     pub fn open_graphics(&mut self) {
         self.lose_graphics();
         let direct = std::path::Path::new("/dev")
-            .join(format!("host-{}", dsl_windows_protocol::BUFFER_LINK))
+            .join(format!("host-{}", dsl_base_protocol::BUFFERS_LINK))
             .exists();
-        let there = std::path::Path::new("/dev/host-graphics").exists();
         let opened: io::Result<Box<dyn Screen>> =
             if let (Some(key), Some(host)) = (self.loans, self.host.as_ref()) {
-                Ok(Box::new(Memory::new(host.clone(), key)))
-            } else if !direct && !there {
-                // The host says next whether it reads the apps' memory.
-                return;
+                let memory = Memory::new(host.clone(), key);
+                Ok(Box::new(Mixed::new(memory, has_renderer())))
             } else if direct {
-                Direct::open().map(|direct| Box::new(direct) as Box<dyn Screen>)
+                own_screen(self.host_takes_gpu)
             } else {
-                Graphics::open().map(|graphics| Box::new(graphics) as Box<dyn Screen>)
+                // The host says next that it reads the apps' memory. Its renderer is not called before
+                // an app draws with the GPU.
+                return;
             };
         let mut pictures = match opened {
             Ok(screen) => Pictures::new(screen),
@@ -712,6 +750,9 @@ impl State {
                 return;
             }
         };
+        for window in self.windows.values() {
+            (pictures.screen).numbered(window.display, window.renderer_display);
+        }
         for (image, buffer) in self.buffers.values() {
             if let Err(error) = pictures.open(*image, buffer) {
                 eprintln!("dsl-compositor: an app's buffer is not shown: {error}");
@@ -731,6 +772,18 @@ impl State {
             }
         }
     }
+}
+
+/// What draws on a Linux host: the GPU, or the processor where the GPU does not or its pictures are not
+/// shown.
+fn own_screen(gpu: bool) -> io::Result<Box<dyn Screen>> {
+    if gpu {
+        match Direct::open() {
+            Ok(direct) => return Ok(Box::new(direct)),
+            Err(why) => eprintln!("dsl-compositor: the windows are drawn without the GPU: {why}"),
+        }
+    }
+    Ok(Box::new(Drawn::open()?))
 }
 
 /// Lays the layers into an image the host does not show now, and says which.

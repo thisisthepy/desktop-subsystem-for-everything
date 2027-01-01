@@ -333,7 +333,7 @@ impl Way {
         let mut first: BTreeSet<u64> = self.list.first.iter().copied().collect();
         // Those are not among what a start reads, which `alone` is there to find out.
         if !self.alone {
-            let features = Features::open(self.list.features.as_slice().to_vec())?;
+            let features = Features::open(self.list.features.to_vec())?;
             for feature in 0..features.count() {
                 let feature = features.get(feature)?;
                 if feature.name == TIME_ZONES {
@@ -660,12 +660,17 @@ impl Bytes for Made {
     }
 }
 
-/// How much of the host's disk an install needs that comes this way.
-pub fn room(way: &Way) -> u64 {
+/// How many bytes an install gets that comes this way.
+pub fn download(way: &Way) -> u64 {
     let first = way
         .first()
         .map_or(way.list.first.len(), |first| first.len());
-    first as u64 * PIECE + BESIDE
+    first as u64 * PIECE
+}
+
+/// How much of the host's disk it needs.
+pub fn room(way: &Way) -> u64 {
+    download(way) + BESIDE
 }
 
 /// Makes the folder `system`, or goes on with one that an install which was cut off left, and gets what a
@@ -980,7 +985,8 @@ pub fn user_installed(system: &Path, by: &Arc<Bringing>, installed: &Installed) 
     let (by_name, by_need) = (of(&by_name), of(&by_need));
     let is_gone = |one: &u32| !packages.contains_key(&*book.feature(*one).name);
     let mut free: BTreeSet<u32> = all.iter().copied().filter(is_gone).collect();
-    crate::features::write_uses_of(system, &all, |one, its| {
+    let tell = || tell_changed(system);
+    dsx_files::feature_store::write_uses_of(&uses_path(system), &tell, &all, |one, its| {
         let mut roots = if free.contains(&one) {
             0
         } else {
@@ -1127,11 +1133,16 @@ fn add_first(system: &Path, by: &Bringing, pieces: &BTreeSet<u64>) -> io::Result
 
 /// How the host says whether this computer has a connection.
 pub(crate) fn reconnects() -> io::Result<Reconnects> {
+    Ok(dsx_api::web::reconnects(&host_user()?))
+}
+
+/// The user's identifier on the host, by whose settings the host is asked. Unix's hosts ask by the session.
+pub fn host_user() -> io::Result<String> {
     #[cfg(windows)]
     let user = dsx_base::user::current_user_sid()?;
     #[cfg(not(windows))]
     let user = String::new();
-    Ok(dsx_api::web::reconnects(&user))
+    Ok(user)
 }
 
 #[cfg(test)]

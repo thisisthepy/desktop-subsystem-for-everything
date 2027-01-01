@@ -7,7 +7,7 @@ use crate::pages::Pages;
 use crate::partition::{Compartment, Error, Hypervisor};
 use dsx_memory::Memory;
 use std::collections::{btree_map::Entry, BTreeMap};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 /// What attaching the kernel's memory fails with when the compartment has no place for it.
@@ -37,6 +37,9 @@ pub(crate) struct KernelMemory {
     pieces: Mutex<BTreeMap<u64, Attached>>,
     // The host refused addresses that have no memory yet: each piece is attached by itself.
     piecewise: AtomicBool,
+    // Where this process has the kernel's memory, once it said that all its addresses are for that alone
+    // ([`KernelMemory::shares`]). 0 before.
+    shared: AtomicU64,
 }
 
 /// The runs of bits that are set in `pages`: the first of each, and how many there are.
@@ -59,6 +62,7 @@ impl KernelMemory {
             slots: Mutex::default(),
             pieces: Mutex::default(),
             piecewise: AtomicBool::new(false),
+            shared: AtomicU64::new(0),
         }
     }
 
@@ -105,27 +109,92 @@ impl KernelMemory {
         from: u64,
         base: *mut u8,
     ) -> Result<(), Error> {
-        let all = self.inside.around(from).ok_or(NO_PLACE)?;
-        let len = all.end - all.start;
-        let alone = len == PIECE || self.piecewise.load(Ordering::Relaxed);
-        if !alone {
-            let at = self.inside.place(all.start, len).ok_or(NO_PLACE)?;
-            let memory = base.wrapping_add(all.start as usize);
-            let mut pieces = self.pieces();
-            // SAFETY: the caller's contract is this method's own.
-            if unsafe { host.attach_addresses(at, memory, len as usize) }.is_ok() {
-                let attached = Attached {
-                    at: memory as u64,
-                    len,
-                    addresses: true,
-                };
-                pieces.insert(all.start, attached);
-                return Ok(());
-            }
-            self.piecewise.store(true, Ordering::Relaxed);
+        let mut pieces = self.pieces();
+        // SAFETY: the caller's contract is this method's own.
+        if unsafe { self.attach_addresses(host, &mut pieces, from, base) }? {
+            return Ok(());
         }
+        drop(pieces);
         // SAFETY: as above.
         unsafe { self.attach(host, from, base.wrapping_add(from as usize), PIECE as usize) }
+    }
+
+    /// Attaches the addresses near the piece from byte `from`, its own among them. `false` where that piece
+    /// is one that is attached by itself.
+    ///
+    /// # Safety
+    /// As for [`KernelMemory::attach_around`].
+    unsafe fn attach_addresses<H: Hypervisor>(
+        &self,
+        host: &Compartment<H>,
+        pieces: &mut BTreeMap<u64, Attached>,
+        from: u64,
+        base: *mut u8,
+    ) -> Result<bool, Error> {
+        let all = self.inside.around(from).ok_or(NO_PLACE)?;
+        let len = all.end - all.start;
+        if len == PIECE || self.piecewise.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        let at = self.inside.place(all.start, len).ok_or(NO_PLACE)?;
+        let memory = base.wrapping_add(all.start as usize);
+        // SAFETY: the caller's contract is this method's own.
+        if unsafe { host.attach_addresses(at, memory, len as usize) }.is_err() {
+            self.piecewise.store(true, Ordering::Relaxed);
+            return Ok(false);
+        }
+        let attached = Attached {
+            at: memory as u64,
+            len,
+            addresses: true,
+        };
+        pieces.insert(all.start, attached);
+        Ok(true)
+    }
+
+    /// Has the program's pages of the kernel's memory be led to where that is in the compartment
+    /// ([`KernelMemory::there`]). This process has it from `base` on.
+    ///
+    /// # Safety
+    /// As for [`KernelMemory::attach_around`], from now on.
+    pub(crate) unsafe fn shares(&self, base: *mut u8) {
+        self.shared.store(base as u64, Ordering::Release);
+    }
+
+    /// Where the `len` bytes at `at` of `memory` are in the compartment as a part of the kernel's memory,
+    /// whose addresses are attached for it if they are not yet. `None` for what is not of the kernel's
+    /// memory, and for what of it is attached by itself: a program has that at a place of its own.
+    ///
+    /// The host looks at each piece it has for every further one, and each takes it a call as it comes and
+    /// one as it goes. With this a page of the kernel's takes neither: most of the addresses are attached
+    /// for the kernel's code already.
+    pub(crate) fn there<H: Hypervisor>(
+        &self,
+        host: &Compartment<H>,
+        memory: Memory,
+        at: u64,
+        len: u64,
+    ) -> Option<u64> {
+        let base = self.shared.load(Ordering::Acquire);
+        if base == 0 || !memory.write || len == 0 {
+            return None;
+        }
+        let from = (memory.base as u64).checked_sub(base)?.checked_add(at)?;
+        let piece = from - from % PIECE;
+        let place = self.inside.place(piece, PIECE)? + from % PIECE;
+        let mut pieces = self.pieces();
+        let holds = |pieces: &BTreeMap<u64, Attached>| {
+            let (start, near) = pieces.range(..=piece).next_back()?;
+            (piece - start < near.len).then_some((near.addresses, start + near.len))
+        };
+        if holds(&pieces).is_none() {
+            // SAFETY: what [`KernelMemory::shares`] was promised.
+            unsafe { self.attach_addresses(host, &mut pieces, piece, base as *mut u8) }.ok()?;
+        }
+        match holds(&pieces)? {
+            (true, end) if from + len <= end => Some(place),
+            _ => None,
+        }
     }
 
     /// Has the compartment take up the pages of `pieces` that each names, a bit for each, the first in the
@@ -199,6 +268,19 @@ impl KernelMemory {
             let from = self.inside.byte_at(at);
             from - from % PIECE
         })
+    }
+
+    /// Nothing is left in the slots of any thread but the one in `place`. No other thread is there.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn blank_slots(&self, place: usize) {
+        let slots = self.slots.lock().unwrap_or_else(|held| held.into_inner());
+        for (page, pages) in slots.iter() {
+            let in_page = pages.len() / size_of::<Slot>();
+            for at in (0..in_page).filter(|at| page * in_page + at != place) {
+                // SAFETY: the page holds that many slots, and none is a thread's.
+                unsafe { (pages.start.cast::<Slot>().add(at)).write_volatile(Slot::default()) };
+            }
+        }
     }
 
     /// The slot of the thread in `place`. It is there as long as this is, and so as `host`.

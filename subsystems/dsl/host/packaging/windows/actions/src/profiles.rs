@@ -14,7 +14,7 @@ use std::path::{Component, Path, PathBuf, Prefix};
 use std::process::Command;
 use std::ptr::null_mut;
 
-use dsl_host_core::{container, layout};
+use dsl_host_core::{container, layout, ssh};
 use dsl_integration_protocol::DESKTOP_PREFIX;
 use dsx_base::user::{user_token, OwnedHandle};
 use dsx_base::user_folders::{folder_by, UserFolder};
@@ -120,7 +120,17 @@ fn remove_signed_in(sid: &str, user: &OwnedHandle) -> Vec<String> {
             std::io::Error::last_os_error()
         )];
     }
-    let mut problems = remove_files(&local, Path::new(STATE), &roaming, Path::new(MENU));
+    // Before the files it leads to.
+    let mut problems = match folder_by(user, UserFolder::Profile) {
+        Ok(home) => forget_names(&home, &local.join(STATE), true),
+        Err(why) => vec![why],
+    };
+    problems.extend(remove_files(
+        &local,
+        Path::new(STATE),
+        &roaming,
+        Path::new(MENU),
+    ));
     problems.extend(remove_folder(&local, Path::new(TERMINAL)));
     match (
         Key::open(&USERS, sid),
@@ -142,9 +152,45 @@ fn remove_signed_in(sid: &str, user: &OwnedHandle) -> Vec<String> {
     problems
 }
 
+/// Takes DSL's line out of the user's file for SSH, below `home`. `state` is DSL's folder of that user. With the
+/// user's own rights (`is_users`) the file may be a link, as where they keep their settings elsewhere. The
+/// system follows none for a user who is not signed in: a line that stays leads to no file, and SSH passes
+/// over it.
+pub fn forget_names(home: &Path, state: &Path, is_users: bool) -> Vec<String> {
+    let file = home.join(ssh::USERS);
+    let (folder, name) = ssh::USERS.split_once('/').unwrap_or(("", ssh::USERS));
+    let held = match is_users {
+        true => Ok(None),
+        false => Pinned::open(home, Path::new(folder)),
+    };
+    let known = match (&held, is_users) {
+        (Err(why), _) => return vec![why.to_string()],
+        (Ok(None), false) => return Vec::new(),
+        (_, true) => std::fs::metadata(&file),
+        (_, false) => std::fs::symlink_metadata(&file),
+    };
+    if !known.is_ok_and(|known| known.is_file()) {
+        return Vec::new();
+    }
+    let line = ssh::include(&ssh::names(state));
+    let done = std::fs::read(&file).and_then(|before| {
+        let after = ssh::without(&before, &line);
+        match &held {
+            _ if after == before => Ok(()),
+            // DSL's line was all of it, so it was not there before.
+            Ok(Some(held)) if after.is_empty() => held.remove(name),
+            _ if after.is_empty() && !file.is_symlink() => std::fs::remove_file(&file),
+            _ => std::fs::write(&file, after),
+        }
+    });
+    let failed = done.err().map(|why| format!("{}: {why}", file.display()));
+    failed.into_iter().collect()
+}
+
 fn remove_signed_out(sid: &str, profile: &Path) -> Vec<String> {
     let below = Path::new(LOCAL).join(STATE);
-    let mut problems = remove_files(profile, &below, profile, Path::new(PROGRAMS));
+    let mut problems = forget_names(profile, &profile.join(&below), false);
+    problems.extend(remove_files(profile, &below, profile, Path::new(PROGRAMS)));
     problems.extend(remove_folder(profile, &Path::new(LOCAL).join(TERMINAL)));
     let name = container::name_for(sid);
     problems.extend(let_out(&name, profile, &below, false));
@@ -224,7 +270,7 @@ pub fn let_out(name: &str, root: &Path, below: &Path, is_users: bool) -> Vec<Str
             };
             let done = match &held {
                 Ok(None) => Ok(()),
-                Ok(Some(_)) => container.dismiss(&part),
+                Ok(Some(_)) => container.expel(&part),
                 Err(why) => Err(std::io::Error::new(why.kind(), why.to_string())),
             };
             if let Err(why) = done {

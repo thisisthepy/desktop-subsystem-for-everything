@@ -67,6 +67,7 @@
 #include <trace/events/oom.h>
 
 #include <asm/host.h>
+#include <asm/own.h>
 #include <asm/records.h>
 #include <asm/refused.h>
 #include <asm/report.h>
@@ -442,8 +443,21 @@ struct folio *__wrap___folio_alloc_noprof(gfp_t gfp, unsigned int order, int nid
 struct folio *__wrap___folio_alloc_noprof(gfp_t gfp, unsigned int order, int nid,
 					  nodemask_t *nodemask)
 {
-	return page_rmappable_folio(__wrap___alloc_pages_noprof(gfp | __GFP_COMP, order, nid,
-								nodemask));
+	bool fills = !order && (gfp & __GFP_MOVABLE) && current->thread.fills_pages && in_task();
+	struct page *page;
+
+	if (!fills)
+		return page_rmappable_folio(__wrap___alloc_pages_noprof(gfp | __GFP_COMP, order, nid,
+									nodemask));
+	/* It is filled in the process's memory (UFFDIO_COPY), so the kernel's is not made ready for it. */
+	current->thread.leaves_page = true;
+	page = hosted_page_of_room();
+	if (!page)
+		page = __wrap___alloc_pages_noprof(gfp | __GFP_COMP, order, nid, nodemask);
+	current->thread.leaves_page = false;
+	if (page)
+		hosted_page_to_fill(page_address(page));
+	return page_rmappable_folio(page);
 }
 
 unsigned long __wrap_get_free_pages_noprof(gfp_t gfp, unsigned int order);

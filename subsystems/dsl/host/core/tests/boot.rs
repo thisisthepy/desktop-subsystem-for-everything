@@ -4,12 +4,13 @@
 //!
 //! - `DSL_TEST_PROGRAMS`: a folder with `dsl`, `dsl-hostd`, `dsl-kernel`,
 //!   `dsl-process`, `vmlinux` and `dsl-first-files.cpio`, and on Linux
-//!   `dsx-process-guard` with the privileges an installation gives it, on Windows `dsl-open`,
-//!   `dsl-wm` and `dsl-app-window`;
+//!   `dsx-process-guard` with the privileges an installation gives it, on Windows `dsl-wm` and
+//!   `dsl-app-window`, and for the tests of windows `dsl-open` and the folder `x-server`;
 //! - in that folder also `<id>.pieces`, the list of the distribution's pieces
 //!   (`examples/pieces.rs`), for the test of one that comes in pieces;
 //! - `DSL_TEST_IMAGE`: the image of the distribution as its publisher made it;
-//! - `DSL_TEST_DISTRIBUTION`: its id;
+//! - `DSL_TEST_DISTRIBUTION`: its id, which may be of any distribution whose image that is: what differs
+//!   between two releases is looked up in the one that runs;
 //! - `DSL_TEST_STATE`: a folder for DSL's state, whose name must be short on Linux, where the
 //!   name of a socket is at most 107 bytes. Without it, a folder of the build's.
 
@@ -20,16 +21,19 @@ use std::time::{Duration, Instant};
 
 use dsl_host_core::{layout, starting};
 
+mod disks;
 mod docker;
+mod editors;
+mod links;
 mod name_times;
 mod pieces;
+mod shares;
 mod stuck;
 mod tarballs;
 mod terminal;
 mod two;
 mod user_files;
-#[cfg(windows)]
-#[path = "boot/windows.mingw.rs"]
+#[cfg(any(windows, target_os = "linux"))]
 mod windows;
 #[cfg(windows)]
 mod windows_programs;
@@ -174,15 +178,36 @@ fn l_fr3_l_nfr1_a_distribution_comes_up_and_runs_only_what_an_app_needs() {
     std::fs::remove_dir_all(&state).unwrap();
 }
 
+/// Whose shell does what only an administrator may, by the words of `dsl shell`.
+const AS_ROOT: [&str; 4] = ["-u", "root", "--cd", "~"];
+
+/// The ordinary user that [`Shell::has_a_user`] sets up.
+const USER: &str = "ana";
+
 /// `dsl shell` with the state of a test, which leaves DSL running for the next one.
 struct Shell {
     programs: PathBuf,
     state: PathBuf,
     id: String,
+    asks: stuck::Asks,
 }
 
 impl Shell {
-    /// In the user's home, wherever the test runs.
+    /// Gives the distribution an ordinary user who may use `sudo`, as the first shell in a terminal does,
+    /// and makes them its default user. What a user meets is tested as that user: root may do more. Until
+    /// then the default user is root.
+    fn has_a_user(&self) {
+        self.script_as_root(&format!(
+            "set -e\n\
+             useradd --create-home --shell /bin/bash --groups adm,sudo {USER}\n\
+             echo '{USER} ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/{USER}\n\
+             chmod 440 /etc/sudoers.d/{USER}"
+        ));
+        self.is_default(USER);
+        assert_eq!(self.must(&["id", "-un"]).trim(), USER);
+    }
+
+    /// In the default user's home, wherever the test runs.
     fn run(&self, command: &[&str]) -> Output {
         self.run_as(None, &["--cd", "~"], command)
     }
@@ -223,10 +248,16 @@ impl Shell {
     /// what is after `dsl shell --` is read by the user's shell first, which puts its own values in
     /// place of each `$` in it. On Windows nobody quotes that against it.
     fn feed(&self, command: &[&str], script: &str) -> Output {
+        self.feed_as(&["--cd", "~"], command, script)
+    }
+
+    fn feed_as(&self, words: &[&str], command: &[&str], script: &str) -> Output {
         let mut dsl = program(&self.programs, "dsl")
             .arg("--state")
             .arg(&self.state)
-            .args(["shell", "--cd", "~", "--"])
+            .arg("shell")
+            .args(words)
+            .arg("--")
             .args(command)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -247,7 +278,14 @@ impl Shell {
 
     /// Has a shell of the distribution run `script`, which must succeed.
     fn script(&self, script: &str) {
-        let done = self.feed(&["sh"], script);
+        self.script_done(self.feed(&["sh"], script));
+    }
+
+    fn script_as_root(&self, script: &str) {
+        self.script_done(self.feed_as(&AS_ROOT, &["sh"], script));
+    }
+
+    fn script_done(&self, done: Output) {
         if !done.status.success() {
             self.look_around();
             panic!("the script ended with {}", done.status);
@@ -257,7 +295,15 @@ impl Shell {
     /// Runs a command that must succeed. When it does not, everything that may say why is shown:
     /// the package tools' own logs, the units that failed, the journal and the kernel's log.
     fn must(&self, command: &[&str]) -> String {
-        let done = self.run(command);
+        self.must_as(&["--cd", "~"], command)
+    }
+
+    fn must_as_root(&self, command: &[&str]) -> String {
+        self.must_as(&AS_ROOT, command)
+    }
+
+    fn must_as(&self, words: &[&str], command: &[&str]) -> String {
+        let done = self.run_as(None, words, command);
         if !done.status.success() {
             self.look_around();
             panic!("{command:?} ended with {}", done.status);
@@ -267,15 +313,15 @@ impl Shell {
 
     /// Has the kernel's log say which program ended by a fault, and where.
     fn say_faults(&self) {
-        self.must(&["sysctl", "--write", "kernel.print-fatal-signals=1"]);
+        self.must_as_root(&["sysctl", "--write", "kernel.print-fatal-signals=1"]);
     }
 
-    /// Makes root the default user, so that a shell in a terminal opens without asking for one.
-    fn is_roots(&self) {
+    /// Makes `user` the default user, so that a shell in a terminal opens without asking for one.
+    fn is_default(&self, user: &str) {
         let chosen = program(&self.programs, "dsl")
             .arg("--state")
             .arg(&self.state)
-            .args(["set-default-user", &self.id, "root"])
+            .args(["set-default-user", &self.id, user])
             .status()
             .unwrap();
         assert!(chosen.success());
@@ -290,7 +336,7 @@ impl Shell {
             "dmesg | tail -n 100",
             "date; df -h; cat /proc/meminfo; ps -ef",
         ] {
-            self.run(&["sh", "-c", look]);
+            self.run_as(None, &AS_ROOT, &["sh", "-c", look]);
         }
     }
 
@@ -308,7 +354,7 @@ impl Shell {
 
     /// Fetches the lists of packages, all of them.
     fn update(&self) {
-        let text = self.must(&["apt-get", "-o", "Acquire::Retries=0", "update"]);
+        let text = self.must_as_root(&["apt-get", "-o", "Acquire::Retries=0", "update"]);
         // It ends with 0 even when it reached nothing.
         if !text.contains("Get:") || text.contains("Err:") {
             self.look_around();
@@ -332,9 +378,9 @@ impl Shell {
 impl Shell {
     /// Shuts the distribution down, which ends DSL. The next command starts both.
     fn power_off(&self) {
+        self.asks.close();
         // The distribution's default user may be one who is not allowed to.
-        let root = ["-u", "root", "--cd", "~"];
-        self.run_as(None, &root, &["systemctl", "poweroff"]);
+        self.run_as(None, &AS_ROOT, &["systemctl", "poweroff"]);
         if let Ok(Some(service)) = starting::Service::connect(&self.state) {
             let _ = service.watch(|_| false);
         }
@@ -396,6 +442,7 @@ fn shell(name: &str) -> Shell {
         programs,
         state,
         id,
+        asks: stuck::Asks::default(),
     }
 }
 
@@ -412,9 +459,13 @@ fn l_fr6_a_shell_opens_in_the_distribution_and_starts_dsl_when_it_does_not_run()
     shell.say_faults();
     let seven = shell.run(&["sh", "-c", "exit 7"]);
     assert_eq!(seven.status.code(), Some(7));
-    // The two outputs stay apart, and the shell is root's in the distribution.
-    let both = shell.run(&["sh", "-c", "id -un; pwd; cat /proc/1/comm; echo wrong >&2"]);
-    assert_eq!(said(&both), "root\n/root\nsystemd");
+    assert_eq!(shell.run(&["false"]).status.code(), Some(1));
+    // The two outputs stay apart, and the shell is root's until there is a default user.
+    let who = || shell.run(&["sh", "-c", "id -un; pwd; cat /proc/1/comm; echo wrong >&2"]);
+    assert_eq!(said(&who()), "root\n/root\nsystemd");
+    shell.has_a_user();
+    let both = who();
+    assert_eq!(said(&both), format!("{USER}\n/home/{USER}\nsystemd"));
     assert_eq!(String::from_utf8_lossy(&both.stderr).trim(), "wrong");
 
     // Each of these was the last shell as it ended, with no window open. So is the next one, which
@@ -446,11 +497,16 @@ fn l_fr6_a_shell_opens_in_the_distribution_and_starts_dsl_when_it_does_not_run()
         .map(|name| format!("/dev/{name} 600 root"))
         .collect();
     assert_eq!(devices.lines().collect::<Vec<_>>(), expected);
+    // The kernel hears from root alone which apps the user sees.
+    let ear = shell.must(&["stat", "--format=%a %U", "/dev/dsx-state"]);
+    assert_eq!(ear.trim(), "600 root");
+    let says = "echo away 1 > /dev/dsx-state && echo shown 1 > /dev/dsx-state";
+    shell.must_as_root(&["sh", "-c", says]);
 
     // The user unmounts a folder of the host as any other file system. What was written in another
     // one right before the distribution powers off is the host's.
     let (_, unmounted) = shell.share("test-unmounted");
-    shell.must(&["umount", &unmounted]);
+    shell.must_as_root(&["umount", &unmounted]);
     let (kept, place) = shell.share("test-kept");
 
     // What it is given on its input comes out as it was, to the last byte.
@@ -496,7 +552,6 @@ fn l_fr6_a_shell_opens_in_the_distribution_and_starts_dsl_when_it_does_not_run()
     let gone = format!("--pid={}", number.trim());
     shell.must(&["timeout", "30", "tail", "-f", &gone, "/dev/null"]);
 
-    shell.is_roots();
     let soon = Duration::from_secs(60);
     let state = shell.state.to_str().unwrap();
     let mut window = terminal::Terminal::start(
@@ -510,7 +565,7 @@ fn l_fr6_a_shell_opens_in_the_distribution_and_starts_dsl_when_it_does_not_run()
     window.until("size-30x100", soon);
     // Before each prompt the shell reads its terminal's size and sets it again (`set_winsize` of GNU
     // Readline). A size that comes between the two is lost, in any terminal, and is never told again.
-    window.until("#", soon);
+    window.until("$", soon);
     window.resize(41, 117);
     // The size reaches the shell on its own way, so it is asked for until it is there.
     window
@@ -924,13 +979,14 @@ fn l_fr20_a_distributions_port_is_listed_turned_off_and_moved() {
 #[ignore = "needs DSL's kernel and a distribution's image"]
 fn l_fr3_l_fr6_apt_installs_packages_and_their_programs_and_services_run() {
     let shell = shell("apt");
+    shell.has_a_user();
     shell.say_faults();
     shell.update();
-    shell.must(&["apt-get", "install", "--yes", "at"]);
+    shell.must(&["sudo", "apt-get", "install", "--yes", "at"]);
     let about = shell.must(&["dpkg-query", "--status", "at"]);
     assert!(about.contains("Status: install ok installed"), "{about}");
     // What the maintainer script did.
-    let owner = shell.must(&["stat", "--format=%U", "/var/spool/cron/atjobs"]);
+    let owner = shell.must_as_root(&["stat", "--format=%U", "/var/spool/cron/atjobs"]);
     assert_eq!(owner.trim(), "daemon");
     shell.must(&["systemctl", "status", "--no-pager", "atd.service"]);
     // The program runs, and so does its service: it is told of the job, and does it at once.
@@ -940,7 +996,6 @@ fn l_fr3_l_fr6_apt_installs_packages_and_their_programs_and_services_run() {
     assert_eq!(did.trim(), "did-it");
     an_app_opens_at_once(&shell);
 
-    shell.is_roots();
     let state = shell.state.to_str().unwrap();
     let mut window = terminal::Terminal::start(
         &shell
@@ -949,7 +1004,7 @@ fn l_fr3_l_fr6_apt_installs_packages_and_their_programs_and_services_run() {
         &["--state", state, "shell"],
         (30, 100),
     );
-    window.type_in("apt install hello; echo installed-$?; hello\r");
+    window.type_in("sudo apt install hello; echo installed-$?; hello\r");
     window.until("installed-0", Duration::from_secs(180));
     window.until("Hello, world!", Duration::from_secs(60));
     window.type_in("exit\r");
@@ -960,7 +1015,7 @@ fn l_fr3_l_fr6_apt_installs_packages_and_their_programs_and_services_run() {
     shell.wait_for_unit("atd.service", "active");
 
     // It goes away as it came, and no package is left half done.
-    shell.must(&["apt-get", "purge", "--yes", "at", "hello"]);
+    shell.must(&["sudo", "apt-get", "purge", "--yes", "at", "hello"]);
     assert_eq!(shell.must(&["dpkg", "--audit"]), "");
 }
 
@@ -974,14 +1029,14 @@ fn is_at_once(took: Duration) {
 /// systemd's to talk to.
 fn an_app_opens_at_once(shell: &Shell) {
     use dsl_host_core::integration::opener::{open, Asked};
-    shell.script(
+    shell.script_as_root(
         r#"
 set -e
 mkdir -p /usr/local/bin /usr/local/share/applications
 cat > /usr/local/bin/stays <<'END'
 #!/bin/sh
-env > /run/stays.new
-mv /run/stays.new /run/stays
+env > /tmp/stays.new
+mv /tmp/stays.new /tmp/stays
 exec sleep 600
 END
 chmod +x /usr/local/bin/stays
@@ -1012,11 +1067,89 @@ END
     shell.script(
         r#"
 set -e
-timeout 60 sh -c 'until [ -e /run/stays ]; do sleep 0.1; done'
-pgrep -f 'sleep 600'
-! grep NOTIFY_SOCKET /run/stays
+timeout 60 sh -c 'until [ -e /tmp/stays ]; do sleep 0.1; done'
+pgrep -u "$(id -u)" -f 'sleep 600'
+! grep NOTIFY_SOCKET /tmp/stays
 pkill -f 'sleep 600'
 "#,
+    );
+}
+
+/// What systemd makes of an `/etc/rc.local`.
+const RC_LOCAL: &str = "/run/systemd/generator/multi-user.target.wants/rc-local.service";
+
+/// Checks that the devices are whose the distribution's own files say, and that systemd's program for it
+/// is in the state `state`.
+fn devices_are_theirs(shell: &Shell, state: &str) {
+    let ask = "stat --format='%n %a %U %G' /dev/net/tun /dev/fuse /dev/loop-control";
+    let said = shell.must(&["sh", "-c", ask]);
+    let theirs = [
+        "/dev/net/tun 666 root root",
+        "/dev/fuse 666 root root",
+        "/dev/loop-control 660 root disk",
+    ];
+    assert_eq!(said.lines().collect::<Vec<_>>(), theirs);
+    let unit = "systemd-tmpfiles-setup-dev.service";
+    assert_eq!(shell.states(&[unit]), [state]);
+}
+
+/// Checks what a start leaves out or does later, and writes files for which the next one does not.
+fn leaves_out_what_changes_nothing(shell: &Shell) {
+    devices_are_theirs(shell, "inactive");
+    // What the guest's first program did itself, or had nothing to do for.
+    let units = [
+        "systemd-remount-fs.service",
+        "systemd-journal-flush.service",
+    ];
+    assert_eq!(shell.states(&units), ["inactive"; 2]);
+    let mounted = [
+        "dev-mqueue.mount",
+        "sys-kernel-tracing.mount",
+        "sys-kernel-config.mount",
+        "sys-fs-fuse-connections.mount",
+        "proc-sys-fs-binfmt_misc.mount",
+    ];
+    assert_eq!(shell.states(&mounted), ["active"; 5]);
+    shell.must(&["sh", "-c", "ls /proc/sys/fs/binfmt_misc/python3*"]);
+    shell.wait_for_unit("systemd-user-sessions.service", "active");
+    shell.must(&["test", "!", "-e", "/run/nologin"]);
+    // The record of the start is there soon after, on a systemd that writes one.
+    let record = "systemd-update-utmp.service";
+    if shell.run(&["systemctl", "cat", record]).status.success() {
+        shell.wait_for_unit(record, "active");
+        assert!(shell.must(&["who", "-b"]).contains("system boot"));
+        assert!(shell.must(&["last", "reboot"]).starts_with("reboot"));
+    }
+    shell.script(&format!(
+        "test ! -e {RC_LOCAL}\n\
+         printf '#!/bin/sh\\n' > /etc/rc.local\n\
+         chmod +x /etc/rc.local\n\
+         systemctl daemon-reload\n\
+         test -L {RC_LOCAL}\n\
+         echo 'c /dev/mine 0600 root root - 10:200' > /etc/tmpfiles.d/mine.conf\n\
+         echo ':DSLTest:E::dsltest::/bin/cat:' > /etc/binfmt.d/mine.conf\n\
+         echo 'none /srv tmpfs size=1M 0 0' > /etc/fstab\n\
+         mkdir -p /etc/systemd/journald.conf.d\n\
+         printf '[Journal]\\nStorage=persistent\\n' > /etc/systemd/journald.conf.d/mine.conf"
+    ));
+}
+
+/// Checks that the start after that had what those files ask for.
+fn has_what_the_user_wrote(shell: &Shell) {
+    shell.must(&["test", "-L", RC_LOCAL]);
+    shell.must(&["test", "-c", "/dev/mine"]);
+    // A line that asks for more than an owner and a mode has systemd's program run as on any computer.
+    devices_are_theirs(shell, "active");
+    shell.must(&["test", "-e", "/proc/sys/fs/binfmt_misc/DSLTest"]);
+    let units = [
+        "systemd-remount-fs.service",
+        "systemd-journal-flush.service",
+        "srv.mount",
+    ];
+    assert_eq!(shell.states(&units), ["active"; 3]);
+    shell.script(
+        "rm /etc/rc.local /etc/tmpfiles.d/mine.conf /etc/binfmt.d/mine.conf /etc/fstab \
+         /etc/systemd/journald.conf.d/mine.conf",
     );
 }
 
@@ -1047,9 +1180,16 @@ fn l_fr3_only_the_services_the_user_turned_on_start_and_nothing_waits_for_them()
     let opens = || {
         let begin = Instant::now();
         shell.must(&["true"]);
-        begin.elapsed()
+        let took = begin.elapsed();
+        shell.opens_beside();
+        took
     };
     opens();
+    // Nothing of what the image came with fails here.
+    let state = shell.run(&["systemctl", "is-system-running", "--wait"]);
+    let state = String::from_utf8_lossy(&state.stdout).into_owned();
+    let failed = shell.must(&["systemctl", "--failed", "--no-legend", "--no-pager"]);
+    assert_eq!(state.trim(), "running", "{failed}");
     assert_eq!(shell.states(&IMAGES), ["inactive"; 5]);
     assert_eq!(shell.states(&TURNED_ON), ["inactive"; 5]);
     // The image has them on, and they are off in DSL, which the distribution says too.
@@ -1077,6 +1217,7 @@ fn l_fr3_only_the_services_the_user_turned_on_start_and_nothing_waits_for_them()
     assert!(!shell.run(&is_enabled).status.success());
     shell.power_off();
     let without = opens();
+    leaves_out_what_changes_nothing(&shell);
 
     let units = r#"
 set -e
@@ -1091,6 +1232,9 @@ unit hangs "[Service]\nType=oneshot\nExecStart=/bin/sleep infinity\n$on\n"
 unit early "[Unit]\nDefaultDependencies=no\nBefore=sysinit.target\n[Service]\nType=oneshot\nExecStart=/bin/sleep infinity\n[Install]\nWantedBy=sysinit.target\n"
 # The runner may have a server of its own at the usual port, which is the host's here too.
 echo 'Port 22022' > /etc/ssh/sshd_config.d/test.conf
+# A card that never comes, for which netplan writes a file all the same.
+echo '{network: {version: 2, renderer: networkd, ethernets: {dsltest0: {dhcp4: true, optional: true}}}}' > /etc/netplan/test.yaml
+chmod 600 /etc/netplan/test.yaml
 # It waits for a network that no card of the guest's brings.
 unit online "[Unit]\nWants=network-online.target\nAfter=network-online.target\n[Service]\nExecStart=/bin/sleep infinity\n$on\n"
 systemctl enable mine fails hangs early online cron ssh systemd-resolved systemd-networkd udisks2
@@ -1102,6 +1246,18 @@ systemctl enable mine fails hangs early online cron ssh systemd-resolved systemd
     shell.wait_for_unit("hangs.service", "activating");
     shell.wait_for_unit("early.service", "activating");
     shell.wait_for_unit("fails.service", "failed");
+    has_what_the_user_wrote(&shell);
+    // netplan did its work for the user's file, by its unit or, before 26.04, as systemd started.
+    shell.must(&[
+        "test",
+        "-s",
+        "/run/systemd/network/10-netplan-dsltest0.network",
+    ]);
+    let netplan = shell.states(&["netplan-configure.service"]);
+    assert!(
+        netplan != ["failed"] && netplan != ["activating"],
+        "{netplan:?}"
+    );
     let own = ["mine.service", "needed.service", "online.service"];
     for unit in own.into_iter().chain(TURNED_ON) {
         shell.wait_for_unit(unit, "active");
@@ -1123,6 +1279,7 @@ systemctl enable mine fails hangs early online cron ssh systemd-resolved systemd
                udisks2 && systemctl mask cron";
     shell.must(&["sh", "-c", off]);
     shell.power_off();
+    opens();
     // One is still on, and by its end the others would have begun.
     shell.wait_for_unit("fails.service", "failed");
     let off = [
@@ -1154,6 +1311,7 @@ fn where_the_guest_has(folder: &Path, shared_at: &str) -> String {
 #[ignore = "needs DSL's kernel and a distribution's image"]
 fn lfr12_a_shell_opens_in_the_hosts_current_folder_or_the_one_named() {
     let shell = shell("folder");
+    shell.has_a_user();
     let said = |done: &Output| String::from_utf8_lossy(&done.stdout).trim().to_owned();
     let complained = |done: &Output| String::from_utf8_lossy(&done.stderr).trim().to_owned();
     let (folder, shared_at) = shell.share("work");
@@ -1175,8 +1333,13 @@ fn lfr12_a_shell_opens_in_the_hosts_current_folder_or_the_one_named() {
         assert_eq!(done.status.code(), Some(0), "{cd}");
         said(&done)
     };
-    assert_eq!(pwd("~"), "/root");
+    assert_eq!(pwd("~"), format!("/home/{USER}"));
     assert_eq!(pwd("/usr/share"), "/usr/share");
+    if cfg!(windows) {
+        // Where programs of Windows see the distribution's own files.
+        let shown = format!(r"\\dsx\{}\usr\share", shell.id);
+        assert_eq!(pwd(&shown), "/usr/share");
+    }
     assert_eq!(
         pwd(folder.to_str().unwrap()),
         where_the_guest_has(&folder, &shared_at)
@@ -1209,7 +1372,7 @@ fn lfr12_a_shell_opens_in_the_hosts_current_folder_or_the_one_named() {
     std::fs::create_dir(&unseen).unwrap();
     let home = shell.run_as(Some(&unseen), &[], &["pwd"]);
     assert_eq!(home.status.code(), Some(0));
-    assert_eq!(said(&home), "/root");
+    assert_eq!(said(&home), format!("/home/{USER}"));
     let why = complained(&home);
     assert!(
         why.contains("home folder") && why.lines().count() == 1,

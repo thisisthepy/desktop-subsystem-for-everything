@@ -36,6 +36,7 @@ use crate::compositor::frame_buffers::{
     upload_problem, SwapchainChange, SAMPLE_GRID,
 };
 use crate::compositor::memory_frames::PixelOrder;
+use crate::compositor::say_pictures::{points_of, says_frame, says_pictures};
 use crate::compositor::splash;
 use crate::compositor::surface_calls::{
     band_to_answer, known_op, read_parts, READ_PART_BYTES, SURFACE_OP_CAPTION, SURFACE_OP_FILL,
@@ -293,6 +294,8 @@ pub struct WindowSurfaces {
     band_probed: Option<Instant>,
     band_sample: BandSample,
     band_waits_noted: bool,
+    /// The frames counted for a test that has their pictures said.
+    said: u64,
     /// While the trace is on: where a frame's sample pixels are read, a copy of the frame last
     /// presented, where the area around a press is read, and the press being watched.
     samples: Option<ID3D11Texture2D>,
@@ -352,6 +355,7 @@ impl WindowSurfaces {
             band_probed: None,
             band_sample: BandSample::default(),
             band_waits_noted: false,
+            said: 0,
             samples: None,
             last_frame: None,
             readback: None,
@@ -986,6 +990,9 @@ impl WindowSurfaces {
         parts: &mut Vec<Vec<u8>>,
     ) -> Result<(), String> {
         self.trace_frame_colour(texture.texture(), region);
+        if says_pictures() {
+            self.say_picture(texture.texture(), region);
+        }
         if blank_frame_watched(self.task_id) && !call.keep {
             // A failed read says nothing about the frame: the last answer stands.
             if let Ok(colour) = self.frame_colour(texture.texture(), region) {
@@ -1387,6 +1394,23 @@ impl WindowSurfaces {
     }
 
     /// When the resize trace is on, says so if the frame in `texture` is all one colour.
+    /// For a test: says what the frame in the window's texture has.
+    unsafe fn say_picture(&mut self, texture: &ID3D11Texture2D, region: (u32, u32)) {
+        self.said += 1;
+        if !says_frame(self.said) {
+            return;
+        }
+        let has = match self.read_frame(texture, region) {
+            Ok(rgba) => points_of(&rgba, region),
+            Err(why) => why,
+        };
+        let line = format!(
+            "task {}: frame {} has {has} in its window's texture ({}x{})",
+            self.task_id, self.said, region.0, region.1
+        );
+        note(self.logger.as_deref(), &line);
+    }
+
     unsafe fn trace_frame_colour(&mut self, texture: &ID3D11Texture2D, region: (u32, u32)) {
         if !trace_detailed() {
             self.samples = None;

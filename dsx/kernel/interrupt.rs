@@ -36,13 +36,13 @@ mod host;
 mod processor;
 
 pub(crate) use host::frame;
-pub(crate) use processor::{bring, dsx_kernel_back, resume, Frame};
+pub(crate) use processor::{bring, dsx_kernel_back, resume, Frame, FRAME};
 #[cfg(target_arch = "x86_64")]
 pub(crate) use processor::{
     AX, BP, BX, CX, DI, DX, FLAGS, IP, R10, R11, R12, R13, R14, R15, R8, R9, SI, SP,
 };
 #[cfg(target_arch = "aarch64")]
-pub(crate) use processor::{FRAME, PC, PSTATE, SP, X15};
+pub(crate) use processor::{PC, PSTATE, SP, X15};
 
 /// A kernel stack is this long, and its last words say whether its processor takes interrupts and
 /// which processor that is. The way back into the kernel's code has these numbers in its
@@ -246,7 +246,11 @@ kernel_abi! {
 /// Called on a task's stack of the kernel by each of the kernel's calls into the host, before
 /// it moves to the host thread's stack: the processor is in the host until it is back through
 /// [`dsx_kernel_back`]. It reads two words and writes one.
-pub(crate) fn call_entered() -> u64 {
+pub(crate) fn call_entered(_frame: u64) -> u64 {
+    #[cfg(all(windows, any(debug_assertions, feature = "callers")))]
+    if let Some(left) = LEFT_AT.get(crate::time::processor()) {
+        left.store(_frame, Ordering::Relaxed);
+    }
     if let Some(flag) =
         interrupts().and_then(|interrupts| interrupts.in_host.get(crate::time::processor()))
     {
@@ -255,6 +259,63 @@ pub(crate) fn call_entered() -> u64 {
     crate::start::entered_from()
 }
 }
+
+/// How many addresses are told of a thread's stack.
+#[cfg(windows)]
+const TOLD: usize = 32;
+
+/// Where the host's thread of `processor` is, for a report of one that stands still: it is stopped for a moment.
+/// The addresses in the kernel's image are counted from where that begins, and those in this program from where it
+/// does, so that a build's symbols name them. `None` where the host has no way to look, or nobody runs as it.
+#[cfg(windows)]
+pub(crate) fn stands(processor: usize) -> Option<String> {
+    let _alive = LIVES.read().unwrap_or_else(|held| held.into_inner());
+    let in_host = (interrupts()?.in_host.get(processor)?).load(Ordering::SeqCst);
+    // Whoever interrupts it has the thread for a moment only.
+    let seen = slot(processor)?.as_ref().and_then(host::stands)?;
+    let code = CODE[0].load(Ordering::Acquire);
+    let in_kernel = |at: u64| match kernel_code(at) {
+        true => format!(" vmlinux+{:#x}", at.wrapping_sub(code)),
+        false => format!(" {at:#x}"),
+    };
+    // The kernel's code has frame pointers: each frame begins with the one before and where that goes on.
+    let from = match in_host {
+        true => LEFT_AT.get(processor)?.load(Ordering::Relaxed),
+        false => seen.frame,
+    };
+    let (mut frame, mut kernel) = (from, String::new());
+    for _ in 0..TOLD {
+        let (Some(before), Some(back)) = (word(frame), word(frame.wrapping_add(8))) else {
+            break;
+        };
+        kernel += &in_kernel(back);
+        if before <= frame {
+            break;
+        }
+        frame = before;
+    }
+    let host: String = seen
+        .host
+        .iter()
+        .filter(|&&at| at != 0)
+        .map(|at| format!(" {at:#x}"))
+        .collect();
+    let takes = stack_end(from).and_then(|end| word(end - IRQS_ON_AT));
+    Some(format!(
+        "it is {} at{}, with interrupts {}; the kernel's code: {kernel}; this program's own from its beginning: {host}",
+        if in_host { "in the host" } else { "in the kernel's code" },
+        in_kernel(seen.at),
+        match takes {
+            Some(0) => "off",
+            Some(_) => "on",
+            None => "not known",
+        },
+    ))
+}
+
+/// Where each processor's kernel stack was as it called the host last. Kept only in builds that are to be tested.
+#[cfg(windows)]
+static LEFT_AT: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
 
 /// An interrupt waits for `processor`: if its thread runs the kernel's code, it is brought to
 /// it. The bit is set before this is called.

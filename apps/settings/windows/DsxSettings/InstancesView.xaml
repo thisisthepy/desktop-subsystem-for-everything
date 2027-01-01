@@ -4,76 +4,159 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
     xmlns:l="clr-namespace:Dsx.Settings">
-    <!-- Every installed system, each with how it is; a click opens its page. -->
-    <StackPanel>
-        <ui:CardControl Visibility="{Binding IsEmpty, Converter={StaticResource Visible}}">
-            <ui:CardControl.Header>
-                <StackPanel>
-                    <TextBlock Text="{l:Text List_Empty}" Style="{StaticResource CardDescription}" />
-                    <Border Style="{StaticResource CodeBlock}">
-                        <TextBox Style="{StaticResource SelectableCode}" Text="dsl install" MinHeight="24"
-                                 AutomationProperties.Name="dsl install" />
-                    </Border>
-                </StackPanel>
-            </ui:CardControl.Header>
-        </ui:CardControl>
-        <l:RowList ItemsSource="{Binding Instances, Mode=OneWay}">
-            <l:RowList.ItemTemplate>
-                <DataTemplate>
-                    <l:PageCard Icon="{ui:SymbolIcon Desktop24}" Click="OnOpen"
-                                AutomationProperties.Name="{Binding Spoken}"
-                                AutomationProperties.HelpText="{Binding KindText}">
-                        <Grid>
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="Auto" />
-                                <ColumnDefinition Width="Auto" />
-                            </Grid.ColumnDefinitions>
-                            <StackPanel>
-                                <TextBlock l:Words.Text="{Binding Name, Mode=OneWay}" Style="{StaticResource CardTitle}" />
-                                <TextBlock l:Words.Text="{Binding KindText, Mode=OneWay}" Style="{StaticResource CardDescription}" />
-                                <TextBlock l:Words.Text="{Binding Problem, Mode=OneWay}" Style="{StaticResource CardDescription}"
-                                           Visibility="{Binding HasProblem, Converter={StaticResource Visible}}" />
-                            </StackPanel>
-                            <!-- A sandbox is told apart from a system the user keeps. -->
-                            <Border Grid.Column="1" Margin="12,0,0,0" Padding="8,2" CornerRadius="4" VerticalAlignment="Center"
-                                    Background="{DynamicResource SubtleFillColorSecondaryBrush}"
-                                    Visibility="{Binding IsSandbox, Converter={StaticResource Visible}}">
-                                <TextBlock Text="{l:Text Sandbox}" Style="{StaticResource CardDescription}" />
-                            </Border>
-                            <TextBlock Grid.Column="2" Margin="16,0,0,0" l:Words.Text="{Binding StateText, Mode=OneWay}"
-                                       Style="{StaticResource CardValue}" />
-                        </Grid>
-                    </l:PageCard>
-                </DataTemplate>
-            </l:RowList.ItemTemplate>
-        </l:RowList>
+    <!-- Every installed system, each with how it is; a click opens its settings. Below them, what can be
+         installed. -->
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+        <Grid Style="{StaticResource PageHeader}">
+            <TextBlock l:Words.Text="{Binding Title, Mode=OneWay}" Style="{StaticResource PageTitle}" />
+        </Grid>
+        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+            <StackPanel Style="{StaticResource PageContent}">
+                <!-- An empty-list message is a row of the list, like the cards it stands in for. -->
+                <ui:CardControl AutomationProperties.Name="{l:Text List_Empty}"
+                                Visibility="{Binding IsEmpty, Converter={StaticResource Visible}}">
+                    <ui:CardControl.Header>
+                        <TextBlock Text="{l:Text List_Empty}" Style="{StaticResource CardDescription}" />
+                    </ui:CardControl.Header>
+                </ui:CardControl>
+                <l:RowList ItemsSource="{Binding Instances, Mode=OneWay}">
+                    <l:RowList.ItemTemplate>
+                        <DataTemplate>
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <l:SettingCard Icon="{ui:SymbolIcon Desktop24}" Click="OnOpen"
+                                               AutomationProperties.Name="{Binding Spoken}"
+                                               AutomationProperties.HelpText="{Binding KindText}">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel>
+                                            <TextBlock l:Words.Text="{Binding Name, Mode=OneWay}" Style="{StaticResource CardTitle}" />
+                                            <TextBlock l:Words.Text="{Binding KindText, Mode=OneWay}" Style="{StaticResource CardDescription}" />
+                                            <TextBlock l:Words.Text="{Binding Problem, Mode=OneWay}" Style="{StaticResource CardDescription}"
+                                                       Visibility="{Binding HasProblem, Converter={StaticResource Visible}}" />
+                                        </StackPanel>
+                                        <!-- A sandbox is told apart from a system the user keeps. -->
+                                        <Border Grid.Column="1" Margin="12,0,0,0" Padding="8,2" CornerRadius="4" VerticalAlignment="Center"
+                                                Background="{DynamicResource SubtleFillColorSecondaryBrush}"
+                                                Visibility="{Binding IsSandbox, Converter={StaticResource Visible}}">
+                                            <TextBlock Text="{l:Text Sandbox}" Style="{StaticResource CardDescription}" />
+                                        </Border>
+                                        <TextBlock Grid.Column="2" Margin="16,0,0,0" l:Words.Text="{Binding ListState, Mode=OneWay}"
+                                                   Style="{StaticResource CardValue}" />
+                                    </Grid>
+                                </l:SettingCard>
+                                <!-- Beside the card and not in it: a button in a button has neither its name nor its
+                                     press for a screen reader. -->
+                                <ui:Button Grid.Column="1" Width="40" MinWidth="40" Height="40" Padding="0" Margin="8,0,0,4"
+                                           VerticalAlignment="Center" Appearance="Transparent" Icon="{ui:SymbolIcon Delete24}"
+                                           Click="OnRemove" IsEnabled="{Binding CanPress, Mode=OneWay}"
+                                           ToolTip="{l:Text Remove}" AutomationProperties.Name="{Binding RemoveName}" />
+                            </Grid>
+                        </DataTemplate>
+                    </l:RowList.ItemTemplate>
+                </l:RowList>
+                <l:RowList ItemsSource="{Binding Coming, Mode=OneWay}">
+                    <l:RowList.ItemTemplate>
+                        <DataTemplate>
+                            <ui:CardControl Icon="{ui:SymbolIcon ArrowDownload24}">
+                                <ui:CardControl.Header>
+                                    <StackPanel>
+                                        <TextBlock Text="{Binding Title, Mode=OneWay}" Style="{StaticResource CardTitle}" />
+                                        <TextBlock l:Words.Text="{Binding Detail, Mode=OneWay}" Style="{StaticResource CardDescription}" />
+                                        <StackPanel Visibility="{Binding IsInstalling, Mode=OneWay, Converter={StaticResource Visible}}">
+                                            <TextBlock Text="{l:Text Install_Closing}" Style="{StaticResource CardDescription}" />
+                                            <ProgressBar Margin="0,8,0,0" Height="4" Maximum="100" Value="{Binding Percent, Mode=OneWay}"
+                                                         IsIndeterminate="{Binding IsUnmeasured, Mode=OneWay}"
+                                                         AutomationProperties.Name="{Binding Title}" />
+                                        </StackPanel>
+                                    </StackPanel>
+                                </ui:CardControl.Header>
+                                <StackPanel Style="{StaticResource CardControls}">
+                                    <ui:Button Content="{l:Text Cancel}" Click="OnCancel" IsEnabled="{Binding CanCancel, Mode=OneWay}"
+                                               Visibility="{Binding IsInstalling, Mode=OneWay, Converter={StaticResource Visible}}"
+                                               AutomationProperties.Name="{Binding CancelName}" />
+                                    <StackPanel Orientation="Horizontal"
+                                                Visibility="{Binding HasFailed, Mode=OneWay, Converter={StaticResource Visible}}">
+                                        <ui:Button Content="{l:Text Guide_Retry}" Click="OnAgain" Margin="0,0,8,0"
+                                                   AutomationProperties.Name="{Binding AgainName}" />
+                                        <ui:Button Content="{l:Text Close}" Click="OnForget" AutomationProperties.Name="{Binding ForgetName}" />
+                                    </StackPanel>
+                                </StackPanel>
+                            </ui:CardControl>
+                        </DataTemplate>
+                    </l:RowList.ItemTemplate>
+                </l:RowList>
 
-        <!-- Each kind's version, and the button that updates it. -->
-        <l:RowList ItemsSource="{Binding Updates, Mode=OneWay}" Margin="0,24,0,0">
-            <l:RowList.ItemTemplate>
-                <DataTemplate>
-                    <ui:CardControl Visibility="{Binding IsKnown, Converter={StaticResource Visible}}">
-                        <ui:CardControl.Header>
-                            <StackPanel>
-                                <TextBlock l:Words.Text="{Binding Title, Mode=OneWay}" Style="{StaticResource CardTitle}" />
-                                <TextBlock l:Words.Text="{Binding Description, Mode=OneWay}" Style="{StaticResource CardDescription}"
-                                           Visibility="{Binding HasDescription, Converter={StaticResource Visible}}" />
-                            </StackPanel>
-                        </ui:CardControl.Header>
-                        <ui:Button Content="{Binding Button, Mode=OneWay}" Click="OnUpdate"
-                                   IsEnabled="{Binding CanPress, Mode=OneWay}"
-                                   AutomationProperties.Name="{Binding ButtonName, Mode=OneWay}" />
-                    </ui:CardControl>
-                </DataTemplate>
-            </l:RowList.ItemTemplate>
-        </l:RowList>
+                <TextBlock Text="{l:Text List_Install}" Style="{StaticResource SectionHeader}" />
+                <ui:CardControl Icon="{ui:SymbolIcon Add24}">
+                    <ui:CardControl.Header>
+                        <StackPanel>
+                            <TextBlock Text="DSL" Style="{StaticResource CardTitle}" />
+                            <TextBlock l:Words.Text="{Binding AboutDsl, Mode=OneWay}" Style="{StaticResource CardDescription}" />
+                        </StackPanel>
+                    </ui:CardControl.Header>
+                    <ui:Button Content="{l:Text Install}" Click="OnInstall" IsEnabled="{Binding CanInstall, Mode=OneWay}"
+                               AutomationProperties.Name="{Binding InstallName}" />
+                </ui:CardControl>
+                <l:RowList ItemsSource="{Binding Kernels, Mode=OneWay}">
+                    <l:RowList.ItemTemplate>
+                        <DataTemplate>
+                            <ui:CardControl Icon="{ui:SymbolIcon Add24}">
+                                <ui:CardControl.Header>
+                                    <StackPanel>
+                                        <TextBlock Text="{Binding Title}" Style="{StaticResource CardTitle}" />
+                                        <TextBlock l:Words.Text="{Binding About}" Style="{StaticResource CardDescription}" />
+                                        <TextBlock l:Words.Text="{Binding Detail, Mode=OneWay}" Style="{StaticResource CardDescription}" />
+                                    </StackPanel>
+                                </ui:CardControl.Header>
+                                <ui:Button Content="{Binding Button, Mode=OneWay}" Click="OnKernel"
+                                           Visibility="{Binding CanPress, Mode=OneWay, Converter={StaticResource Visible}}"
+                                           AutomationProperties.Name="{Binding ButtonName, Mode=OneWay}" />
+                            </ui:CardControl>
+                        </DataTemplate>
+                    </l:RowList.ItemTemplate>
+                </l:RowList>
+                <l:SettingCard Icon="{ui:SymbolIcon Options24}" Click="OnGuide"
+                               AutomationProperties.Name="{l:Text Guide_Again}" AutomationProperties.HelpText="{l:Text Guide_AgainDsx}">
+                    <StackPanel>
+                        <TextBlock Text="{l:Text Guide_Again}" Style="{StaticResource CardTitle}" />
+                        <TextBlock Text="{l:Text Guide_AgainDsx}" Style="{StaticResource CardDescription}" />
+                    </StackPanel>
+                </l:SettingCard>
 
-        <!-- WinFsp shows the systems' files in Explorer. Its notice is its author's own words, so
-             it is not translated. -->
-        <TextBlock Text="WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos"
-                   Style="{StaticResource Note}" Margin="1,24,0,0" />
-        <ui:HyperlinkButton Content="https://github.com/winfsp/winfsp" NavigateUri="https://github.com/winfsp/winfsp"
-                            Padding="0,4" FontSize="12" />
-    </StackPanel>
+                <!-- Each kind's version, and the button that updates it. -->
+                <TextBlock Text="{l:Text Page_Updates}" Style="{StaticResource SectionHeader}" />
+                <l:RowList ItemsSource="{Binding Updates, Mode=OneWay}">
+                    <l:RowList.ItemTemplate>
+                        <DataTemplate>
+                            <ui:CardControl Visibility="{Binding IsKnown, Converter={StaticResource Visible}}">
+                                <ui:CardControl.Header>
+                                    <StackPanel>
+                                        <TextBlock l:Words.Text="{Binding Title, Mode=OneWay}" Style="{StaticResource CardTitle}" />
+                                        <TextBlock l:Words.Text="{Binding Description, Mode=OneWay}" Style="{StaticResource CardDescription}"
+                                                   Visibility="{Binding HasDescription, Converter={StaticResource Visible}}" />
+                                    </StackPanel>
+                                </ui:CardControl.Header>
+                                <ui:Button Content="{Binding Button, Mode=OneWay}" Click="OnUpdate"
+                                           IsEnabled="{Binding CanPress, Mode=OneWay}"
+                                           AutomationProperties.Name="{Binding ButtonName, Mode=OneWay}" />
+                            </ui:CardControl>
+                        </DataTemplate>
+                    </l:RowList.ItemTemplate>
+                </l:RowList>
+                <l:Notices Margin="0,24,0,0" />
+            </StackPanel>
+        </ScrollViewer>
+    </Grid>
 </UserControl>

@@ -1,0 +1,31 @@
+[package]
+name = "dsl-guest-cuda-runtime"
+version = "0.1.0"
+description = "DSL's libcudart.so.12: NVIDIA's CUDA runtime of the guest, done by the host's"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[lib]
+name = "cudart"
+path = "src/lib.rs"
+# What libraries.sh makes the library a program loads of, with the versions its names have there,
+# and the same code for the test that has both sides.
+crate-type = ["staticlib", "rlib"]
+
+[features]
+# The library of programs made with CUDA 13 (`libcudart.so.13`).
+cuda13 = []
+
+[dependencies]
+dsl-cuda-calls = { path = "../calls" }
+dsl-cuda-joined = { path = "../joined" }
+
+[dev-dependencies]
+# The library this one stands on, as a program has it: a test is linked with it.
+dsl-guest-cuda = { path = ".." }
+
+[build-dependencies]
+dsl-cuda-calls = { path = "../calls" }

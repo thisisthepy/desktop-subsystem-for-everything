@@ -8,6 +8,7 @@
 //!
 //! - [`admissions`]: which folders a user's service has the container let into while it runs.
 //! - `ahead`: which host processes are made before the guest asks for them, and when they go.
+//! - [`answers`]: who asks the host for names and the ways of proxies for a guest process.
 //! - [`awake`]: the time the computer was awake, which a guest's time follows.
 //! - `console`: the terminal a command line runs in: its size, raw input, and its keys and
 //!   size changes carried to a shell in the guest.
@@ -41,6 +42,7 @@
 //! - [`layout`]: where everything of a guest process's host process is among the host's own
 //!   pages of the process, on a host whose guest processes run with no compartment.
 //! - [`orders`]: what the service that started the kernel has it do while it runs.
+//! - [`process_end`]: hears of the end of a program of the host's.
 //! - [`priority`]: how the host treats the kernel's process and each guest process beside its other
 //!   programs, by what the process is to the user.
 //! - [`programs`]: the kernel's program and the program of a guest process, as a subsystem
@@ -51,6 +53,8 @@
 //!   terminal is the guest's.
 //! - `registers`: a guest thread's registers on the processor this is built for, as the kernel
 //!   keeps them and as its compartment, or its own host process, does.
+//! - [`service_rest`]: what that service gives back of its own once the guest rests.
+//! - `service_start` (Windows): a service that is started when it is wanted.
 //! - [`session`]: a guest's session as the host sees it: its states and the rules that move it
 //!   from one to the next.
 //! - `shell_client`: a subsystem's command line at one end of a shell in the guest.
@@ -59,6 +63,7 @@
 //! - [`sign`]: the user's sign-in for a proxy that asks for it, made beside the container.
 //! - `stand_in`: the process beside an app on Linux that finishes the kernel's work in its compartment
 //!   when the app has ended or stands still.
+//! - [`maintenance`]: one run of a subsystem's program that the host's own scheduler makes, on a day.
 //! - [`Start`]: what the kernel's process hands a guest process when it starts it.
 //! - [`tie`]: a guest process's life, tied to the kernel's process.
 
@@ -86,11 +91,14 @@ pub mod ahead;
 ))]
 #[path = "alarms.linux.rs"]
 mod alarms;
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
+#[cfg(any(
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64")),
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(target_os = "macos", target_arch = "aarch64")
 ))]
-#[path = "answers.linux.rs"]
 pub mod answers;
 #[cfg(any(windows, test))]
 mod aside;
@@ -236,6 +244,8 @@ pub mod link_listener;
 pub mod localhost;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod localhost_ports;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub mod maintenance;
 #[cfg(any(
     all(windows, any(target_arch = "x86_64", target_arch = "aarch64")),
     all(
@@ -258,8 +268,13 @@ mod names;
 pub mod orders;
 #[cfg(any(windows, test))]
 mod pieces;
+#[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[path = "pipe.mingw.rs"]
+pub mod pipe;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod priority;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub mod process_end;
 pub mod programs;
 #[cfg(any(
     all(windows, any(target_arch = "x86_64", target_arch = "aarch64")),
@@ -273,23 +288,6 @@ mod proxy;
 #[cfg(windows)]
 #[path = "pseudo_console.mingw.rs"]
 pub mod pseudo_console;
-#[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
-#[path = "relay.mingw.rs"]
-mod relay;
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64"),
-    feature = "settle-dump"
-))]
-#[path = "standing.linux.rs"]
-mod standing;
-/// What a guest process does with a request to a proxy, for tests that have no compartment.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-#[doc(hidden)]
-pub use proxy::answer_handed;
-#[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
-#[path = "pipe.mingw.rs"]
-pub mod pipe;
 #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
 #[path = "registers_x86_64.rs"]
 mod registers;
@@ -300,8 +298,16 @@ mod registers;
 #[path = "registers_aarch64.rs"]
 mod registers;
 #[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[path = "relay.mingw.rs"]
+mod relay;
+#[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[path = "service_pipe.mingw.rs"]
 mod service_pipe;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub mod service_rest;
+#[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[path = "service_start.mingw.rs"]
+pub mod service_start;
 pub mod session;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod shell_client;
@@ -344,6 +350,13 @@ mod stack;
 ))]
 #[path = "stand_in.linuxX64.rs"]
 pub mod stand_in;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    feature = "settle-dump"
+))]
+#[path = "standing.linux.rs"]
+mod standing;
 mod start;
 #[cfg(all(
     target_os = "linux",

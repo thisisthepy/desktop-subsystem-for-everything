@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.thisisthepy.DSX.Settings</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>Apache-2.0</project_license>
+  <name>DSX Settings</name>
+  <summary>Install and set up the systems of Desktop Subsystem for Everything</summary>
+  <developer id="io.github.thisisthepy">
+    <name>ThisIsThePy</name>
+  </developer>
+  <description>
+    <p>
+      DSX runs other operating systems beside your own, each with its real kernel and without a virtual
+      machine. This app installs a Linux distribution, starts and stops it, and sets what it sees of this
+      computer.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.thisisthepy.DSX.Settings.desktop</launchable>
+  <url type="homepage">https://github.com/thisisthepy/desktop-subsystem-for-everything</url>
+  <url type="bugtracker">https://github.com/thisisthepy/desktop-subsystem-for-everything/issues</url>
+  <content_rating type="oars-1.1" />
+</component>

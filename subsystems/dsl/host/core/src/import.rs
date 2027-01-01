@@ -1,5 +1,6 @@
 //! Makes a distribution of a tarball: one that `dsl export` or WSL wrote, or any other of a whole user
-//! space with systemd.
+//! space with systemd. A publisher's own, a `.wsl` file, is installed as its publisher says
+//! ([`crate::publisher`]).
 //!
 //! The tarball is not trusted. It is only read into the disk that the guest later mounts, by
 //! [`crate::image`], and no name in it ever becomes a file of the host's.
@@ -16,18 +17,14 @@ use crate::image::stores::{Side, Split};
 use crate::image::{erofs, tar, wrong};
 use crate::install::{self, size, Host};
 use crate::kernel::{OLD_DISK_FILE, SYSTEM_FILE, TURNED_ON_FILE};
-use crate::{blank_disk, data_files, first_user, layout, place};
+use crate::{blank_disk, data_files, first_user, layout, place, publisher};
 
 /// The longest name: a disk's name in the guest is at most 31 characters, and begins with what the disk
 /// is for.
 const LONGEST: usize = 24;
 
-/// What a distribution needs of its own to start: the program that makes the file system of its user's
-/// files, and systemd.
-const NEEDS: [(&[u8], &str); 2] = [
-    (b"/sbin/mke2fs", "mke2fs, which the package e2fsprogs has"),
-    (b"/sbin/init", "systemd as /sbin/init"),
-];
+/// What a distribution needs of its own to start.
+const NEEDS: [(&[u8], &str); 1] = [(b"/sbin/init", "systemd as /sbin/init")];
 
 /// Whether a distribution of the user's may be called `name`: it is a folder on every host, a disk and a
 /// group of processes in the guest, and a word of the kernel's command line.
@@ -70,6 +67,31 @@ pub fn import(
     location: Option<&Path>,
     host: &mut dyn Host,
 ) -> Result<(), String> {
+    take(state, name, from, length, location, host, false)
+}
+
+/// As [`import`], of a tarball that a publisher made to be installed: what it says of the distribution holds,
+/// and the first opening makes its user.
+pub fn install(
+    state: &Path,
+    name: &str,
+    from: &mut dyn Read,
+    length: Option<u64>,
+    location: Option<&Path>,
+    host: &mut dyn Host,
+) -> Result<(), String> {
+    take(state, name, from, length, location, host, true)
+}
+
+fn take(
+    state: &Path,
+    name: &str,
+    from: &mut dyn Read,
+    length: Option<u64>,
+    location: Option<&Path>,
+    host: &mut dyn Host,
+    of_publisher: bool,
+) -> Result<(), String> {
     check_name(name)?;
     let _change = install::change(state)?;
     let mut installed = install::installed_now(state)?;
@@ -90,12 +112,19 @@ pub fn import(
         ));
     }
     host.say(&format!("making the disk of {name}"));
-    let mut off = Vec::new();
+    let (mut off, mut wrong) = (Vec::new(), Vec::new());
     let fill = |new: &Path| {
-        off = make(from, new)?;
+        if of_publisher {
+            wrong = make_published(from, new)?;
+            return Ok(());
+        }
+        off = make(from, new)?.off;
         first_user::is_imported(new)
     };
     install::add(state, &installed, name, location.as_deref(), fill)?;
+    for why in wrong {
+        host.say(&format!("{name} is installed without something: {why}"));
+    }
     if !off.is_empty() {
         host.say(&format!(
             "these services of {name} are off until you turn them on in it with \
@@ -106,9 +135,29 @@ pub fn import(
     Ok(())
 }
 
-/// Fills a distribution's folder. Gives the names of the services that the tarball has turned on, when it
-/// does not say which of them the user did.
-fn make(from: &mut dyn Read, new: &Path) -> io::Result<Vec<String>> {
+/// Fills a distribution's folder from its publisher's tarball. Gives what of the publisher's words was left out.
+pub(crate) fn make_published(from: &mut dyn Read, new: &Path) -> io::Result<Vec<String>> {
+    let Some(found) = make(from, new)?.publisher else {
+        return Ok(Vec::new());
+    };
+    publisher::keep(new, &found)?;
+    Ok(found.wrong)
+}
+
+/// The name that the tarball `from` says that a distribution made of it has.
+pub fn name_of(from: &mut dyn Read) -> io::Result<Option<String>> {
+    publisher::name_in(&mut *unpacked(BufReader::with_capacity(1 << 20, from))?)
+}
+
+struct Made {
+    /// The names of the services that the tarball has turned on, when it does not say which of them the user
+    /// did.
+    off: Vec<String>,
+    publisher: Option<publisher::Found>,
+}
+
+/// Fills a distribution's folder.
+fn make(from: &mut dyn Read, new: &Path) -> io::Result<Made> {
     let system = new.join(layout::SYSTEM);
     std::fs::create_dir(&system)?;
     // What container engines kept in it goes to the user's files at the first start, as an old disk does.
@@ -130,13 +179,16 @@ fn make(from: &mut dyn Read, new: &Path) -> io::Result<Vec<String>> {
     })?;
     // To the end: what is after the files is checked with them.
     io::copy(&mut unpacked, &mut io::sink())?;
-    let (writer, stores) = split.end()?;
+    let (mut writer, stores) = split.end()?;
     for (path, what) in NEEDS {
         if !writer.has(path) {
             return Err(wrong(format!("the distribution has no {what}")));
         }
     }
     let services = writer.names(b"/etc/systemd/system/multi-user.target.wants");
+    let mut written = File::open(&places[0])?;
+    let publisher =
+        publisher::of_disk(&mut |path, most| writer.read_back(path, &mut written, most))?;
     writer.finish()?;
     disk.sync_all()?;
     if stores.map(erofs::Writer::finish).transpose()?.is_some() {
@@ -151,7 +203,8 @@ fn make(from: &mut dyn Read, new: &Path) -> io::Result<Vec<String>> {
         let services = services
             .into_iter()
             .filter(|name| name.ends_with(".service"));
-        return Ok(services.collect());
+        let off = services.collect();
+        return Ok(Made { off, publisher });
     }
     // The guest's first program makes them the user's again.
     let mut text = Vec::new();
@@ -167,7 +220,8 @@ fn make(from: &mut dyn Read, new: &Path) -> io::Result<Vec<String>> {
     if !text.is_empty() {
         replace_on_disk(&files.join(TURNED_ON_FILE), &text, "new")?;
     }
-    Ok(Vec::new())
+    let off = Vec::new();
+    Ok(Made { off, publisher })
 }
 
 /// The tarball itself, whether it is compressed with gzip or xz or not at all: what it begins with says it.
@@ -234,7 +288,7 @@ mod tests {
             &[
                 entry("usr/sbin", Kind::Folder),
                 entry("sbin", Kind::Link(b"usr/sbin")),
-                program("usr/sbin/mke2fs"),
+                program("usr/sbin/tool"),
                 program("usr/lib/systemd/systemd"),
                 entry("usr/sbin/init", Kind::Link(b"../lib/systemd/systemd")),
             ],
@@ -251,7 +305,14 @@ mod tests {
     }
 
     fn try_import(state: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
-        import(state, name, &mut &bytes[..], None, None, &mut Computer)
+        import(
+            state,
+            name,
+            &mut &bytes[..],
+            None,
+            None,
+            &mut Computer::default(),
+        )
     }
 
     #[test]
@@ -268,7 +329,7 @@ mod tests {
             let name = format!("mine-{number}");
             try_import(&state, &name, bytes).unwrap();
             let disk = std::fs::read(layout::system_disk(&state, &name)).unwrap();
-            assert!(erofs::read::all(&disk).contains_key("/usr/sbin/mke2fs"));
+            assert!(erofs::read::all(&disk).contains_key("/usr/sbin/tool"));
             assert_eq!(data_files::ready(&state, &name).unwrap(), None);
         }
         assert_eq!(install::read_installed(&state).ids().len(), 3);
@@ -285,7 +346,7 @@ mod tests {
             (&out[..], "../out"),
             (&whole[..whole.len() - 1024], "end"),
             (&whole[..700], ""),
-            (&alone[..], "mke2fs"),
+            (&alone[..], "systemd"),
             (b"vhdxfile and more", "virtual disk"),
         ] {
             let said = try_import(&state, "mine", bytes).unwrap_err();
@@ -312,6 +373,57 @@ mod tests {
         let text = std::fs::read_to_string(layout::data(&state, "mine").join(TURNED_ON_FILE));
         let wanted = format!("{SERVICE}\t/usr/lib/systemd/system/db.service\n");
         assert_eq!(text.unwrap(), wanted);
+        std::fs::remove_dir_all(&state).unwrap();
+    }
+
+    /// A tarball as Fedora makes its `.wsl` file: what it says is where a link leads.
+    fn published(command: &str) -> Vec<u8> {
+        let text = format!(
+            "[oobe]\ncommand = {command}\ndefaultUid = 1000\ndefaultName = Mine-1\n\
+             [shortcut]\nicon = /usr/share/own.ico\n"
+        );
+        let icon = publisher::tests::icon(publisher::tests::PNG);
+        let file = |path: &str, bytes: &[u8]| {
+            let kind = Kind::File {
+                size: bytes.len() as u64,
+                parts: &[(0, bytes.len() as u64)],
+            };
+            let mut whole = entry(path, kind);
+            whole.extend(bytes);
+            whole.resize(whole.len().next_multiple_of(512), 0);
+            whole
+        };
+        let more = [
+            entry("etc", Kind::Folder),
+            entry(
+                "etc/wsl-distribution.conf",
+                Kind::Link(b"../usr/lib/wsl-distribution.conf"),
+            ),
+            file("usr/lib/wsl-distribution.conf", text.as_bytes()),
+            file("usr/share/own.ico", &icon),
+        ];
+        [tarball(&more), end(&[])].concat()
+    }
+
+    #[test]
+    fn l_fr26_a_publishers_tarball_is_installed_as_it_says_and_an_import_is_not() {
+        let state = state("published");
+        let bytes = published("/usr/lib/own.sh");
+        assert_eq!(name_of(&mut &bytes[..]).unwrap().as_deref(), Some("Mine-1"));
+        let host = &mut Computer::default();
+        install(&state, "Mine-1", &mut &bytes[..], None, None, host).unwrap();
+        let said = publisher::read(&state, "Mine-1");
+        assert_eq!(said.first_user.as_deref(), Some("/usr/lib/own.sh"));
+        assert_eq!(said.uid, Some(1000));
+        assert!(layout::icon(&state, "Mine-1").is_file());
+        assert!(first_user::is_needed(&state, "Mine-1"));
+        try_import(&state, "other", &bytes).unwrap();
+        let said = publisher::read(&state, "other");
+        assert_eq!(said, publisher::Publisher::default());
+        assert!(!first_user::is_needed(&state, "other"));
+        // One that says nothing has no name.
+        let plain = [tarball(&[]), end(&[])].concat();
+        assert_eq!(name_of(&mut &plain[..]).unwrap(), None);
         std::fs::remove_dir_all(&state).unwrap();
     }
 
@@ -392,7 +504,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&chosen);
         for (name, at) in [("here", None), ("there", Some(chosen.as_path()))] {
             let from = &mut &whole[..];
-            import(&state, name, from, None, at, &mut Computer).unwrap();
+            import(&state, name, from, None, at, &mut Computer::default()).unwrap();
             assert!(!first_user::is_needed(&state, name), "{name}");
             // Its own file names nobody yet, so it is root's.
             let shown = first_user::shown_settings(&state, name).default_user;

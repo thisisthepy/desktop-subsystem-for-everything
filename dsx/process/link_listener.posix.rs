@@ -11,7 +11,7 @@ use dsx_transport::stream::{
 };
 use dsx_transport::{socket_path, Closer, Connection, Listener, TransportError};
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -226,6 +226,23 @@ impl LinkListener {
         self.stream(None).map(Passing::new)
     }
 
+    /// Listens at `place` for a program that gives open files to this one. Whoever opened them with an
+    /// administrator's rights gave them to a program of the user's here, which comes with them.
+    pub fn bind_for_administrators(place: &str) -> io::Result<LinkListener> {
+        LinkListener::bind(place, Carries::Bytes, None)
+    }
+
+    /// Waits for a program to connect that gives open files to this one.
+    pub fn accept_given(&mut self) -> Result<Passing, TransportError> {
+        self.accept_passing()
+    }
+
+    /// Waits for a program of the guest to connect that shares memory of its own
+    /// ([`take_memory`]).
+    pub fn accept_sharing(&mut self) -> Result<UnixStream, TransportError> {
+        self.stream(None)
+    }
+
     /// [`Self::accept_passing`], for a program that answers one process alone: a connection of any
     /// process that `is_it` does not know is closed unread.
     pub fn accept_passing_of(
@@ -256,6 +273,14 @@ impl Listener for LinkListener {
             let _ = (&*rings).write(&[1]);
         })
     }
+}
+
+/// The memory a program of the guest shares over `stream`, before anything else is read of it: a file
+/// that has it from its start on.
+pub fn take_memory(stream: &mut UnixStream) -> io::Result<OwnedFd> {
+    dsx_kernel::links::lent::receive_pieces(stream)?
+        .map(dsx_kernel::links::lent::Pieces::into_file)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no memory came with it"))
 }
 
 /// Connects a program of the user to the place, which must be one of the user's own.

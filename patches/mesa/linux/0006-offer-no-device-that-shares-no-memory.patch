@@ -1,0 +1,27 @@
+Subject: Offer no device that shares no memory
+
+Without external memory the host gives an exported image memory of its own, and its window stays empty.
+Mesa's lavapipe on Windows is such a driver.
+
+diff --git a/src/gfxstream/guest/vulkan/gfxstream_vk_device.cpp b/src/gfxstream/guest/vulkan/gfxstream_vk_device.cpp
+index b179e81..c77e768 100644
+--- a/src/gfxstream/guest/vulkan/gfxstream_vk_device.cpp
++++ b/src/gfxstream/guest/vulkan/gfxstream_vk_device.cpp
+@@ -352,6 +352,17 @@ static VkResult gfxstream_vk_enumerate_devices(struct vk_instance* vk_instance)
+             }
+             result = gfxstream_vk_physical_device_init(gfxstream_physicalDevice, gfxstream_instance,
+                                                        internal_list[i]);
++#if defined(DSX_HOSTED_GUEST)
++            if (VK_SUCCESS == result &&
++                !gfxstream_physicalDevice->vk.supported_extensions.KHR_external_memory_fd) {
++                // Its images would have memory of their own, and every window would stay empty. An app
++                // that finds no GPU draws with the CPU, as on a computer that has none.
++                mesa_logw("the host's Vulkan driver shares no memory, so no app draws with it");
++                gfxstream_vk_physical_device_finish(gfxstream_physicalDevice);
++                vk_free(&gfxstream_instance->vk.alloc, gfxstream_physicalDevice);
++                continue;
++            }
++#endif
+             if (VK_SUCCESS == result) {
+                 list_addtail(&gfxstream_physicalDevice->vk.link,
+                              &gfxstream_instance->vk.physical_devices.list);

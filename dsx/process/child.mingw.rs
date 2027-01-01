@@ -22,7 +22,7 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::above::host::{Above, Handed};
-use crate::contain::host::guests::{let_ask, token};
+use crate::contain::host::guests::{let_ask, token_for, Whose};
 use crate::limits;
 use crate::tie::host::Tie;
 use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
@@ -219,7 +219,7 @@ impl AsRawHandle for Child {
 /// of `above` rather than this process's where there is one.
 ///
 /// In a container it has the token this process was given for guest processes, which has less than
-/// this one's. Without that it has the token of whom it is a child of.
+/// this one's, and does not start without.
 ///
 /// It has no console. With one, each guest process connects to the console host of the kernel's
 /// process in its start, before any of its own code runs, and that one host serves the
@@ -230,11 +230,61 @@ pub(crate) fn start(
     above: Option<&Above>,
     tie: &Tie,
 ) -> Result<(Child, File)> {
-    let variables = also.map(|(name, value)| with_variable(name, value));
+    start_as(program, &[], also, above, tie, Whose::Guests)
+}
+
+/// As [`start`], with `arguments`, each a word that needs no quotes, and with the token for `whose`.
+pub(crate) fn start_as(
+    program: &Path,
+    arguments: &[&str],
+    also: Option<(&str, &str)>,
+    above: Option<&Above>,
+    tie: &Tie,
+    whose: Whose,
+) -> Result<(Child, File)> {
+    let token = token_for(whose)?;
+    let (mut child, input) = start_with(program, arguments, also, above, tie, token)?;
+    if token.is_some() {
+        // Windows' own libraries in it ask that.
+        if let Err(why) = let_ask(child.raw()) {
+            let why = Error::new(
+                why.kind(),
+                format!("it may not ask what its own token has: {why}"),
+            );
+            // Windows' DNS client finds nothing then, and a guest process needs it for nothing it
+            // cannot go without.
+            if whose == Whose::Answers {
+                let _ = child.kill();
+                return Err(why);
+            }
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                eprintln!("a guest process is not as it should be: {why}");
+            }
+        }
+    }
+    Ok((child, input))
+}
+
+/// As [`start_as`], with `token`, or with this process's own where there is none.
+fn start_with(
+    program: &Path,
+    arguments: &[&str],
+    also: Option<(&str, &str)>,
+    above: Option<&Above>,
+    tie: &Tie,
+    token: Option<HANDLE>,
+) -> Result<(Child, File)> {
+    let variables = also.map(|also| with_variables(&[also]));
     let path = found(program)?;
     let mut line = vec![u16::from(b'"')];
     line.extend(program.as_os_str().encode_wide());
-    line.extend([u16::from(b'"'), 0]);
+    line.push(u16::from(b'"'));
+    for argument in arguments {
+        line.push(u16::from(b' '));
+        line.extend(argument.encode_utf16());
+    }
+    line.push(0);
     let (theirs, input) = pipe()?;
     // SAFETY: the calls only answer which handles those are.
     let (output, errors) = unsafe {
@@ -269,77 +319,53 @@ pub(crate) fn start(
     ] = given;
     start.lpAttributeList = list.at();
     let variables = (variables.as_ref()).map_or(null(), |variables| variables.as_ptr().cast());
-    let mut run = |token: Option<HANDLE>| {
-        let mut made = PROCESS_INFORMATION::default();
-        let flags = DETACHED_PROCESS | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
-        let (path, line, start) = (path.as_ptr(), line.as_mut_ptr(), &start.StartupInfo);
-        // SAFETY: the path and the line end with a zero, and the line may be written to. The
-        // variables are UTF-16, as the flag says, and end with an empty one. The start
-        // information is the extended one the flag announces, and what it names outlives the
-        // call. The token is one this process was given and never closes.
-        let started = unsafe {
-            match token {
-                None => CreateProcessW(
-                    path,
-                    line,
-                    null(),
-                    null(),
-                    1,
-                    flags,
-                    variables,
-                    null(),
-                    start,
-                    &mut made,
-                ),
-                Some(token) => CreateProcessAsUserW(
-                    token,
-                    path,
-                    line,
-                    null(),
-                    null(),
-                    1,
-                    flags,
-                    variables,
-                    null(),
-                    start,
-                    &mut made,
-                ),
-            }
-        };
-        match started {
-            0 => Err(Error::last_os_error()),
-            _ => Ok(made),
+    let mut made = PROCESS_INFORMATION::default();
+    let flags = DETACHED_PROCESS | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
+    let (path, line, start) = (path.as_ptr(), line.as_mut_ptr(), &start.StartupInfo);
+    // SAFETY: the path and the line end with a zero, and the line may be written to. The
+    // variables are UTF-16, as the flag says, and end with an empty one. The start
+    // information is the extended one the flag announces, and what it names outlives the
+    // call. The token is one this process was given and never closes.
+    let started = unsafe {
+        match token {
+            None => CreateProcessW(
+                path,
+                line,
+                null(),
+                null(),
+                1,
+                flags,
+                variables,
+                null(),
+                start,
+                &mut made,
+            ),
+            Some(token) => CreateProcessAsUserW(
+                token,
+                path,
+                line,
+                null(),
+                null(),
+                1,
+                flags,
+                variables,
+                null(),
+                start,
+                &mut made,
+            ),
         }
     };
-    static REFUSED: AtomicBool = AtomicBool::new(false);
-    let made = match token().filter(|_| !REFUSED.load(Ordering::Relaxed)) {
-        None => run(None)?,
-        Some(token) => match run(Some(token)) {
-            Ok(made) => {
-                static SAID: AtomicBool = AtomicBool::new(false);
-                if let Err(why) = let_ask(made.hProcess) {
-                    if !SAID.swap(true, Ordering::Relaxed) {
-                        eprintln!(
-                            "a guest process may not ask what its own token has ({why}): it \
-                             finds no names"
-                        );
-                    }
-                }
-                made
-            }
-            Err(why) => {
-                // What is wrong with the program is wrong with either token, and is said.
-                let made = run(None)?;
-                if !REFUSED.swap(true, Ordering::Relaxed) {
-                    eprintln!(
-                        "Windows starts no guest process with the token made for them ({why}): \
-                         they have the kernel's process's"
-                    );
-                }
-                made
-            }
-        },
-    };
+    if started == 0 {
+        let why = Error::last_os_error();
+        // The token is no matter of a program that is not there, which is said as it is.
+        return Err(match token {
+            Some(_) if why.kind() != ErrorKind::NotFound => Error::new(
+                why.kind(),
+                format!("Windows does not start it with the token made for it: {why}"),
+            ),
+            _ => why,
+        });
+    }
     // SAFETY: the call made both handles for this function.
     Ok((unsafe { Child::taken(&made) }, input))
 }
@@ -352,13 +378,18 @@ pub(crate) fn command(program: &Path, arguments: &[&str]) -> (Vec<u16>, Vec<u16>
     (wide(program.as_os_str()), wide(line.as_ref()))
 }
 
-/// This process's variables, with `name` as `value`, as Windows takes them for a new process: each
+/// This process's variables, with each name in `given` as its value, as Windows takes them for a new process: each
 /// ends with a zero, in the order of their names in capitals, and an empty one is the last.
-pub(crate) fn with_variable(name: &str, value: &str) -> Vec<u16> {
+pub(crate) fn with_variables(given: &[(&str, &str)]) -> Vec<u16> {
     let capitals = |name: &OsStr| name.to_string_lossy().to_uppercase();
+    let ours = |had: &OsStr| given.iter().any(|(name, _)| had.eq_ignore_ascii_case(name));
     let mut all: Vec<_> = (std::env::vars_os())
-        .filter(|(had, _)| !had.eq_ignore_ascii_case(name))
-        .chain([(name.into(), value.into())])
+        .filter(|(had, _)| !ours(had))
+        .chain(
+            given
+                .iter()
+                .map(|&(name, value)| (name.into(), value.into())),
+        )
         .collect();
     all.sort_by_cached_key(|(name, _)| capitals(name));
     let mut block = Vec::new();
@@ -451,9 +482,18 @@ impl<'a> Attributes<'a> {
 
     /// Those of a guest process, which is refused what it has no use for ([`limits`]).
     fn of_guest(about: &[(u32, &'a [HANDLE])]) -> Result<Self> {
-        let made = Self::with_room(about, limits::ENTRIES)?;
+        Self::limited(about, &limits::OF_A_GUEST)
+    }
+
+    /// Those of the kernel's process, which is refused what it has no use for.
+    pub(crate) fn of_kernel(about: &[(u32, &'a [HANDLE])]) -> Result<Self> {
+        Self::limited(about, &limits::OF_THE_KERNEL)
+    }
+
+    fn limited(about: &[(u32, &'a [HANDLE])], limits: &[limits::Limit]) -> Result<Self> {
+        let made = Self::with_room(about, limits.len() as u32)?;
         // SAFETY: the list was made with room for these.
-        unsafe { limits::add(made.at()) }?;
+        unsafe { limits::add(made.at(), limits) }?;
         Ok(made)
     }
 
@@ -563,6 +603,31 @@ mod tests {
             .unwrap();
         drop(input);
         assert_eq!(child.wait().unwrap().code(), Some(40));
+    }
+
+    #[test]
+    fn x_fr2_a_process_does_not_start_where_its_token_cannot_be_used() {
+        let tie = Tie::new().unwrap();
+        // An open handle, and of no token.
+        let (other, _write) = pipe().unwrap();
+        let token = Some(other.as_raw_handle().cast());
+        let refused = start_with(&reader(), &[], None, None, &tie, token);
+        let why = refused.err().expect("it has this process's token");
+        assert!(why.to_string().contains("token"), "{why}");
+        // Nothing runs that is tied to it: what it would have been was not made.
+        let (mut child, input) = start_with(&reader(), &[], None, None, &tie, None).unwrap();
+        drop(input);
+        assert!(child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn fr28_a_process_is_started_with_the_words_it_is_given() {
+        let shell = std::env::var_os("ComSpec").unwrap();
+        let tie = Tie::new().unwrap();
+        let words = ["/d", "/c", "exit", "41"];
+        let (mut child, _input) =
+            start_with(Path::new(&shell), &words, None, None, &tie, None).unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(41));
     }
 
     /// The word that says what `child` keeps to of `policy`.

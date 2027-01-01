@@ -1,0 +1,57 @@
+# NVIDIA's cuFFT as DSL carries it (libcufft.so.11 of CUDA 12, libcufft.so.12 of CUDA 13), beside the
+# driver API of cuda.calls. How a line is read is said in src/generate.rs. The names and arguments are
+# those of NVIDIA's public documentation.
+#
+# A plan is a number of the library's own, which it checks itself. What is transformed is the device's:
+# only its address goes over. Those that are not here are for several GPUs at once, and for the program's
+# own code inside a transform.
+
+# As cufftResult says them.
+errors unsupported=16 handle=1 invalid=4 lost=5
+
+call cufftCreate sync (handle: out i32)
+bent cufftDestroy sync (plan: i32)
+call cufftEstimate1d sync (nx: i32, kind: u32, batch: i32, workSize: out usize)
+call cufftEstimate2d sync (nx: i32, ny: i32, kind: u32, workSize: out usize)
+call cufftEstimate3d sync (nx: i32, ny: i32, nz: i32, kind: u32, workSize: out usize)
+call cufftEstimateMany sync (rank: i32, n: in i32[rank], inembed: in i32[rank], istride: i32, idist: i32, onembed: in i32[rank], ostride: i32, odist: i32, kind: u32, batch: i32, workSize: out usize)
+call cufftExecC2C sync (plan: i32, idata: CUdeviceptr, odata: CUdeviceptr, direction: i32)
+call cufftExecC2R sync (plan: i32, idata: CUdeviceptr, odata: CUdeviceptr)
+call cufftExecD2Z sync (plan: i32, idata: CUdeviceptr, odata: CUdeviceptr)
+call cufftExecR2C sync (plan: i32, idata: CUdeviceptr, odata: CUdeviceptr)
+call cufftExecZ2D sync (plan: i32, idata: CUdeviceptr, odata: CUdeviceptr)
+call cufftExecZ2Z sync (plan: i32, idata: CUdeviceptr, odata: CUdeviceptr, direction: i32)
+call cufftGetPlanPropertyInt64 sync (plan: i32, property: u32, returnPtrValue: out i64)
+call cufftGetProperty sync (kind: u32, value: out i32)
+call cufftGetSize sync (handle: i32, workSize: out usize)
+call cufftGetSize1d sync (handle: i32, nx: i32, kind: u32, batch: i32, workSize: out usize)
+call cufftGetSize2d sync (handle: i32, nx: i32, ny: i32, kind: u32, workSize: out usize)
+call cufftGetSize3d sync (handle: i32, nx: i32, ny: i32, nz: i32, kind: u32, workSize: out usize)
+call cufftGetSizeMany sync (handle: i32, rank: i32, n: in i32[rank], inembed: in i32[rank], istride: i32, idist: i32, onembed: in i32[rank], ostride: i32, odist: i32, kind: u32, batch: i32, workArea: out usize)
+call cufftGetSizeMany64 sync (plan: i32, rank: i32, n: in i64[rank], inembed: in i64[rank], istride: i64, idist: i64, onembed: in i64[rank], ostride: i64, odist: i64, kind: u32, batch: i64, workSize: out usize)
+call cufftGetVersion sync (version: out i32)
+call cufftMakePlan1d sync (plan: i32, nx: i32, kind: u32, batch: i32, workSize: out usize)
+call cufftMakePlan2d sync (plan: i32, nx: i32, ny: i32, kind: u32, workSize: out usize)
+call cufftMakePlan3d sync (plan: i32, nx: i32, ny: i32, nz: i32, kind: u32, workSize: out usize)
+call cufftMakePlanMany sync (plan: i32, rank: i32, n: in i32[rank], inembed: in i32[rank], istride: i32, idist: i32, onembed: in i32[rank], ostride: i32, odist: i32, kind: u32, batch: i32, workSize: out usize)
+call cufftMakePlanMany64 sync (plan: i32, rank: i32, n: in i64[rank], inembed: in i64[rank], istride: i64, idist: i64, onembed: in i64[rank], ostride: i64, odist: i64, kind: u32, batch: i64, workSize: out usize)
+call cufftPlan1d sync (plan: out i32, nx: i32, kind: u32, batch: i32)
+call cufftPlan2d sync (plan: out i32, nx: i32, ny: i32, kind: u32)
+call cufftPlan3d sync (plan: out i32, nx: i32, ny: i32, nz: i32, kind: u32)
+call cufftPlanMany sync (plan: out i32, rank: i32, n: in i32[rank], inembed: in i32[rank], istride: i32, idist: i32, onembed: in i32[rank], ostride: i32, odist: i32, kind: u32, batch: i32)
+call cufftResetPlanProperty sync (plan: i32, property: u32)
+call cufftSetAutoAllocation sync (plan: i32, autoAllocate: i32)
+call cufftSetPlanPropertyInt64 sync (plan: i32, property: u32, inputValueInt: i64)
+bent cufftSetStream sync (plan: i32, stream: CUstream)
+call cufftSetWorkArea sync (plan: i32, workArea: CUdeviceptr)
+call cufftXtExec sync (plan: i32, input: CUdeviceptr, output: CUdeviceptr, direction: i32)
+call cufftXtGetSizeMany sync (plan: i32, rank: i32, n: in i64[rank], inembed: in i64[rank], istride: i64, idist: i64, inputtype: u32, onembed: in i64[rank], ostride: i64, odist: i64, outputtype: u32, batch: i64, workSize: out usize, executiontype: u32)
+call cufftXtMakePlanMany sync (plan: i32, rank: i32, n: in i64[rank], inembed: in i64[rank], istride: i64, idist: i64, inputtype: u32, onembed: in i64[rank], ostride: i64, odist: i64, outputtype: u32, batch: i64, workSize: out usize, executiontype: u32)
+call cufftXtSetWorkAreaPolicy sync (plan: i32, policy: u32, workSize: out usize)
+
+# The rest of the documentation's.
+absent cufftXtClearCallback cufftXtExecDescriptor cufftXtExecDescriptorC2C cufftXtExecDescriptorC2R
+absent cufftXtExecDescriptorD2Z cufftXtExecDescriptorR2C cufftXtExecDescriptorZ2D
+absent cufftXtExecDescriptorZ2Z cufftXtFree cufftXtMalloc cufftXtMemcpy cufftXtQueryPlan
+absent cufftXtSetCallback cufftXtSetCallbackSharedSize cufftXtSetGPUs cufftXtSetJITCallback
+absent cufftXtSetWorkArea

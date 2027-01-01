@@ -3,9 +3,14 @@
  * There is no hardware and nothing that looks like some. Windows' own port driver (Storport) takes the requests, and
  * this one hands each to the process that runs the kernel, by one instruction. When that comes back the request is done,
  * so nothing waits for an interrupt and nobody asks again.
+ *
+ * It also carries messages between the system's own programs and the host. Storport has a request for just that, which
+ * waits in the driver until it has something to tell (IOCTL_MINIPORT_PROCESS_SERVICE_IRP), so there is no driver more. A
+ * message of a program goes to the process at once. One for a program comes when the program's request is there, and where
+ * there is none yet, the interrupt of our input's device tells of it (guest/input), by a callback of the kernel's.
  */
 
-#include <ntddk.h>
+#include <ntifs.h>
 #include <storport.h>
 #include <srbhelper.h>
 
@@ -18,6 +23,31 @@
 
 /* What it is asked with, and 0 for what it did. */
 ULONG DswAsk(ULONG64 What, ULONG64 At, ULONG64 Length, PVOID Memory);
+
+/* What the process is asked for of messages, and what a program's request begins with. The numbers are those of
+ * kernel/nt/src/link.rs and guest/link. */
+#define LINK_OPEN 0
+#define LINK_SEND 1
+#define LINK_NEXT 2
+#define LINK_CLOSE 3
+
+/* What it answers, but for the length of the next message. */
+#define LINK_DONE 0
+#define LINK_LATER 1
+#define LINK_OVER 0xFFFFFFFDul
+#define LINK_TOO_LONG 0xFFFFFFFEul
+
+ULONG DswAskLink(ULONG64 What, ULONG64 Nothing, ULONG64 Length, PVOID Memory);
+
+/* 'DSWL', and the longest message. */
+#define LINK_MARK 0x4C575344ul
+#define LINK_LONGEST (512 * 1024)
+
+/* What a request begins with. Behind it is the message that is said. The next message is given back from the beginning. */
+typedef struct _LINK_HEAD {
+    ULONG Mark;
+    ULONG What;
+} LINK_HEAD, *PLINK_HEAD;
 
 #define BLOCK 512
 /* As much as the memory manager reads in one go, and more than it writes. */
@@ -33,6 +63,26 @@ typedef struct _ABOUT {
     UCHAR Id[16];
 } ABOUT, *PABOUT;
 
+typedef struct _DISK {
+    ABOUT About;
+    /* The requests of programs that wait, each kind in its order, and what guards their list. */
+    IO_CSQ Queue;
+    LIST_ENTRY Waiting;
+    KSPIN_LOCK QueueLock;
+    /* The program that messages are with, by the file that it opened, and what guards it while the process is asked: a
+     * message is never one of a program that another one took the place of. */
+    KSPIN_LOCK OwnerLock;
+    PFILE_OBJECT Owner;
+    /* Somebody goes through them, and is to do it once more. */
+    KSPIN_LOCK Lock;
+    BOOLEAN IsBusy;
+    BOOLEAN Again;
+    /* The kernel's callback that tells that the process has something, and that it is heard. */
+    LONG HasCallback;
+    PCALLBACK_OBJECT Callback;
+    PVOID Heard;
+} DISK, *PDISK;
+
 DRIVER_INITIALIZE DriverEntry;
 HW_INITIALIZE DiskInitialize;
 HW_STARTIO DiskStartIo;
@@ -40,6 +90,329 @@ HW_RESET_BUS DiskResetBus;
 HW_ADAPTER_CONTROL DiskControl;
 HW_FREE_ADAPTER_RESOURCES DiskFree;
 VIRTUAL_HW_FIND_ADAPTER DiskFind;
+HW_PROCESS_SERVICE_REQUEST LinkRequest;
+HW_COMPLETE_SERVICE_IRP LinkEnd;
+CALLBACK_FUNCTION LinkHeard;
+IO_CSQ_INSERT_IRP_EX LinkInsert;
+IO_CSQ_REMOVE_IRP LinkRemove;
+IO_CSQ_PEEK_NEXT_IRP LinkPeek;
+IO_CSQ_ACQUIRE_LOCK LinkAcquire;
+IO_CSQ_RELEASE_LOCK LinkRelease;
+IO_CSQ_COMPLETE_CANCELED_IRP LinkCancel;
+
+/* The list of requests, in the form that Windows has for one whose parts may be taken back at any time, as when the program
+ * ends. What a request asks for is in its head, which no program can change any more. */
+
+#define DISK_OF(queue) CONTAINING_RECORD(queue, DISK, Queue)
+#define FIRST ((PVOID)1)
+
+static ULONG
+Asks(_In_ PIRP Irp)
+{
+    return ((PLINK_HEAD)Irp->AssociatedIrp.SystemBuffer)->What;
+}
+
+static VOID
+LinkDone(_In_ PDISK Disk, _In_ PIRP Irp, _In_ NTSTATUS Status, _In_ ULONG Length)
+{
+    Irp->IoStatus.Status = Status;
+    Irp->IoStatus.Information = Length;
+    (VOID)StorPortCompleteServiceIrp(Disk, Irp);
+}
+
+NTSTATUS
+LinkInsert(_In_ PIO_CSQ Queue, _In_ PIRP Irp, _In_ PVOID Where)
+{
+    PLIST_ENTRY list = &DISK_OF(Queue)->Waiting;
+
+    if (Where == FIRST) {
+        InsertHeadList(list, &Irp->Tail.Overlay.ListEntry);
+    } else {
+        InsertTailList(list, &Irp->Tail.Overlay.ListEntry);
+    }
+    return STATUS_SUCCESS;
+}
+
+VOID
+LinkRemove(_In_ PIO_CSQ Queue, _In_ PIRP Irp)
+{
+    UNREFERENCED_PARAMETER(Queue);
+    RemoveEntryList(&Irp->Tail.Overlay.ListEntry);
+}
+
+/* The next one behind `Irp` that asks for what `Which` points to, or any. */
+PIRP
+LinkPeek(_In_ PIO_CSQ Queue, _In_ PIRP Irp, _In_ PVOID Which)
+{
+    PLIST_ENTRY head = &DISK_OF(Queue)->Waiting;
+    PLIST_ENTRY next = Irp == NULL ? head->Flink : Irp->Tail.Overlay.ListEntry.Flink;
+
+    for (; next != head; next = next->Flink) {
+        PIRP irp = CONTAINING_RECORD(next, IRP, Tail.Overlay.ListEntry);
+
+        if (Which == NULL || Asks(irp) == *(const ULONG *)Which) {
+            return irp;
+        }
+    }
+    return NULL;
+}
+
+_IRQL_raises_(DISPATCH_LEVEL)
+_Acquires_lock_(DISK_OF(Queue)->QueueLock)
+VOID
+LinkAcquire(_In_ PIO_CSQ Queue, _Out_ PKIRQL Irql)
+{
+    KeAcquireSpinLock(&DISK_OF(Queue)->QueueLock, Irql);
+}
+
+_IRQL_requires_(DISPATCH_LEVEL)
+_Releases_lock_(DISK_OF(Queue)->QueueLock)
+VOID
+LinkRelease(_In_ PIO_CSQ Queue, _In_ KIRQL Irql)
+{
+    KeReleaseSpinLock(&DISK_OF(Queue)->QueueLock, Irql);
+}
+
+/* Asks the process for something of the messages of the program whose request `Irp` is. */
+static ULONG
+LinkAsk(_Inout_ PDISK Disk, _In_ PIRP Irp, _In_ ULONG What, _In_ ULONG Length, _In_opt_ PVOID Memory)
+{
+    PFILE_OBJECT file = IoGetCurrentIrpStackLocation(Irp)->FileObject;
+    ULONG answer = LINK_OVER;
+    KIRQL irql;
+
+    KeAcquireSpinLock(&Disk->OwnerLock, &irql);
+    if (What == LINK_OPEN) {
+        answer = DswAskLink(What, 0, 0, NULL);
+        Disk->Owner = answer == LINK_DONE ? file : NULL;
+    } else if (Disk->Owner == file) {
+        answer = DswAskLink(What, 0, Length, Memory);
+        if (What == LINK_CLOSE) {
+            Disk->Owner = NULL;
+        }
+    }
+    KeReleaseSpinLock(&Disk->OwnerLock, irql);
+    return answer;
+}
+
+/* A request is taken back. That to begin is there as long as its program, so with it the program is gone. */
+VOID
+LinkCancel(_In_ PIO_CSQ Queue, _In_ PIRP Irp)
+{
+    PDISK disk = DISK_OF(Queue);
+
+    if (Asks(Irp) == LINK_OPEN) {
+        (VOID)LinkAsk(disk, Irp, LINK_CLOSE, 0, NULL);
+    }
+    LinkDone(disk, Irp, STATUS_CANCELLED, 0);
+}
+
+/* Whoever waits hears that it is over. */
+static VOID
+LinkFlush(_Inout_ PDISK Disk, _In_ NTSTATUS Status)
+{
+    PIRP irp;
+
+    while ((irp = IoCsqRemoveNextIrp(&Disk->Queue, NULL)) != NULL) {
+        LinkDone(Disk, irp, Status, 0);
+    }
+}
+
+/* Hands one request to the process. Whether it is done: another one waits. */
+static BOOLEAN
+LinkServe(_In_ PDISK Disk, _In_ PIRP Irp)
+{
+    const IO_STACK_LOCATION *stack = IoGetCurrentIrpStackLocation(Irp);
+    PUCHAR buffer = Irp->AssociatedIrp.SystemBuffer;
+    ULONG answer;
+
+    if (Asks(Irp) == LINK_SEND) {
+        ULONG length = stack->Parameters.DeviceIoControl.InputBufferLength - sizeof(LINK_HEAD);
+
+        answer = LinkAsk(Disk, Irp, LINK_SEND, length, buffer + sizeof(LINK_HEAD));
+        if (answer == LINK_LATER) {
+            return FALSE;
+        }
+        LinkDone(
+            Disk, Irp,
+            answer == LINK_DONE   ? STATUS_SUCCESS
+            : answer == LINK_OVER ? STATUS_CONNECTION_DISCONNECTED
+                                  : STATUS_INVALID_PARAMETER,
+            0);
+        return TRUE;
+    }
+    answer = LinkAsk(Disk, Irp, LINK_NEXT, stack->Parameters.DeviceIoControl.OutputBufferLength, buffer);
+    if (answer == 0) {
+        return FALSE;
+    }
+    if (answer <= stack->Parameters.DeviceIoControl.OutputBufferLength) {
+        LinkDone(Disk, Irp, STATUS_SUCCESS, answer);
+    } else {
+        LinkDone(
+            Disk, Irp,
+            answer == LINK_OVER       ? STATUS_CONNECTION_DISCONNECTED
+            : answer == LINK_TOO_LONG ? STATUS_BUFFER_TOO_SMALL
+                                      : STATUS_INVALID_PARAMETER,
+            0);
+    }
+    return TRUE;
+}
+
+/* Goes through the requests that wait, those of each kind in their order, until one is to wait on. Whoever comes meanwhile
+ * has it go through them once more, so that nothing is missed that came after the process was asked. */
+static VOID
+LinkGoOn(_Inout_ PDISK Disk)
+{
+    static const ULONG kinds[] = {LINK_SEND, LINK_NEXT};
+    KIRQL irql;
+    ULONG index;
+
+    KeAcquireSpinLock(&Disk->Lock, &irql);
+    if (Disk->IsBusy) {
+        Disk->Again = TRUE;
+        KeReleaseSpinLock(&Disk->Lock, irql);
+        return;
+    }
+    Disk->IsBusy = TRUE;
+    do {
+        Disk->Again = FALSE;
+        KeReleaseSpinLock(&Disk->Lock, irql);
+        for (index = 0; index < RTL_NUMBER_OF(kinds); index++) {
+            PIRP irp;
+
+            while ((irp = IoCsqRemoveNextIrp(&Disk->Queue, (PVOID)&kinds[index])) != NULL) {
+                if (!LinkServe(Disk, irp)) {
+                    /* It goes back to where it was. One that was taken back meanwhile ends there. */
+                    (VOID)IoCsqInsertIrpEx(&Disk->Queue, irp, NULL, FIRST);
+                    break;
+                }
+            }
+        }
+        KeAcquireSpinLock(&Disk->Lock, &irql);
+    } while (Disk->Again);
+    Disk->IsBusy = FALSE;
+    KeReleaseSpinLock(&Disk->Lock, irql);
+}
+
+/* The process has something, or room. */
+VOID
+LinkHeard(_In_opt_ PVOID Context, _In_opt_ PVOID One, _In_opt_ PVOID Other)
+{
+    UNREFERENCED_PARAMETER(One);
+    UNREFERENCED_PARAMETER(Other);
+    if (Context != NULL) {
+        LinkGoOn(Context);
+    }
+}
+
+/* Whether the program that asks is one of the system's own: it runs as the system itself. The device lets every
+ * administrator in, and what the host is told is not for each of his programs to say or to hear. */
+static BOOLEAN
+IsSystems(_In_ PIRP Irp)
+{
+    static const LUID system = SYSTEM_LUID;
+    PEPROCESS process = IoGetRequestorProcess(Irp);
+    PACCESS_TOKEN token;
+    LUID whose;
+    NTSTATUS status;
+
+    if (process == NULL) {
+        return FALSE;
+    }
+    token = PsReferencePrimaryToken(process);
+    status = SeQueryAuthenticationIdToken(token, &whose);
+    PsDereferencePrimaryToken(token);
+    return NT_SUCCESS(status) && RtlEqualLuid(&whose, &system);
+}
+
+/* Has what the input's driver tells come here, from the first program on. */
+static NTSTATUS
+LinkHear(_Inout_ PDISK Disk)
+{
+    UNICODE_STRING name = RTL_CONSTANT_STRING(L"\\Callback\\DswLink");
+    OBJECT_ATTRIBUTES attributes;
+    NTSTATUS status;
+
+    if (InterlockedCompareExchange(&Disk->HasCallback, 1, 0) != 0) {
+        return STATUS_SUCCESS;
+    }
+    InitializeObjectAttributes(&attributes, &name, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+    status = ExCreateCallback(&Disk->Callback, &attributes, TRUE, TRUE);
+    if (NT_SUCCESS(status)) {
+        Disk->Heard = ExRegisterCallback(Disk->Callback, LinkHeard, Disk);
+        if (Disk->Heard == NULL) {
+            ObDereferenceObject(Disk->Callback);
+            status = STATUS_INSUFFICIENT_RESOURCES;
+        }
+    }
+    if (!NT_SUCCESS(status)) {
+        Disk->Callback = NULL;
+        (VOID)InterlockedExchange(&Disk->HasCallback, 0);
+    }
+    return status;
+}
+
+/* A program asks for something of the link. Windows comes here at the level of programs. */
+VOID
+LinkRequest(_In_ PVOID Extension, _In_ PVOID Request)
+{
+    PDISK disk = Extension;
+    PIRP irp = Request;
+    const IO_STACK_LOCATION *stack = IoGetCurrentIrpStackLocation(irp);
+    const LINK_HEAD *head = irp->AssociatedIrp.SystemBuffer;
+    ULONG length = stack->Parameters.DeviceIoControl.InputBufferLength;
+    NTSTATUS status;
+
+    if (head == NULL || length < sizeof(*head) || head->Mark != LINK_MARK) {
+        LinkDone(disk, irp, STATUS_INVALID_PARAMETER, 0);
+        return;
+    }
+    if (!IsSystems(irp)) {
+        LinkDone(disk, irp, STATUS_ACCESS_DENIED, 0);
+        return;
+    }
+    switch (head->What) {
+    case LINK_OPEN:
+        status = LinkHear(disk);
+        if (NT_SUCCESS(status) && LinkAsk(disk, irp, LINK_OPEN, 0, NULL) != LINK_DONE) {
+            /* The host has nobody for it. */
+            status = STATUS_NO_SUCH_DEVICE;
+        }
+        if (!NT_SUCCESS(status)) {
+            LinkDone(disk, irp, status, 0);
+            return;
+        }
+        /* What was before is over. This request waits as long as its program is there. */
+        LinkFlush(disk, STATUS_CONNECTION_DISCONNECTED);
+        (VOID)IoCsqInsertIrpEx(&disk->Queue, irp, NULL, NULL);
+        return;
+    case LINK_SEND:
+        if (length == sizeof(*head) || length > sizeof(*head) + LINK_LONGEST) {
+            LinkDone(disk, irp, STATUS_INVALID_PARAMETER, 0);
+            return;
+        }
+        break;
+    case LINK_NEXT:
+        if (stack->Parameters.DeviceIoControl.OutputBufferLength == 0 ||
+            stack->Parameters.DeviceIoControl.OutputBufferLength > LINK_LONGEST) {
+            LinkDone(disk, irp, STATUS_INVALID_PARAMETER, 0);
+            return;
+        }
+        break;
+    default:
+        LinkDone(disk, irp, STATUS_INVALID_PARAMETER, 0);
+        return;
+    }
+    (VOID)IoCsqInsertIrpEx(&disk->Queue, irp, NULL, NULL);
+    LinkGoOn(disk);
+}
+
+/* The disk goes: whoever waits for something is told. */
+VOID
+LinkEnd(_In_ PVOID Extension)
+{
+    LinkFlush(Extension, STATUS_NO_SUCH_DEVICE);
+}
 
 ULONG
 DiskFind(
@@ -51,7 +424,8 @@ DiskFind(
     _Inout_ PPORT_CONFIGURATION_INFORMATION Configuration,
     _Out_ PBOOLEAN Again)
 {
-    PABOUT about = Extension;
+    PDISK disk = Extension;
+    PABOUT about = &disk->About;
 
     UNREFERENCED_PARAMETER(Context);
     UNREFERENCED_PARAMETER(Bus);
@@ -61,6 +435,14 @@ DiskFind(
     *Again = FALSE;
     if (DswAsk(ASK_ABOUT, 0, sizeof(*about), about) != 0 || about->Length < BLOCK) {
         return SP_RETURN_NOT_FOUND;
+    }
+    InitializeListHead(&disk->Waiting);
+    KeInitializeSpinLock(&disk->QueueLock);
+    KeInitializeSpinLock(&disk->OwnerLock);
+    KeInitializeSpinLock(&disk->Lock);
+    if (!NT_SUCCESS(IoCsqInitializeEx(
+            &disk->Queue, LinkInsert, LinkRemove, LinkPeek, LinkAcquire, LinkRelease, LinkCancel))) {
+        return SP_RETURN_ERROR;
     }
     Configuration->VirtualDevice = TRUE;
     Configuration->MaximumTransferLength = LONGEST;
@@ -98,7 +480,14 @@ DiskResetBus(_In_ PVOID Extension, _In_ ULONG Path)
 VOID
 DiskFree(_In_ PVOID Extension)
 {
-    UNREFERENCED_PARAMETER(Extension);
+    PDISK disk = Extension;
+
+    if (disk->Heard != NULL) {
+        ExUnregisterCallback(disk->Heard);
+        ObDereferenceObject(disk->Callback);
+        disk->Heard = NULL;
+        disk->Callback = NULL;
+    }
 }
 
 SCSI_ADAPTER_CONTROL_STATUS
@@ -372,7 +761,7 @@ Forget(_In_ const ABOUT *About, _Inout_ PSTORAGE_REQUEST_BLOCK Srb)
 static UCHAR
 Command(_In_ PVOID Extension, _Inout_ PSTORAGE_REQUEST_BLOCK Srb)
 {
-    const ABOUT *about = Extension;
+    const ABOUT *about = &((PDISK)Extension)->About;
     const CDB *cdb = SrbGetCdb(Srb);
     ULONG what = ASK_READ;
     ULONG64 block;
@@ -485,7 +874,9 @@ DriverEntry(_In_ PDRIVER_OBJECT Driver, _In_ PUNICODE_STRING Settings)
     data.HwResetBus = DiskResetBus;
     data.HwAdapterControl = DiskControl;
     data.HwFreeAdapterResources = DiskFree;
-    data.DeviceExtensionSize = sizeof(ABOUT);
+    data.HwProcessServiceRequest = LinkRequest;
+    data.HwCompleteServiceIrp = LinkEnd;
+    data.DeviceExtensionSize = sizeof(DISK);
     data.MapBuffers = STOR_MAP_NON_READ_WRITE_BUFFERS;
     data.TaggedQueuing = TRUE;
     data.AutoRequestSense = TRUE;

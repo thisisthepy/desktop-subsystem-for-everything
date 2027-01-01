@@ -1,4 +1,5 @@
-# DSL's installers, installed, used, updated and removed on clean computers. Started by hand;
+# The installers of DSL, DSW and DSG, installed, used, updated and removed on clean computers. DSW's kernel
+# needs a Windows that no runner has, so of it only the program is started here. Started by hand;
 # nothing starts it on a push. The Installer build (build-installers.yml) makes them, for this run
 # and the same way as for a release.
 name: Installer test
@@ -122,9 +123,19 @@ jobs:
           Invoke-Dsl shell --cd '~' '--' sh -c 'echo kept > note && sync && pwd'
           Get-DslProcesses | Format-Table ProcessId, Name, WorkingSetSize
 
-      - name: l_fr6_the_terminal_has_a_profile_for_the_distribution
+      # The second one is never started, so it is no more than what an import asks for.
+      - name: l_fr6_the_terminal_has_a_profile_for_each_distribution_until_it_is_removed
         run: |
           . .github/scripts/installer/installed.ps1
+          Update-Path
+          Assert-TerminalProfiles $env:USERPROFILE 1
+          New-Item -ItemType Directory .scratch/small/sbin | Out-Null
+          foreach ($name in 'init', 'mke2fs') { Set-Content ".scratch/small/sbin/$name" 'not a program' }
+          tar.exe -cf .scratch/small.tar -C .scratch/small sbin
+          if ($LASTEXITCODE -ne 0) { throw "tar gave $LASTEXITCODE" }
+          Invoke-Dsl import second .scratch/small.tar
+          Assert-TerminalProfiles $env:USERPROFILE 2
+          Invoke-Dsl remove second
           Assert-TerminalProfiles $env:USERPROFILE 1
 
       - name: x_fr11_an_ordinary_user_has_a_distribution_of_their_own
@@ -275,6 +286,12 @@ jobs:
           Save-SetupScreen "$PWD\screens\light-installed.png"
           Invoke-SetupButton DoneButton
           Wait-SetupExit $setup | Out-Null
+          # Setup's screens end with the settings app. The runner is an administrator, so the shell opened it.
+          for ($try = 0; -not ($app = Get-Process DsxSettings -ErrorAction SilentlyContinue); $try++) {
+            if ($try -eq 60) { throw 'setup did not open the settings app' }
+            Start-Sleep -Seconds 1
+          }
+          $app | Stop-Process -Force
           Update-Path
           # The distribution of before the removal is there again.
           if ((Invoke-Dsl shell --cd '~' '--' cat note) -notcontains 'kept') { throw 'the distribution of before the removal is not there' }
@@ -301,6 +318,153 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: installer-test-windows-x64
+          path: |
+            logs
+            screens
+          retention-days: 7
+
+  # Beside DSL, as somebody has them who takes the whole of a release.
+  windows-kernels:
+    name: Install, start, update and remove DSW and DSG beside DSL (Windows, x64)
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download every setup.exe
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ds{l,w,g}-windows-x64
+          path: .scratch/now
+
+      - name: Download the next version of DSW and DSG
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ds{w,g}-windows-x64-next
+          path: .scratch/next
+
+      - name: Note how the computer is before them
+        run: |
+          . .github/scripts/installer/installed.ps1
+          New-Item -ItemType Directory logs, screens | Out-Null
+          Set-Content -LiteralPath "$env:USERPROFILE\.wslconfig" -Value "[wsl2]`r`n" -NoNewline
+          Get-Computer | ConvertTo-Json | Set-Content .scratch/before.json
+
+      - name: x_fr11_all_three_install_beside_each_other
+        run: |
+          $before = Get-Content .scratch/before.json | ConvertFrom-Json -AsHashtable
+          $path = $before.Path.TrimEnd(';')
+          foreach ($of in 'DSL', 'DSW', 'DSG') {
+            . .github/scripts/installer/installed.ps1 $of
+            Invoke-Setup (Get-Item ".scratch/now/$of-windows-x64/*setup-*.exe").FullName '/quiet', '/norestart' "install-$of"
+            Assert-OneDslEntry
+            Get-ChildItem $Programs -Recurse -File | ForEach-Object { "{0,12} {1}" -f $_.Length, $_.FullName }
+            $path += ";$Programs\"
+            if ((Get-SystemPath) -ne $path) { throw "after $of the path is $(Get-SystemPath)" }
+            foreach ($place in @(Get-Item $Programs) + @(Get-ChildItem $Programs -Recurse)) {
+              if ((Get-Acl $place.FullName).Access | Where-Object { -not $_.IsInherited }) { throw "$($place.FullName) has rights of its own" }
+            }
+          }
+          # Only the path is another. The settings of how the computer starts are not touched either.
+          $before.Remove('Path')
+          Assert-SameComputer $before
+          if (Get-ChildItem Cert:\LocalMachine\Root, Cert:\LocalMachine\TrustedPublisher | Where-Object Subject -match 'DSX|DSW|DSG') { throw 'the computer trusts a certificate of ours' }
+
+      - name: x_fr14_no_file_of_the_guests_maker_is_in_dsw_and_dsg
+        run: |
+          foreach ($of in 'DSW', 'DSG') {
+            . .github/scripts/installer/installed.ps1 $of
+            $wrong = Get-ChildItem $Programs -Recurse -File | Where-Object {
+              $_.Extension -in '.pdb', '.pfx', '.pvk', '.key', '.cer', '.sys', '.iso' -or $_.VersionInfo.CompanyName -match 'Microsoft|Apple' }
+            if ($wrong) { throw "$of has $($wrong.Name -join ', ')" }
+          }
+
+      - name: g_fr1_dsg_starts_the_kernel_with_one_command
+        run: |
+          . .github/scripts/installer/installed.ps1 DSG
+          Update-Path
+          $ran = Invoke-Start dsg-kernel start-dsg
+          foreach ($line in 'Darwin Kernel Version', 'BSD root: md0', '(signal 0, exit status 0') {
+            if (-not $ran.Said.Contains($line)) { throw "it does not say: $line" }
+          }
+          if ($ran.Code -ne 2) { throw "it ended with $($ran.Code), and not as a kernel that has nothing more to run" }
+
+      # A runner's own Windows is no guest, so this says which one is, and nothing of the guest's is read.
+      - name: w_fr1_dsw_says_which_system_it_starts
+        run: |
+          . .github/scripts/installer/installed.ps1 DSW
+          Update-Path
+          $ran = Invoke-Start dsw-kernel start-dsw
+          if ($ran.Code -ne 1 -or $ran.Said -notmatch 'an image of the system is needed') { throw "it ended with $($ran.Code)" }
+          if (dsw list) { throw 'an app is there' }
+          if ($LASTEXITCODE -ne 0) { throw "dsw list ended with $LASTEXITCODE" }
+
+      - name: x_fr11_an_update_and_a_repair_put_every_file_there
+        run: |
+          foreach ($of in 'DSW', 'DSG') {
+            . .github/scripts/installer/installed.ps1 $of
+            $next = (Get-Item ".scratch/next/$of-windows-x64-next/*.exe").FullName
+            $command = "$Programs\$of-kernel.exe"
+            $old = (Get-Item $command).VersionInfo.ProductVersion
+            Invoke-Setup $next '/quiet', '/norestart' "update-$of"
+            Assert-OneDslEntry
+            $new = (Get-Item $command).VersionInfo.ProductVersion
+            if ($new -eq $old) { throw "$of is still $old" }
+            Remove-Item "$Programs\licenses\NOTICE.txt"
+            Invoke-Setup $next '/repair', '/quiet', '/norestart' "repair-$of"
+            if (-not (Test-Path "$Programs\licenses\NOTICE.txt")) { throw "the repair of $of did not put the file back" }
+          }
+
+      - name: x_fr11_each_is_removed_by_itself
+        run: |
+          $before = (Get-Content .scratch/before.json | ConvertFrom-Json -AsHashtable)
+          . .github/scripts/installer/installed.ps1 DSW
+          Remove-Subsystem remove-DSW
+          foreach ($of in 'DSL', 'DSG') {
+            . .github/scripts/installer/installed.ps1 $of
+            Assert-OneDslEntry
+            if ("$(Get-SystemPath);" -notlike "*;$Programs\;*") { throw "$of is no more on the path" }
+          }
+          Update-Path
+          if ((Invoke-Start dsg-kernel start-dsg-again).Code -ne 2) { throw 'DSG does not start any more' }
+          Remove-Subsystem remove-DSG
+          . .github/scripts/installer/installed.ps1 DSL
+          Invoke-Dsl list
+          Remove-Subsystem remove-DSL
+          Assert-SameComputer $before
+
+      - name: x_fr11_the_setup_screens_install_and_remove
+        run: |
+          . .github/scripts/installer/setup-ui.ps1
+          Close-PrivacyExperience
+          foreach ($of in 'DSW', 'DSG') {
+            . .github/scripts/installer/installed.ps1 $of
+            Set-AppTheme -Dark:($of -eq 'DSG')
+            $setup = (Get-Item ".scratch/next/$of-windows-x64-next/*.exe").FullName
+            foreach ($button in 'InstallButton', 'UninstallButton') {
+              $run = Start-Process $setup -ArgumentList '/log', "$PWD\logs\screens-$of-$button.log" -PassThru
+              $null = $run.Handle
+              Wait-SetupControl $button -Enabled -Seconds 300 | Out-Null
+              Save-SetupScreen "$PWD\screens\$of-$button.png"
+              Invoke-SetupButton $button
+              Wait-SetupControl DoneButton -Enabled -Seconds 600 | Out-Null
+              Save-SetupScreen "$PWD\screens\$of-$button-done.png"
+              Invoke-SetupButton DoneButton
+              Wait-SetupExit $run | Out-Null
+              if ((Test-Path $Programs) -ne ($button -eq 'InstallButton')) { throw "after $button the programs of $of are $(if (Test-Path $Programs) { 'there' } else { 'gone' })" }
+            }
+          }
+
+      - name: Keep the logs and the pictures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: installer-test-windows-kernels
           path: |
             logs
             screens
@@ -371,7 +535,10 @@ jobs:
       - name: l_fr2_the_first_user_adds_ubuntu_and_opens_a_shell
         run: |
           . .github/scripts/installer/installed.sh
+          # As a user of Konsole has it.
+          mkdir -p "$HOME/.local/share/konsole"
           dsl install
+          check_terminal 1
           dsl shell -- cat /etc/os-release
           dsl shell --cd '~' -- sh -c 'echo kept > note && sync && pwd'
           processes
@@ -421,6 +588,7 @@ jobs:
           test ! -e /var/run/dsl-updating || fail "the removal left its own mark"
           files > after.txt
           diff before.txt after.txt || fail "the removal left files"
+          check_terminal 0
           first="$(ls "$HOME/$state/distros")"
           check_home "$HOME" "$first"
           check_home /home/dsl-second "$DISTRIBUTION"
@@ -442,7 +610,7 @@ jobs:
             dsl install --image /test/next/image '"$DISTRIBUTION"'
             cp -r /test/next /tmp/dsl-update
             dsl update
-            dsl --version | grep -Fx "DSL $(sed "s/.*\"version\":\"\([^\"]*\)\".*/\1/" /tmp/dsl-update/program-prerelease-linux-x64-rpm.json)"
+            dsl --version | grep -Fx "DSL $(. /test/.github/scripts/installer/installed.sh && listed_version /tmp/dsl-update)"
             test ! -e /var/run/dsl-updating
             dsl list | grep "^\* '"$DISTRIBUTION"'"
             dnf remove -y desktop-subsystem-for-linux
@@ -529,7 +697,16 @@ jobs:
           else sudo apt-get install -y -q --no-install-recommends ./now/*.deb; fi
           check_rights
           dsl list
+          [ "$RUNNER_OS" = macOS ] || mkdir -p "$HOME/.local/share/konsole"
           dsl install --image image/image "$DISTRIBUTION"
+          check_terminal 1
+          mkdir -p small/sbin
+          touch small/sbin/init small/sbin/mke2fs
+          tar -cf small.tar -C small sbin
+          dsl import second small.tar
+          check_terminal 2
+          dsl remove second
+          check_terminal 1
           check_offered next
           at_a_terminal dsl update
           updated next
@@ -559,4 +736,70 @@ jobs:
           [ -z "$(processes)" ] || fail "still running: $(processes)"
           files > after.txt
           diff before.txt after.txt || fail "the removal left files"
+          check_terminal 0
           check_home "$HOME" "$DISTRIBUTION"
+
+  linux-dsg:
+    name: Install, start, update and remove DSG beside DSL (Linux, x86_64)
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download the packages of DSL and DSG
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ds{l,g}-linux-amd64
+          path: now
+
+      - name: Download the next version of DSG
+        uses: actions/download-artifact@v4
+        with:
+          name: dsg-linux-amd64-next
+          path: next
+
+      - name: x_fr11_the_deb_installs_beside_dsl_starts_updates_and_leaves_nothing
+        run: |
+          . .github/scripts/installer/installed.sh
+          bash .github/scripts/ci/apt-update.sh -q
+          sudo apt-get install -y -q --no-install-recommends ./now/dsl-linux-amd64/*.deb
+          files > before.txt
+          sudo apt-get install -y -q --no-install-recommends ./now/dsg-linux-amd64/*.deb
+          dpkg -L dsg
+          open="$(sudo find /usr/lib/dsg \( ! -user root -o -perm -0002 -o -perm -4000 -o -perm -2000 \))"
+          [ -z "$open" ] || fail "a user could change $open"
+          starts() {
+            local code=0
+            timeout 120 dsg-kernel < /dev/null > said.txt 2>&1 || code=$?
+            cat said.txt
+            for line in 'Darwin Kernel Version' 'BSD root: md0' '(signal 0, exit status 0'; do
+              grep -qF "$line" said.txt || fail "it does not say: $line"
+            done
+            [ "$code" = 2 ] || fail "it ended with $code, and not as a kernel that has nothing more to run"
+          }
+          starts
+          before="$(dpkg-query -W -f '${Version}' dsg)"
+          sudo apt-get install -y -q --no-install-recommends ./next/*.deb
+          [ "$(dpkg-query -W -f '${Version}' dsg)" != "$before" ] || fail "DSG was not updated"
+          starts
+          sudo apt-get purge -y -q dsg
+          files > after.txt
+          diff before.txt after.txt || fail "the removal left files, or took DSL's"
+          dsl list
+
+      # What a container may not do keeps the kernel from starting in one, so only its files are looked at.
+      - name: x_fr11_the_rpm_installs_updates_and_leaves_nothing
+        run: |
+          docker run --rm -v "$PWD:/test:ro" fedora:latest bash -euxc '
+            dnf install -y -q diffutils findutils
+            find /usr /etc /opt -xdev -not -path "*/__pycache__*" | sort > /tmp/before
+            rpm -qpi /test/now/dsg-linux-amd64/*.rpm
+            dnf install -y /test/now/dsg-linux-amd64/*.rpm
+            test -x /usr/bin/dsg-kernel
+            test -s /usr/lib/dsg/bin/dsg-xnu
+            dnf install -y /test/next/*.rpm
+            dnf remove -y dsg
+            find /usr /etc /opt -xdev -not -path "*/__pycache__*" | sort > /tmp/after
+            diff /tmp/before /tmp/after'

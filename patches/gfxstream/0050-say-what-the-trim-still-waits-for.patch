@@ -1,0 +1,81 @@
+Subject: Say whether the embedder's trim still has something to wait for
+
+The renderer's trim gives back what the guest let go of: the ColorBuffers it closed once their
+close delay has passed (closeDelayedColorBuffers), the Vulkan objects of destroyed resources once
+the GPU has finished with them (freeFinishedRetired), and the staging buffer once no copy used
+it for a while (releaseIdleStaging). It looked once a second for as long as the renderer ran,
+so with Android dozing and nothing new on its screen the renderer still woke every second.
+
+The embedder now sleeps until something happens that can leave such work, and looks a second
+later only while a look left something waiting for its time. To know when it may stop, it asks:
+
+- FrameBuffer::hasDelayedColorBuffers: whether a ColorBuffer the guest closed still waits for
+  its close delay;
+- VkEmulation::hasRetiredOrStaging: whether a destroyed resource waits for its GPU work, or the
+  staging buffer is still held.
+
+Both only read, under the locks their lists are kept under.
+
+diff --git a/host/FrameBuffer.cpp b/host/FrameBuffer.cpp
+--- a/host/FrameBuffer.cpp
++++ b/host/FrameBuffer.cpp
+@@ -1462,6 +1462,13 @@
+     return dropped;
+ }
+ 
++bool FrameBuffer::hasDelayedColorBuffers() {
++    // With the guest's reference count pipe the list is never filled.
++    AutoLock colorBufferMapLock(m_colorBufferMapLock);
++    return !m_colorBufferDelayedCloseList.empty();
++}
++
+ std::vector<FrameBuffer::ColorBufferDescription> FrameBuffer::describeColorBuffers() {
+     std::vector<ColorBufferDescription> out;
+     {
+diff --git a/host/FrameBuffer.h b/host/FrameBuffer.h
+--- a/host/FrameBuffer.h
++++ b/host/FrameBuffer.h
+@@ -246,6 +246,11 @@
+     // would be opened under a new buffer's number at the old one's size. Returns how many.
+     int dropSharedColorBuffers();
+ 
++    // DSA: whether a ColorBuffer the guest closed still waits for its close delay, so the
++    // embedder's trim knows to call closeDelayedColorBuffers again once it has passed.
++    bool hasDelayedColorBuffers();
++
+     // One live ColorBuffer as a memory report lists it: its size and format, the bytes of its
+     // Vulkan memory, which guest process made it and when, the guest processes that hold it
+     // open (each as often as it opened it), the display it is the current frame of, and when
+diff --git a/host/vulkan/VkCommonOperations.cpp b/host/vulkan/VkCommonOperations.cpp
+--- a/host/vulkan/VkCommonOperations.cpp
++++ b/host/vulkan/VkCommonOperations.cpp
+@@ -4057,6 +4057,14 @@
+     mDvk->vkTrimCommandPool(mDevice, mCommandPool, 0);
+ }
+ 
++bool VkEmulation::hasRetiredOrStaging() {
++    std::lock_guard<std::mutex> lock(mMutex);
++    // A device being made again has no retired objects to wait for: the lost one's went with
++    // it. The staging buffer is let go of by releaseIdleStaging whether or not a device is up.
++    return (mDevice != VK_NULL_HANDLE && !mRetired.empty()) ||
++           mStaging.buffer != VK_NULL_HANDLE;
++}
++
+ void VkEmulation::destroyRetiredLocked(RetiredResource* resource) {
+     auto vk = mDvk;
+     if (resource->imageView != VK_NULL_HANDLE) {
+diff --git a/host/vulkan/VkCommonOperations.h b/host/vulkan/VkCommonOperations.h
+--- a/host/vulkan/VkCommonOperations.h
++++ b/host/vulkan/VkCommonOperations.h
+@@ -534,6 +534,12 @@
+     // recording takes memory again. An embedder calls it after a guest's device went away.
+     void trimCommandPool();
+ 
++    // DSA: whether the embedder's trim still has something to wait for here: a destroyed
++    // resource whose GPU work has not finished (freeFinishedRetired), or the staging buffer,
++    // which goes once no copy has used it for a while (releaseIdleStaging).
++    bool hasRetiredOrStaging();
++
+    private:
+     VkEmulation() = default;
+ 

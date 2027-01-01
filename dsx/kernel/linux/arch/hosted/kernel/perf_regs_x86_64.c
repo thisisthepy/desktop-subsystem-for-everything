@@ -52,11 +52,11 @@ static const u8 places[PERF_REG_X86_64_MAX] = {
 			 BIT_ULL(PERF_REG_X86_FS) | BIT_ULL(PERF_REG_X86_GS))
 #define REGISTERS	(GENMASK_ULL(PERF_REG_X86_64_MAX - 1, 0) & ~SEGMENTS)
 
-/* The current task's registers are all there once the host gave the rest. */
+/* The current task's registers are all there once the host gave the rest, and in its compartment from the start. */
 static void whole(struct pt_regs *regs)
 {
 	if (regs == current_pt_regs())
-		hosted_regs_whole(current);
+		hosted_regs_general();
 }
 
 u64 perf_reg_value(struct pt_regs *regs, int idx)

@@ -7,4 +7,9 @@
 #define _THIS_IP_	0UL
 #endif
 
+/* As the compiler has a function return (lib/branches_x86_64.S). */
+#ifdef CONFIG_HOSTED_X86_64
+#define RET	jmp __x86_return_thunk
+#endif
+
 #endif

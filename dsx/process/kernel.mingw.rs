@@ -4,26 +4,30 @@
 
 use super::{locked, socket_in, Asked, Controls};
 use crate::above::Above;
+use crate::answers::Answers;
 use crate::child::{self, Child};
 use crate::ending::host::ThreadEnd;
 use crate::guests::Handing;
 use crate::held;
+use crate::named::Program;
 use crate::names;
 use crate::pieces::Pieces;
 use crate::priority::Level;
 use crate::tie::Tie;
 use crate::Start;
 use dsx_kernel::apart::Done;
-use dsx_kernel::links::{Fetch, Fetched, PipeEnd};
+use dsx_kernel::links::{Fetch, PipeEnd};
+use dsx_kernel::spaces::Ring;
 use dsx_memory::file::Held;
 use dsx_memory::peer::Right;
 use dsx_memory::{Changes, Peer, Pool, PAGE, VIEW};
-use dsx_syscall::channel::{Names, Socket};
+use dsx_syscall::channel::Socket;
 use dsx_syscall::{Channel, Compartment, Reply, Request, Stops};
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::fs::File;
 use std::io::{Read, Result, Write};
-use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::process::ExitStatus;
 use std::ptr::null;
@@ -33,7 +37,7 @@ use std::time::Instant;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::Threading::{
     CloseThreadpoolWait, CreateEventW, CreateThreadpoolWait, SetEvent, SetThreadpoolWait,
-    WaitForSingleObject, INFINITE, PTP_CALLBACK_INSTANCE, PTP_WAIT,
+    TrySubmitThreadpoolCallback, WaitForSingleObject, INFINITE, PTP_CALLBACK_INSTANCE, PTP_WAIT,
 };
 
 /// A guest process, from the kernel's side.
@@ -59,8 +63,8 @@ pub struct Guest {
     /// the kernel's memory, and once it last held none of the files it reads.
     rested: AtomicU64,
     rested_files: AtomicU64,
-    /// How far its own memory was put away.
-    away: Mutex<Away>,
+    /// How much the process had worked before all of its own memory was last put away.
+    away: Mutex<Option<u64>>,
     /// Counts the process among those the kernel let go of from when this goes until it ended.
     _left: Option<LetGo>,
     /// The process lives while this does: it ends when the kernel's side drops it, and when
@@ -73,8 +77,42 @@ pub struct Guest {
     _bell: Bell,
     /// The process's end, and the channels of its threads that it closes.
     watch: Watch,
+    /// The thread that is to be the process's next one, and what is told as it is there.
+    waits: Mutex<NextThread>,
+    next_made: Condvar,
+    /// Who asks the host for names and the ways of proxies for the process.
+    answers: Answers,
     /// How long each step of its start took ([`crate::guests::Process::start_steps`]).
     steps: String,
+}
+
+/// The thread of a process's that waits to be its next one. There is one at most.
+#[derive(Default)]
+struct NextThread {
+    /// Its channel. One that waited for long is gone, and only its channel is here still.
+    channel: Option<Arc<Channel>>,
+    /// One is being made.
+    made: bool,
+    /// A thread of the process ended since the last one began: those that end are the next ones then, and none is
+    /// made ahead.
+    ended: bool,
+}
+
+/// Has a thread of the host's own pool run `work`. When the host has none, nothing runs, and `work` is dropped.
+fn beside(work: impl FnOnce() + Send + 'static) {
+    type Work = Box<dyn FnOnce() + Send>;
+    unsafe extern "system" fn runs(_: PTP_CALLBACK_INSTANCE, work: *mut std::ffi::c_void) {
+        // SAFETY: the box that was given away below, once.
+        let work = unsafe { Box::from_raw(work.cast::<Work>()) };
+        // Nothing may unwind into the host's code.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+    }
+    let work: *mut Work = Box::into_raw(Box::new(Box::new(work)));
+    // SAFETY: the callback takes the box, and nothing here uses it any more.
+    if unsafe { TrySubmitThreadpoolCallback(Some(runs), work.cast(), null()) } == 0 {
+        // SAFETY: nobody else has it.
+        drop(unsafe { Box::from_raw(work) });
+    }
 }
 
 /// The host processes of guest processes that the kernel let go of and that have not ended yet: the
@@ -125,16 +163,6 @@ impl Ending {
 /// The kernel's hold on a process, for the count of those it let go of.
 struct LetGo(Arc<Ending>);
 
-/// How far a process's own memory was put away.
-#[derive(Default)]
-struct Away {
-    /// Where to go on, 0 to begin.
-    at: u64,
-    /// What it had worked as the round that is under way began, and as the last whole one did.
-    began: Option<u64>,
-    worked: Option<u64>,
-}
-
 impl Drop for LetGo {
     fn drop(&mut self) {
         let Ending { ends, state } = &*self.0;
@@ -177,9 +205,9 @@ impl Steps {
 }
 
 /// The bell of a guest process: an event that it sets when a thread asks that the kernel's side let
-/// go ([`Channel::let_go`]). The host's thread pool waits for it, as for the process's end, and calls
+/// go ([`Channel::let_go`]). Who answers names for one has a bell too ([`Answers`]). The host's thread pool waits for it, as for the process's end, and calls
 /// what the kernel's side gave for all processes ([`Asked`]). Dropped, nothing more is heard of it.
-struct Bell(Arc<Rung>);
+pub(crate) struct Bell(Arc<Rung>);
 
 struct Rung {
     event: OwnedHandle,
@@ -195,7 +223,12 @@ impl Rung {
 }
 
 impl Bell {
-    fn new(asked: &Asked) -> Result<Self> {
+    /// This process's handle of the event, to give another one that sets it.
+    pub(crate) fn handle(&self) -> usize {
+        self.0.event() as usize
+    }
+
+    pub(crate) fn new(asked: &Asked) -> Result<Self> {
         // SAFETY: an event without a name that wakes one wait each time it is set, this
         // function's own.
         let event = unsafe {
@@ -427,6 +460,7 @@ pub struct Waiting {
     start: Start,
     watch: Watch,
     pid: u32,
+    answers: Answers,
     steps: Steps,
 }
 
@@ -440,7 +474,7 @@ impl Waiting {
         pool: &Arc<Pool>,
         asked: &Asked,
         kernel: [u64; crate::start::KERNEL],
-        rings: &[usize],
+        rings: &[Ring],
         ahead: bool,
     ) -> Result<Self> {
         let mut steps = Steps::new();
@@ -489,7 +523,7 @@ impl Waiting {
             barriers: 0,
             kernel,
             rings: (rings.iter())
-                .map(|&ring| peer.give(ring, Right::Set))
+                .map(|ring| peer.give(ring.number, right_of(ring)))
                 .collect::<Result<_>>()?,
             platform,
         };
@@ -510,6 +544,7 @@ impl Waiting {
             start,
             watch,
             pid,
+            answers: Answers::new(program.to_path_buf()),
             steps,
         })
     }
@@ -517,6 +552,12 @@ impl Waiting {
     /// The process may be another child's once its program ended ([`Start::empties`]).
     pub fn empties(mut self, empties: bool) -> Self {
         self.start.empties = empties;
+        self
+    }
+
+    /// The process is an app's, whose program is `program`.
+    pub fn of_app(mut self, program: &Program) -> Self {
+        self.answers = Answers::of_app(program.file.clone(), program.above.clone());
         self
     }
 
@@ -552,6 +593,8 @@ impl Waiting {
         self.steps.done("its line");
         let mut pieces = Pieces::default();
         pieces.give(piece, made);
+        // Nobody answers for a process that ended, whoever has this one still.
+        self.watch.keep(self.answers.end_with());
         Ok(Guest {
             steps: self.steps.text,
             channel: self.channel,
@@ -564,7 +607,10 @@ impl Waiting {
             pieces: Mutex::new(pieces),
             rested: AtomicU64::new(0),
             rested_files: AtomicU64::new(0),
+            waits: Mutex::default(),
+            next_made: Condvar::new(),
             away: Mutex::default(),
+            answers: self.answers,
             _left: None,
             _tie: self.tie,
             control: Controls::new(self.control, self.watch.child().clone()),
@@ -752,27 +798,9 @@ impl Guest {
         self.peer.take(file as usize);
     }
 
-    /// Has the process answer names that a program asks for, in datagrams or in a stream, and
-    /// returns the kernel's end of the pipe they go over: each question and each answer behind
-    /// its length in two bytes. The end comes when the process cannot answer.
-    pub fn names(&self, datagrams: bool) -> Result<OwnedHandle> {
-        let (ours, theirs) = names::pair()?;
-        let pipe = self.peer.give(names::value(&theirs), Right::Talk)?;
-        if !self.control.ask(Reply::Names(Names { pipe, datagrams })) {
-            return Err(std::io::ErrorKind::BrokenPipe.into());
-        }
-        Ok(ours)
-    }
-
-    /// Has the process find the way for the requests that a program sends to a proxy, and returns
-    /// the kernel's end of the pipe they go over ([`dsx_kernel::links::Links::through`]).
-    pub fn proxy(&self) -> Result<OwnedHandle> {
-        let (ours, theirs) = names::pair()?;
-        let pipe = self.peer.give(names::value(&theirs), Right::Talk)?;
-        if !self.control.ask(Reply::Proxy(pipe)) {
-            return Err(std::io::ErrorKind::BrokenPipe.into());
-        }
-        Ok(ours)
+    /// Who asks the host for names and the ways of proxies for the process.
+    pub fn answers(&self) -> &Answers {
+        &self.answers
     }
 
     /// The pages that the process holds of files, by its own handles of them, and of the kernel's
@@ -803,11 +831,6 @@ impl Guest {
         File::from(ours).read(&mut [0]).map(drop)
     }
 
-    /// A handle of this process's own to what the process has as `handle`.
-    pub fn fetch(&self, handle: usize) -> Result<usize> {
-        self.peer.fetch(handle)
-    }
-
     /// Waits for the process to end and returns how it ended.
     pub fn wait(self) -> Result<ExitStatus> {
         self.watch.wait()
@@ -833,8 +856,93 @@ impl crate::guests::Process for Guest {
         Guest::thread(self)
     }
 
+    fn waits_on(&self, thread: &Arc<Channel>) -> bool {
+        let mut waits = locked(&self.waits);
+        waits.ended = true;
+        let one = waits.made || waits.channel.as_ref().is_some_and(|it| !it.closed());
+        if one || thread.closed() || self.control.is_over() {
+            return false;
+        }
+        waits.channel = Some(thread.clone());
+        true
+    }
+
+    fn waiting(&self) -> Option<(Arc<Channel>, u32)> {
+        let channel = {
+            let waits = locked(&self.waits);
+            // One that is being made is there sooner than another one would be.
+            let waits = self.next_made.wait_while(waits, |it| it.made);
+            let mut waits = waits.unwrap_or_else(|held| held.into_inner());
+            waits.channel.take()?
+        };
+        // It says so as soon as it is done with the thread that ended. `None` when it went, or the process.
+        let said = channel.next()?;
+        let Request::Start { place } = said else {
+            let said = said.told();
+            crate::guests::Process::end(
+                self,
+                &format!("a thread was told to be the next one, and said {said}"),
+            );
+            return None;
+        };
+        // What the last one ran at the end is not the next one's.
+        channel.ran();
+        #[cfg(feature = "settle-dump")]
+        channel.counts_anew();
+        Some((channel, place))
+    }
+
+    fn makes_next(self: Arc<Self>) {
+        {
+            let mut waits = locked(&self.waits);
+            let one = waits.made || waits.channel.as_ref().is_some_and(|it| !it.closed());
+            if std::mem::take(&mut waits.ended) || one || self.control.is_over() {
+                return;
+            }
+            waits.made = true;
+        }
+        /// Says that nobody makes one any more, also when nobody did.
+        struct Made(Arc<Guest>, Option<Arc<Channel>>);
+        impl Made {
+            fn is(&mut self, channel: Option<Arc<Channel>>) {
+                self.1 = channel;
+            }
+        }
+        impl Drop for Made {
+            fn drop(&mut self) {
+                let mut waits = locked(&self.0.waits);
+                waits.made = false;
+                waits.channel = self.1.take();
+                self.0.next_made.notify_all();
+            }
+        }
+        let mut made = Made(self, None);
+        beside(move || {
+            let channel = Guest::thread(&made.0).ok();
+            made.is(channel);
+        });
+    }
+
+    fn waits_no_more(&self) -> Option<Arc<Channel>> {
+        let waits = locked(&self.waits);
+        // One that is being made belongs to the program that ends too, and is there in a moment.
+        let waits = self.next_made.wait_while(waits, |it| it.made);
+        let mut waits = waits.unwrap_or_else(|held| held.into_inner());
+        waits.channel.take()
+    }
+
+    fn none_waits(&self) {
+        if let Some((channel, _)) = self.waiting() {
+            channel.reply(Reply::End);
+        }
+    }
+
     fn settle(&self) -> bool {
         Guest::settle(self)
+    }
+
+    fn is_told_to_end(&self) -> bool {
+        self.control.is_over()
     }
 
     #[cfg(feature = "settle-dump")]
@@ -878,7 +986,8 @@ impl crate::guests::Process for Guest {
     }
 
     fn over(&self) {
-        super::over(self.watch.child())
+        super::over(self.watch.child());
+        self.control.over();
     }
 
     fn stop(&self, place: u32) {
@@ -886,6 +995,7 @@ impl crate::guests::Process for Guest {
     }
 
     fn give_level(&self, level: Level) -> Result<()> {
+        self.answers.give_level(level);
         // The child's own handle, which stays this process's as long as the child is held.
         crate::priority::give(locked(&self.watch.0.child).as_handle(), level)
     }
@@ -988,8 +1098,19 @@ impl crate::guests::Process for Guest {
         self.pieces().renew()
     }
 
-    fn emptied(&self) {
-        *self.pieces() = Pieces::default();
+    fn emptied(&self, went: Option<&[u64]>) {
+        match went {
+            Some(went) => self.pieces().empty(went),
+            None => *self.pieces() = Pieces::default(),
+        }
+    }
+
+    fn drop_old_pieces(&self, pool: &Pool) -> Vec<u64> {
+        // Looked up first: whoever gives a piece holds the pool's and then these.
+        let now: BTreeMap<u64, u64> = (Guest::given(self).into_iter())
+            .filter_map(|at| Some((at, pool.piece(at)?.1)))
+            .collect();
+        self.pieces().drop_old(|at| now.get(&at).copied())
     }
 
     fn piece_gone(&self, piece: u64, made: u64) -> bool {
@@ -997,6 +1118,11 @@ impl crate::guests::Process for Guest {
     }
 
     fn piece_shut(&self, piece: u64) -> Option<bool> {
+        #[cfg(feature = "settle-dump")]
+        if dsx_kernel::pressure::pieces_are_told() {
+            // As one that is not there: the process is waited for until it let go of it.
+            return Some(false);
+        }
         (self.pool_at != 0).then(|| self.peer.take_piece(self.pool_at + piece))
     }
 
@@ -1020,22 +1146,18 @@ impl crate::guests::Process for Guest {
         self.peer.worked()
     }
 
-    fn put_away(&self, most: u64) -> Result<u64> {
+    fn put_away(&self, goes_on: &dyn Fn() -> bool) -> Result<(u64, bool)> {
         let worked = self.peer.worked();
         let mut away = self.away.lock().unwrap_or_else(|held| held.into_inner());
-        if away.at == 0 {
-            if worked.is_some() && worked == away.worked {
-                return Ok(0);
-            }
-            away.began = worked;
+        if worked.is_some() && worked == *away {
+            return Ok((0, true));
         }
-        let (gone, next) = self.peer.put_away(away.at, most)?;
-        away.at = next.unwrap_or(0);
-        if next.is_none() {
+        let (gone, whole) = self.peer.put_all_away(goes_on)?;
+        if whole {
             // What it had worked as this began: it may have touched some of it again meanwhile.
-            away.worked = away.began;
+            *away = worked;
         }
-        Ok(gone)
+        Ok((gone, whole))
     }
 
     fn let_go(&self) -> bool {
@@ -1074,18 +1196,24 @@ impl crate::guests::Process for Guest {
     }
 
     fn names(&self, datagrams: bool) -> Result<PipeEnd> {
-        Ok((Guest::names(self, datagrams)?.into_raw_handle() as usize).into())
+        self.answers.names(datagrams)
     }
 
     fn proxy(self: Arc<Self>) -> Result<(PipeEnd, Fetch)> {
-        let pipe = Guest::proxy(&self)?.into_raw_handle() as usize;
-        let fetch = Box::new(move |socket| Guest::fetch(&self, socket).map(Fetched::Own));
-        Ok((pipe.into(), fetch))
+        self.answers.proxy()
     }
 }
 
 /// The process's own handles of `channel`: it sets the event the kernel sleeps on, and sleeps on
 /// the other.
+/// What a guest's process may do with `ring`. A thread of it that sleeps in a processor's place waits for one.
+fn right_of(ring: &Ring) -> Right {
+    match ring.is_slept_on {
+        true => Right::SetAndWait,
+        false => Right::Set,
+    }
+}
+
 fn give(peer: &Peer, channel: &Channel) -> Result<[usize; 3]> {
     let [call, kernel, caller] = channel.handles();
     Ok([

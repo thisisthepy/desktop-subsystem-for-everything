@@ -1,0 +1,401 @@
+# NVIDIA's cuBLAS and cuBLASLt as DSL carries them (libcublas.so.12, libcublasLt.so.12), beside the
+# driver API of cuda.calls, whose types these are. How a line is read is said in src/generate.rs. The
+# names and arguments are those of NVIDIA's public documentation.
+#
+# Those that are here are all that PyTorch 2.9.1 and 2.16.0 and TensorFlow 2.22.1 call. Matrices are the device's: only their
+# addresses go to the host. A `scalar` is one number of the program's, or the address of one that the
+# device has, as the program said for the handle (cublasSetPointerMode).
+
+# As cublasStatus_t says them.
+errors unsupported=15 handle=7 invalid=7 lost=14 nothing=1
+
+struct cuComplex 8
+struct cuDoubleComplex 16
+struct cublasLtMatmulAlgo 64
+struct cublasLtMatmulHeuristicResult 96
+# This table's own: how A and B are turned, m, n and k.
+struct cublasShape 20
+
+guest cublasGemmEx (handle: cublasHandle, transa: u32, transb: u32, m: i32, n: i32, k: i32, alpha: ptr, A: ptr, Atype: u32, lda: i32, B: ptr, Btype: u32, ldb: i32, beta: ptr, C: ptr, Ctype: u32, ldc: i32, computeType: u32, algo: u32)
+guest cublasGemmStridedBatchedEx (handle: cublasHandle, transa: u32, transb: u32, m: i32, n: i32, k: i32, alpha: ptr, A: ptr, Atype: u32, lda: i32, strideA: i64, B: ptr, Btype: u32, ldb: i32, strideB: i64, beta: ptr, C: ptr, Ctype: u32, ldc: i32, strideC: i64, batchCount: i32, computeType: u32, algo: u32)
+call cublasGetMathMode sync (handle: cublasHandle, mode: out u32)
+guest cublasGetMatrixAsync (rows: i32, cols: i32, elemSize: i32, A: ptr, lda: i32, B: ptr, ldb: i32, stream: CUstream)
+call cublasGetPointerMode_v2 sync (handle: cublasHandle, mode: out u32)
+guest cublasGetVectorAsync (n: i32, elemSize: i32, devicePtr: ptr, incx: i32, hostPtr: ptr, incy: i32, stream: CUstream)
+call cublasIcamax_v2 sync (handle: cublasHandle, n: i32, x: CUdeviceptr, incx: i32, result: scalar out i32)
+call cublasIcamin_v2 sync (handle: cublasHandle, n: i32, x: CUdeviceptr, incx: i32, result: scalar out i32)
+call cublasIdamax_v2 sync (handle: cublasHandle, n: i32, x: CUdeviceptr, incx: i32, result: scalar out i32)
+call cublasIdamin_v2 sync (handle: cublasHandle, n: i32, x: CUdeviceptr, incx: i32, result: scalar out i32)
+call cublasIsamax_v2 sync (handle: cublasHandle, n: i32, x: CUdeviceptr, incx: i32, result: scalar out i32)
+call cublasIsamin_v2 sync (handle: cublasHandle, n: i32, x: CUdeviceptr, incx: i32, result: scalar out i32)
+call cublasIzamax_v2 sync (handle: cublasHandle, n: i32, x: CUdeviceptr, incx: i32, result: scalar out i32)
+call cublasIzamin_v2 sync (handle: cublasHandle, n: i32, x: CUdeviceptr, incx: i32, result: scalar out i32)
+call cublasDasum_v2 sync (handle: cublasHandle, n: i32, x: CUdeviceptr, incx: i32, result: scalar out f64)
+call cublasSasum_v2 sync (handle: cublasHandle, n: i32, x: CUdeviceptr, incx: i32, result: scalar out f32)
+call cublasCaxpy_v2 sync (handle: cublasHandle, n: i32, alpha: scalar cuComplex, x: CUdeviceptr, incx: i32, y: CUdeviceptr, incy: i32)
+call cublasDaxpy_v2 sync (handle: cublasHandle, n: i32, alpha: scalar f64, x: CUdeviceptr, incx: i32, y: CUdeviceptr, incy: i32)
+call cublasSaxpy_v2 sync (handle: cublasHandle, n: i32, alpha: scalar f32, x: CUdeviceptr, incx: i32, y: CUdeviceptr, incy: i32)
+call cublasZaxpy_v2 sync (handle: cublasHandle, n: i32, alpha: scalar cuDoubleComplex, x: CUdeviceptr, incx: i32, y: CUdeviceptr, incy: i32)
+call cublasScasum_v2 sync (handle: cublasHandle, n: i32, x: CUdeviceptr, incx: i32, result: scalar out f32)
+call cublasScnrm2_v2 sync (handle: cublasHandle, n: i32, x: CUdeviceptr, incx: i32, result: scalar out f32)
+call cublasCcopy_v2 sync (handle: cublasHandle, n: i32, x: CUdeviceptr, incx: i32, y: CUdeviceptr, incy: i32)
+call cublasDcopy_v2 sync (handle: cublasHandle, n: i32, x: CUdeviceptr, incx: i32, y: CUdeviceptr, incy: i32)
+call cublasScopy_v2 sync (handle: cublasHandle, n: i32, x: CUdeviceptr, incx: i32, y: CUdeviceptr, incy: i32)
+call cublasZcopy_v2 sync (handle: cublasHandle, n: i32, x: CUdeviceptr, incx: i32, y: CUdeviceptr, incy: i32)
+call cublasDdot_v2 sync (handle: cublasHandle, n: i32, x: CUdeviceptr, incx: i32, y: CUdeviceptr, incy: i32, result: scalar out f64)
+call cublasSdot_v2 sync (handle: cublasHandle, n: i32, x: CUdeviceptr, incx: i32, y: CUdeviceptr, incy: i32, result: scalar out f32)
+call cublasCdotc_v2 sync (handle: cublasHandle, n: i32, x: CUdeviceptr, incx: i32, y: CUdeviceptr, incy: i32, result: scalar out cuComplex)
+call cublasZdotc_v2 sync (handle: cublasHandle, n: i32, x: CUdeviceptr, incx: i32, y: CUdeviceptr, incy: i32, result: scalar out cuDoubleComplex)
+call cublasCdotu_v2 sync (handle: cublasHandle, n: i32, x: CUdeviceptr, incx: i32, y: CUdeviceptr, incy: i32, result: scalar out cuComplex)
+call cublasZdotu_v2 sync (handle: cublasHandle, n: i32, x: CUdeviceptr, incx: i32, y: CUdeviceptr, incy: i32, result: scalar out cuDoubleComplex)
+call cublasZdrot_v2 sync (handle: cublasHandle, n: i32, x: CUdeviceptr, incx: i32, y: CUdeviceptr, incy: i32, c: scalar f64, s: scalar f64)
+call cublasZdscal_v2 sync (handle: cublasHandle, n: i32, alpha: scalar f64, x: CUdeviceptr, incx: i32)
+bent cublasDestroy_v2 sync (handle: drop cublasHandle)
+call cublasSetMathMode sync (handle: cublasHandle, mode: u32)
+guest cublasSetMatrixAsync (rows: i32, cols: i32, elemSize: i32, A: ptr, lda: i32, B: ptr, ldb: i32, stream: CUstream)
+bent cublasSetPointerMode_v2 sync (handle: cublasHandle, mode: u32)
+bent cublasSetStream_v2 sync (handle: cublasHandle, streamId: CUstream)
+guest cublasSetVectorAsync (n: i32, elemSize: i32, hostPtr: ptr, incx: i32, devicePtr: ptr, incy: i32, stream: CUstream)
+call cublasSetWorkspace_v2 sync (handle: cublasHandle, workspace: CUdeviceptr, workspaceSizeInBytes: usize)
+call cublasCgelsBatched sync (handle: cublasHandle, trans: u32, m: i32, n: i32, nrhs: i32, Aarray: CUdeviceptr, lda: i32, Carray: CUdeviceptr, ldc: i32, info: out i32, devInfoArray: CUdeviceptr, batchSize: i32)
+call cublasDgelsBatched sync (handle: cublasHandle, trans: u32, m: i32, n: i32, nrhs: i32, Aarray: CUdeviceptr, lda: i32, Carray: CUdeviceptr, ldc: i32, info: out i32, devInfoArray: CUdeviceptr, batchSize: i32)
+call cublasSgelsBatched sync (handle: cublasHandle, trans: u32, m: i32, n: i32, nrhs: i32, Aarray: CUdeviceptr, lda: i32, Carray: CUdeviceptr, ldc: i32, info: out i32, devInfoArray: CUdeviceptr, batchSize: i32)
+call cublasZgelsBatched sync (handle: cublasHandle, trans: u32, m: i32, n: i32, nrhs: i32, Aarray: CUdeviceptr, lda: i32, Carray: CUdeviceptr, ldc: i32, info: out i32, devInfoArray: CUdeviceptr, batchSize: i32)
+call cublasCgemmBatched sync (handle: cublasHandle, transa: u32, transb: u32, m: i32, n: i32, k: i32, alpha: scalar cuComplex, Aarray: CUdeviceptr, lda: i32, Barray: CUdeviceptr, ldb: i32, beta: scalar cuComplex, Carray: CUdeviceptr, ldc: i32, batchCount: i32)
+call cublasDgemmBatched sync (handle: cublasHandle, transa: u32, transb: u32, m: i32, n: i32, k: i32, alpha: scalar f64, Aarray: CUdeviceptr, lda: i32, Barray: CUdeviceptr, ldb: i32, beta: scalar f64, Carray: CUdeviceptr, ldc: i32, batchCount: i32)
+call cublasSgemmBatched sync (handle: cublasHandle, transa: u32, transb: u32, m: i32, n: i32, k: i32, alpha: scalar f32, Aarray: CUdeviceptr, lda: i32, Barray: CUdeviceptr, ldb: i32, beta: scalar f32, Carray: CUdeviceptr, ldc: i32, batchCount: i32)
+call cublasZgemmBatched sync (handle: cublasHandle, transa: u32, transb: u32, m: i32, n: i32, k: i32, alpha: scalar cuDoubleComplex, Aarray: CUdeviceptr, lda: i32, Barray: CUdeviceptr, ldb: i32, beta: scalar cuDoubleComplex, Carray: CUdeviceptr, ldc: i32, batchCount: i32)
+call cublasSgemmEx sync (handle: cublasHandle, transa: u32, transb: u32, m: i32, n: i32, k: i32, alpha: scalar f32, A: CUdeviceptr, Atype: u32, lda: i32, B: CUdeviceptr, Btype: u32, ldb: i32, beta: scalar f32, C: CUdeviceptr, Ctype: u32, ldc: i32)
+call cublasCgemmStridedBatched sync (handle: cublasHandle, transa: u32, transb: u32, m: i32, n: i32, k: i32, alpha: scalar cuComplex, A: CUdeviceptr, lda: i32, strideA: i64, B: CUdeviceptr, ldb: i32, strideB: i64, beta: scalar cuComplex, C: CUdeviceptr, ldc: i32, strideC: i64, batchCount: i32)
+call cublasDgemmStridedBatched sync (handle: cublasHandle, transa: u32, transb: u32, m: i32, n: i32, k: i32, alpha: scalar f64, A: CUdeviceptr, lda: i32, strideA: i64, B: CUdeviceptr, ldb: i32, strideB: i64, beta: scalar f64, C: CUdeviceptr, ldc: i32, strideC: i64, batchCount: i32)
+call cublasSgemmStridedBatched sync (handle: cublasHandle, transa: u32, transb: u32, m: i32, n: i32, k: i32, alpha: scalar f32, A: CUdeviceptr, lda: i32, strideA: i64, B: CUdeviceptr, ldb: i32, strideB: i64, beta: scalar f32, C: CUdeviceptr, ldc: i32, strideC: i64, batchCount: i32)
+call cublasZgemmStridedBatched sync (handle: cublasHandle, transa: u32, transb: u32, m: i32, n: i32, k: i32, alpha: scalar cuDoubleComplex, A: CUdeviceptr, lda: i32, strideA: i64, B: CUdeviceptr, ldb: i32, strideB: i64, beta: scalar cuDoubleComplex, C: CUdeviceptr, ldc: i32, strideC: i64, batchCount: i32)
+call cublasCgemm_v2 sync (handle: cublasHandle, transa: u32, transb: u32, m: i32, n: i32, k: i32, alpha: scalar cuComplex, A: CUdeviceptr, lda: i32, B: CUdeviceptr, ldb: i32, beta: scalar cuComplex, C: CUdeviceptr, ldc: i32)
+call cublasDgemm_v2 sync (handle: cublasHandle, transa: u32, transb: u32, m: i32, n: i32, k: i32, alpha: scalar f64, A: CUdeviceptr, lda: i32, B: CUdeviceptr, ldb: i32, beta: scalar f64, C: CUdeviceptr, ldc: i32)
+call cublasSgemm_v2 sync (handle: cublasHandle, transa: u32, transb: u32, m: i32, n: i32, k: i32, alpha: scalar f32, A: CUdeviceptr, lda: i32, B: CUdeviceptr, ldb: i32, beta: scalar f32, C: CUdeviceptr, ldc: i32)
+call cublasZgemm_v2 sync (handle: cublasHandle, transa: u32, transb: u32, m: i32, n: i32, k: i32, alpha: scalar cuDoubleComplex, A: CUdeviceptr, lda: i32, B: CUdeviceptr, ldb: i32, beta: scalar cuDoubleComplex, C: CUdeviceptr, ldc: i32)
+call cublasCgemv_v2 sync (handle: cublasHandle, trans: u32, m: i32, n: i32, alpha: scalar cuComplex, A: CUdeviceptr, lda: i32, x: CUdeviceptr, incx: i32, beta: scalar cuComplex, y: CUdeviceptr, incy: i32)
+call cublasDgemv_v2 sync (handle: cublasHandle, trans: u32, m: i32, n: i32, alpha: scalar f64, A: CUdeviceptr, lda: i32, x: CUdeviceptr, incx: i32, beta: scalar f64, y: CUdeviceptr, incy: i32)
+call cublasSgemv_v2 sync (handle: cublasHandle, trans: u32, m: i32, n: i32, alpha: scalar f32, A: CUdeviceptr, lda: i32, x: CUdeviceptr, incx: i32, beta: scalar f32, y: CUdeviceptr, incy: i32)
+call cublasZgemv_v2 sync (handle: cublasHandle, trans: u32, m: i32, n: i32, alpha: scalar cuDoubleComplex, A: CUdeviceptr, lda: i32, x: CUdeviceptr, incx: i32, beta: scalar cuDoubleComplex, y: CUdeviceptr, incy: i32)
+call cublasCgeqrfBatched sync (handle: cublasHandle, m: i32, n: i32, Aarray: CUdeviceptr, lda: i32, TauArray: CUdeviceptr, info: out i32, batchSize: i32)
+call cublasDgeqrfBatched sync (handle: cublasHandle, m: i32, n: i32, Aarray: CUdeviceptr, lda: i32, TauArray: CUdeviceptr, info: out i32, batchSize: i32)
+call cublasSgeqrfBatched sync (handle: cublasHandle, m: i32, n: i32, Aarray: CUdeviceptr, lda: i32, TauArray: CUdeviceptr, info: out i32, batchSize: i32)
+call cublasZgeqrfBatched sync (handle: cublasHandle, m: i32, n: i32, Aarray: CUdeviceptr, lda: i32, TauArray: CUdeviceptr, info: out i32, batchSize: i32)
+call cublasDger_v2 sync (handle: cublasHandle, m: i32, n: i32, alpha: scalar f64, x: CUdeviceptr, incx: i32, y: CUdeviceptr, incy: i32, A: CUdeviceptr, lda: i32)
+call cublasSger_v2 sync (handle: cublasHandle, m: i32, n: i32, alpha: scalar f32, x: CUdeviceptr, incx: i32, y: CUdeviceptr, incy: i32, A: CUdeviceptr, lda: i32)
+call cublasCgerc_v2 sync (handle: cublasHandle, m: i32, n: i32, alpha: scalar cuComplex, x: CUdeviceptr, incx: i32, y: CUdeviceptr, incy: i32, A: CUdeviceptr, lda: i32)
+call cublasZgerc_v2 sync (handle: cublasHandle, m: i32, n: i32, alpha: scalar cuDoubleComplex, x: CUdeviceptr, incx: i32, y: CUdeviceptr, incy: i32, A: CUdeviceptr, lda: i32)
+call cublasCgeru_v2 sync (handle: cublasHandle, m: i32, n: i32, alpha: scalar cuComplex, x: CUdeviceptr, incx: i32, y: CUdeviceptr, incy: i32, A: CUdeviceptr, lda: i32)
+call cublasZgeru_v2 sync (handle: cublasHandle, m: i32, n: i32, alpha: scalar cuDoubleComplex, x: CUdeviceptr, incx: i32, y: CUdeviceptr, incy: i32, A: CUdeviceptr, lda: i32)
+call cublasCgetrfBatched sync (handle: cublasHandle, n: i32, A: CUdeviceptr, lda: i32, P: CUdeviceptr, info: CUdeviceptr, batchSize: i32)
+call cublasDgetrfBatched sync (handle: cublasHandle, n: i32, A: CUdeviceptr, lda: i32, P: CUdeviceptr, info: CUdeviceptr, batchSize: i32)
+call cublasSgetrfBatched sync (handle: cublasHandle, n: i32, A: CUdeviceptr, lda: i32, P: CUdeviceptr, info: CUdeviceptr, batchSize: i32)
+call cublasZgetrfBatched sync (handle: cublasHandle, n: i32, A: CUdeviceptr, lda: i32, P: CUdeviceptr, info: CUdeviceptr, batchSize: i32)
+call cublasCgetrsBatched sync (handle: cublasHandle, trans: u32, n: i32, nrhs: i32, Aarray: CUdeviceptr, lda: i32, devIpiv: CUdeviceptr, Barray: CUdeviceptr, ldb: i32, info: out i32, batchSize: i32)
+call cublasDgetrsBatched sync (handle: cublasHandle, trans: u32, n: i32, nrhs: i32, Aarray: CUdeviceptr, lda: i32, devIpiv: CUdeviceptr, Barray: CUdeviceptr, ldb: i32, info: out i32, batchSize: i32)
+call cublasSgetrsBatched sync (handle: cublasHandle, trans: u32, n: i32, nrhs: i32, Aarray: CUdeviceptr, lda: i32, devIpiv: CUdeviceptr, Barray: CUdeviceptr, ldb: i32, info: out i32, batchSize: i32)
+call cublasZgetrsBatched sync (handle: cublasHandle, trans: u32, n: i32, nrhs: i32, Aarray: CUdeviceptr, lda: i32, devIpiv: CUdeviceptr, Barray: CUdeviceptr, ldb: i32, info: out i32, batchSize: i32)
+call cublasChemm_v2 sync (handle: cublasHandle, side: u32, uplo: u32, m: i32, n: i32, alpha: scalar cuComplex, A: CUdeviceptr, lda: i32, B: CUdeviceptr, ldb: i32, beta: scalar cuComplex, C: CUdeviceptr, ldc: i32)
+call cublasZhemm_v2 sync (handle: cublasHandle, side: u32, uplo: u32, m: i32, n: i32, alpha: scalar cuDoubleComplex, A: CUdeviceptr, lda: i32, B: CUdeviceptr, ldb: i32, beta: scalar cuDoubleComplex, C: CUdeviceptr, ldc: i32)
+call cublasChemv_v2 sync (handle: cublasHandle, uplo: u32, n: i32, alpha: scalar cuComplex, A: CUdeviceptr, lda: i32, x: CUdeviceptr, incx: i32, beta: scalar cuComplex, y: CUdeviceptr, incy: i32)
+call cublasZhemv_v2 sync (handle: cublasHandle, uplo: u32, n: i32, alpha: scalar cuDoubleComplex, A: CUdeviceptr, lda: i32, x: CUdeviceptr, incx: i32, beta: scalar cuDoubleComplex, y: CUdeviceptr, incy: i32)
+call cublasCher2_v2 sync (handle: cublasHandle, uplo: u32, n: i32, alpha: scalar cuComplex, x: CUdeviceptr, incx: i32, y: CUdeviceptr, incy: i32, A: CUdeviceptr, lda: i32)
+call cublasZher2_v2 sync (handle: cublasHandle, uplo: u32, n: i32, alpha: scalar cuDoubleComplex, x: CUdeviceptr, incx: i32, y: CUdeviceptr, incy: i32, A: CUdeviceptr, lda: i32)
+call cublasCher2k_v2 sync (handle: cublasHandle, uplo: u32, trans: u32, n: i32, k: i32, alpha: scalar cuComplex, A: CUdeviceptr, lda: i32, B: CUdeviceptr, ldb: i32, beta: scalar f32, C: CUdeviceptr, ldc: i32)
+call cublasZher2k_v2 sync (handle: cublasHandle, uplo: u32, trans: u32, n: i32, k: i32, alpha: scalar cuDoubleComplex, A: CUdeviceptr, lda: i32, B: CUdeviceptr, ldb: i32, beta: scalar f64, C: CUdeviceptr, ldc: i32)
+call cublasCher_v2 sync (handle: cublasHandle, uplo: u32, n: i32, alpha: scalar f32, x: CUdeviceptr, incx: i32, A: CUdeviceptr, lda: i32)
+call cublasZher_v2 sync (handle: cublasHandle, uplo: u32, n: i32, alpha: scalar f64, x: CUdeviceptr, incx: i32, A: CUdeviceptr, lda: i32)
+call cublasCherk_v2 sync (handle: cublasHandle, uplo: u32, trans: u32, n: i32, k: i32, alpha: scalar f32, A: CUdeviceptr, lda: i32, beta: scalar f32, C: CUdeviceptr, ldc: i32)
+call cublasZherk_v2 sync (handle: cublasHandle, uplo: u32, trans: u32, n: i32, k: i32, alpha: scalar f64, A: CUdeviceptr, lda: i32, beta: scalar f64, C: CUdeviceptr, ldc: i32)
+call cublasDnrm2_v2 sync (handle: cublasHandle, n: i32, x: CUdeviceptr, incx: i32, result: scalar out f64)
+call cublasSnrm2_v2 sync (handle: cublasHandle, n: i32, x: CUdeviceptr, incx: i32, result: scalar out f32)
+guest cublasDotEx (handle: cublasHandle, n: i32, x: ptr, xType: u32, incx: i32, y: ptr, yType: u32, incy: i32, result: ptr, resultType: u32, executionType: u32)
+call cublasCreate_v2 sync (handle: out cublasHandle)
+call cublasCrot_v2 sync (handle: cublasHandle, n: i32, x: CUdeviceptr, incx: i32, y: CUdeviceptr, incy: i32, c: scalar f32, s: scalar cuComplex)
+call cublasDrot_v2 sync (handle: cublasHandle, n: i32, x: CUdeviceptr, incx: i32, y: CUdeviceptr, incy: i32, c: scalar f64, s: scalar f64)
+call cublasSrot_v2 sync (handle: cublasHandle, n: i32, x: CUdeviceptr, incx: i32, y: CUdeviceptr, incy: i32, c: scalar f32, s: scalar f32)
+call cublasZrot_v2 sync (handle: cublasHandle, n: i32, x: CUdeviceptr, incx: i32, y: CUdeviceptr, incy: i32, c: scalar f64, s: scalar cuDoubleComplex)
+call cublasCrotg_v2 sync (handle: cublasHandle, a: scalar io cuComplex, b: scalar io cuComplex, c: scalar out f32, s: scalar out cuComplex)
+call cublasDrotg_v2 sync (handle: cublasHandle, a: scalar io f64, b: scalar io f64, c: scalar out f64, s: scalar out f64)
+call cublasSrotg_v2 sync (handle: cublasHandle, a: scalar io f32, b: scalar io f32, c: scalar out f32, s: scalar out f32)
+call cublasZrotg_v2 sync (handle: cublasHandle, a: scalar io cuDoubleComplex, b: scalar io cuDoubleComplex, c: scalar out f64, s: scalar out cuDoubleComplex)
+call cublasDrotm_v2 sync (handle: cublasHandle, n: i32, x: CUdeviceptr, incx: i32, y: CUdeviceptr, incy: i32, param: scalar f64[5])
+call cublasSrotm_v2 sync (handle: cublasHandle, n: i32, x: CUdeviceptr, incx: i32, y: CUdeviceptr, incy: i32, param: scalar f32[5])
+call cublasDrotmg_v2 sync (handle: cublasHandle, d1: scalar io f64, d2: scalar io f64, x1: scalar io f64, y1: scalar f64, param: scalar io f64[5])
+call cublasSrotmg_v2 sync (handle: cublasHandle, d1: scalar io f32, d2: scalar io f32, x1: scalar io f32, y1: scalar f32, param: scalar io f32[5])
+call cublasCscal_v2 sync (handle: cublasHandle, n: i32, alpha: scalar cuComplex, x: CUdeviceptr, incx: i32)
+call cublasDscal_v2 sync (handle: cublasHandle, n: i32, alpha: scalar f64, x: CUdeviceptr, incx: i32)
+call cublasSscal_v2 sync (handle: cublasHandle, n: i32, alpha: scalar f32, x: CUdeviceptr, incx: i32)
+call cublasZscal_v2 sync (handle: cublasHandle, n: i32, alpha: scalar cuDoubleComplex, x: CUdeviceptr, incx: i32)
+call cublasCsrot_v2 sync (handle: cublasHandle, n: i32, x: CUdeviceptr, incx: i32, y: CUdeviceptr, incy: i32, c: scalar f32, s: scalar f32)
+call cublasCsscal_v2 sync (handle: cublasHandle, n: i32, alpha: scalar f32, x: CUdeviceptr, incx: i32)
+call cublasCswap_v2 sync (handle: cublasHandle, n: i32, x: CUdeviceptr, incx: i32, y: CUdeviceptr, incy: i32)
+call cublasDswap_v2 sync (handle: cublasHandle, n: i32, x: CUdeviceptr, incx: i32, y: CUdeviceptr, incy: i32)
+call cublasSswap_v2 sync (handle: cublasHandle, n: i32, x: CUdeviceptr, incx: i32, y: CUdeviceptr, incy: i32)
+call cublasZswap_v2 sync (handle: cublasHandle, n: i32, x: CUdeviceptr, incx: i32, y: CUdeviceptr, incy: i32)
+call cublasCsymm_v2 sync (handle: cublasHandle, side: u32, uplo: u32, m: i32, n: i32, alpha: scalar cuComplex, A: CUdeviceptr, lda: i32, B: CUdeviceptr, ldb: i32, beta: scalar cuComplex, C: CUdeviceptr, ldc: i32)
+call cublasDsymm_v2 sync (handle: cublasHandle, side: u32, uplo: u32, m: i32, n: i32, alpha: scalar f64, A: CUdeviceptr, lda: i32, B: CUdeviceptr, ldb: i32, beta: scalar f64, C: CUdeviceptr, ldc: i32)
+call cublasSsymm_v2 sync (handle: cublasHandle, side: u32, uplo: u32, m: i32, n: i32, alpha: scalar f32, A: CUdeviceptr, lda: i32, B: CUdeviceptr, ldb: i32, beta: scalar f32, C: CUdeviceptr, ldc: i32)
+call cublasZsymm_v2 sync (handle: cublasHandle, side: u32, uplo: u32, m: i32, n: i32, alpha: scalar cuDoubleComplex, A: CUdeviceptr, lda: i32, B: CUdeviceptr, ldb: i32, beta: scalar cuDoubleComplex, C: CUdeviceptr, ldc: i32)
+call cublasCsymv_v2 sync (handle: cublasHandle, uplo: u32, n: i32, alpha: scalar cuComplex, A: CUdeviceptr, lda: i32, x: CUdeviceptr, incx: i32, beta: scalar cuComplex, y: CUdeviceptr, incy: i32)
+call cublasDsymv_v2 sync (handle: cublasHandle, uplo: u32, n: i32, alpha: scalar f64, A: CUdeviceptr, lda: i32, x: CUdeviceptr, incx: i32, beta: scalar f64, y: CUdeviceptr, incy: i32)
+call cublasSsymv_v2 sync (handle: cublasHandle, uplo: u32, n: i32, alpha: scalar f32, A: CUdeviceptr, lda: i32, x: CUdeviceptr, incx: i32, beta: scalar f32, y: CUdeviceptr, incy: i32)
+call cublasZsymv_v2 sync (handle: cublasHandle, uplo: u32, n: i32, alpha: scalar cuDoubleComplex, A: CUdeviceptr, lda: i32, x: CUdeviceptr, incx: i32, beta: scalar cuDoubleComplex, y: CUdeviceptr, incy: i32)
+call cublasCsyr2_v2 sync (handle: cublasHandle, uplo: u32, n: i32, alpha: scalar cuComplex, x: CUdeviceptr, incx: i32, y: CUdeviceptr, incy: i32, A: CUdeviceptr, lda: i32)
+call cublasDsyr2_v2 sync (handle: cublasHandle, uplo: u32, n: i32, alpha: scalar f64, x: CUdeviceptr, incx: i32, y: CUdeviceptr, incy: i32, A: CUdeviceptr, lda: i32)
+call cublasSsyr2_v2 sync (handle: cublasHandle, uplo: u32, n: i32, alpha: scalar f32, x: CUdeviceptr, incx: i32, y: CUdeviceptr, incy: i32, A: CUdeviceptr, lda: i32)
+call cublasZsyr2_v2 sync (handle: cublasHandle, uplo: u32, n: i32, alpha: scalar cuDoubleComplex, x: CUdeviceptr, incx: i32, y: CUdeviceptr, incy: i32, A: CUdeviceptr, lda: i32)
+call cublasCsyr2k_v2 sync (handle: cublasHandle, uplo: u32, trans: u32, n: i32, k: i32, alpha: scalar cuComplex, A: CUdeviceptr, lda: i32, B: CUdeviceptr, ldb: i32, beta: scalar cuComplex, C: CUdeviceptr, ldc: i32)
+call cublasDsyr2k_v2 sync (handle: cublasHandle, uplo: u32, trans: u32, n: i32, k: i32, alpha: scalar f64, A: CUdeviceptr, lda: i32, B: CUdeviceptr, ldb: i32, beta: scalar f64, C: CUdeviceptr, ldc: i32)
+call cublasSsyr2k_v2 sync (handle: cublasHandle, uplo: u32, trans: u32, n: i32, k: i32, alpha: scalar f32, A: CUdeviceptr, lda: i32, B: CUdeviceptr, ldb: i32, beta: scalar f32, C: CUdeviceptr, ldc: i32)
+call cublasZsyr2k_v2 sync (handle: cublasHandle, uplo: u32, trans: u32, n: i32, k: i32, alpha: scalar cuDoubleComplex, A: CUdeviceptr, lda: i32, B: CUdeviceptr, ldb: i32, beta: scalar cuDoubleComplex, C: CUdeviceptr, ldc: i32)
+call cublasCsyr_v2 sync (handle: cublasHandle, uplo: u32, n: i32, alpha: scalar cuComplex, x: CUdeviceptr, incx: i32, A: CUdeviceptr, lda: i32)
+call cublasDsyr_v2 sync (handle: cublasHandle, uplo: u32, n: i32, alpha: scalar f64, x: CUdeviceptr, incx: i32, A: CUdeviceptr, lda: i32)
+call cublasSsyr_v2 sync (handle: cublasHandle, uplo: u32, n: i32, alpha: scalar f32, x: CUdeviceptr, incx: i32, A: CUdeviceptr, lda: i32)
+call cublasZsyr_v2 sync (handle: cublasHandle, uplo: u32, n: i32, alpha: scalar cuDoubleComplex, x: CUdeviceptr, incx: i32, A: CUdeviceptr, lda: i32)
+call cublasCsyrk_v2 sync (handle: cublasHandle, uplo: u32, trans: u32, n: i32, k: i32, alpha: scalar cuComplex, A: CUdeviceptr, lda: i32, beta: scalar cuComplex, C: CUdeviceptr, ldc: i32)
+call cublasDsyrk_v2 sync (handle: cublasHandle, uplo: u32, trans: u32, n: i32, k: i32, alpha: scalar f64, A: CUdeviceptr, lda: i32, beta: scalar f64, C: CUdeviceptr, ldc: i32)
+call cublasSsyrk_v2 sync (handle: cublasHandle, uplo: u32, trans: u32, n: i32, k: i32, alpha: scalar f32, A: CUdeviceptr, lda: i32, beta: scalar f32, C: CUdeviceptr, ldc: i32)
+call cublasZsyrk_v2 sync (handle: cublasHandle, uplo: u32, trans: u32, n: i32, k: i32, alpha: scalar cuDoubleComplex, A: CUdeviceptr, lda: i32, beta: scalar cuDoubleComplex, C: CUdeviceptr, ldc: i32)
+call cublasCtrmm_v2 sync (handle: cublasHandle, side: u32, uplo: u32, trans: u32, diag: u32, m: i32, n: i32, alpha: scalar cuComplex, A: CUdeviceptr, lda: i32, B: CUdeviceptr, ldb: i32, C: CUdeviceptr, ldc: i32)
+call cublasDtrmm_v2 sync (handle: cublasHandle, side: u32, uplo: u32, trans: u32, diag: u32, m: i32, n: i32, alpha: scalar f64, A: CUdeviceptr, lda: i32, B: CUdeviceptr, ldb: i32, C: CUdeviceptr, ldc: i32)
+call cublasStrmm_v2 sync (handle: cublasHandle, side: u32, uplo: u32, trans: u32, diag: u32, m: i32, n: i32, alpha: scalar f32, A: CUdeviceptr, lda: i32, B: CUdeviceptr, ldb: i32, C: CUdeviceptr, ldc: i32)
+call cublasZtrmm_v2 sync (handle: cublasHandle, side: u32, uplo: u32, trans: u32, diag: u32, m: i32, n: i32, alpha: scalar cuDoubleComplex, A: CUdeviceptr, lda: i32, B: CUdeviceptr, ldb: i32, C: CUdeviceptr, ldc: i32)
+call cublasCtrmv_v2 sync (handle: cublasHandle, uplo: u32, trans: u32, diag: u32, n: i32, A: CUdeviceptr, lda: i32, x: CUdeviceptr, incx: i32)
+call cublasDtrmv_v2 sync (handle: cublasHandle, uplo: u32, trans: u32, diag: u32, n: i32, A: CUdeviceptr, lda: i32, x: CUdeviceptr, incx: i32)
+call cublasStrmv_v2 sync (handle: cublasHandle, uplo: u32, trans: u32, diag: u32, n: i32, A: CUdeviceptr, lda: i32, x: CUdeviceptr, incx: i32)
+call cublasZtrmv_v2 sync (handle: cublasHandle, uplo: u32, trans: u32, diag: u32, n: i32, A: CUdeviceptr, lda: i32, x: CUdeviceptr, incx: i32)
+call cublasCtrsmBatched sync (handle: cublasHandle, side: u32, uplo: u32, trans: u32, diag: u32, m: i32, n: i32, alpha: scalar cuComplex, A: CUdeviceptr, lda: i32, B: CUdeviceptr, ldb: i32, batchCount: i32)
+call cublasDtrsmBatched sync (handle: cublasHandle, side: u32, uplo: u32, trans: u32, diag: u32, m: i32, n: i32, alpha: scalar f64, A: CUdeviceptr, lda: i32, B: CUdeviceptr, ldb: i32, batchCount: i32)
+call cublasStrsmBatched sync (handle: cublasHandle, side: u32, uplo: u32, trans: u32, diag: u32, m: i32, n: i32, alpha: scalar f32, A: CUdeviceptr, lda: i32, B: CUdeviceptr, ldb: i32, batchCount: i32)
+call cublasZtrsmBatched sync (handle: cublasHandle, side: u32, uplo: u32, trans: u32, diag: u32, m: i32, n: i32, alpha: scalar cuDoubleComplex, A: CUdeviceptr, lda: i32, B: CUdeviceptr, ldb: i32, batchCount: i32)
+call cublasCtrsm_v2 sync (handle: cublasHandle, side: u32, uplo: u32, trans: u32, diag: u32, m: i32, n: i32, alpha: scalar cuComplex, A: CUdeviceptr, lda: i32, B: CUdeviceptr, ldb: i32)
+call cublasDtrsm_v2 sync (handle: cublasHandle, side: u32, uplo: u32, trans: u32, diag: u32, m: i32, n: i32, alpha: scalar f64, A: CUdeviceptr, lda: i32, B: CUdeviceptr, ldb: i32)
+call cublasStrsm_v2 sync (handle: cublasHandle, side: u32, uplo: u32, trans: u32, diag: u32, m: i32, n: i32, alpha: scalar f32, A: CUdeviceptr, lda: i32, B: CUdeviceptr, ldb: i32)
+call cublasZtrsm_v2 sync (handle: cublasHandle, side: u32, uplo: u32, trans: u32, diag: u32, m: i32, n: i32, alpha: scalar cuDoubleComplex, A: CUdeviceptr, lda: i32, B: CUdeviceptr, ldb: i32)
+call cublasCtrsv_v2 sync (handle: cublasHandle, uplo: u32, trans: u32, diag: u32, n: i32, A: CUdeviceptr, lda: i32, x: CUdeviceptr, incx: i32)
+call cublasDtrsv_v2 sync (handle: cublasHandle, uplo: u32, trans: u32, diag: u32, n: i32, A: CUdeviceptr, lda: i32, x: CUdeviceptr, incx: i32)
+call cublasStrsv_v2 sync (handle: cublasHandle, uplo: u32, trans: u32, diag: u32, n: i32, A: CUdeviceptr, lda: i32, x: CUdeviceptr, incx: i32)
+call cublasZtrsv_v2 sync (handle: cublasHandle, uplo: u32, trans: u32, diag: u32, n: i32, A: CUdeviceptr, lda: i32, x: CUdeviceptr, incx: i32)
+call cublasDzasum_v2 sync (handle: cublasHandle, n: i32, x: CUdeviceptr, incx: i32, result: scalar out f64)
+call cublasDznrm2_v2 sync (handle: cublasHandle, n: i32, x: CUdeviceptr, incx: i32, result: scalar out f64)
+
+# What the guest's own code asks the host's side for. How long alpha, beta and a result are is not in
+# the function's name here (src/lib.rs says it): with a length of 0 they are the device's, at the
+# address before.
+call cublasSgeam sync (handle: cublasHandle, transa: u32, transb: u32, m: i32, n: i32, alpha: scalar f32, A: CUdeviceptr, lda: i32, beta: scalar f32, B: CUdeviceptr, ldb: i32, C: CUdeviceptr, ldc: i32)
+call cublasSgetriBatched sync (handle: cublasHandle, n: i32, A: CUdeviceptr, lda: i32, P: CUdeviceptr, C: CUdeviceptr, ldc: i32, info: CUdeviceptr, batchSize: i32)
+call cublasSmatinvBatched sync (handle: cublasHandle, n: i32, A: CUdeviceptr, lda: i32, Ainv: CUdeviceptr, lda_inv: i32, info: CUdeviceptr, batchSize: i32)
+call cublasDgeam sync (handle: cublasHandle, transa: u32, transb: u32, m: i32, n: i32, alpha: scalar f64, A: CUdeviceptr, lda: i32, beta: scalar f64, B: CUdeviceptr, ldb: i32, C: CUdeviceptr, ldc: i32)
+call cublasDgetriBatched sync (handle: cublasHandle, n: i32, A: CUdeviceptr, lda: i32, P: CUdeviceptr, C: CUdeviceptr, ldc: i32, info: CUdeviceptr, batchSize: i32)
+call cublasDmatinvBatched sync (handle: cublasHandle, n: i32, A: CUdeviceptr, lda: i32, Ainv: CUdeviceptr, lda_inv: i32, info: CUdeviceptr, batchSize: i32)
+call cublasCgeam sync (handle: cublasHandle, transa: u32, transb: u32, m: i32, n: i32, alpha: scalar cuComplex, A: CUdeviceptr, lda: i32, beta: scalar cuComplex, B: CUdeviceptr, ldb: i32, C: CUdeviceptr, ldc: i32)
+call cublasCgetriBatched sync (handle: cublasHandle, n: i32, A: CUdeviceptr, lda: i32, P: CUdeviceptr, C: CUdeviceptr, ldc: i32, info: CUdeviceptr, batchSize: i32)
+call cublasCmatinvBatched sync (handle: cublasHandle, n: i32, A: CUdeviceptr, lda: i32, Ainv: CUdeviceptr, lda_inv: i32, info: CUdeviceptr, batchSize: i32)
+call cublasZgeam sync (handle: cublasHandle, transa: u32, transb: u32, m: i32, n: i32, alpha: scalar cuDoubleComplex, A: CUdeviceptr, lda: i32, beta: scalar cuDoubleComplex, B: CUdeviceptr, ldb: i32, C: CUdeviceptr, ldc: i32)
+call cublasZgetriBatched sync (handle: cublasHandle, n: i32, A: CUdeviceptr, lda: i32, P: CUdeviceptr, C: CUdeviceptr, ldc: i32, info: CUdeviceptr, batchSize: i32)
+call cublasZmatinvBatched sync (handle: cublasHandle, n: i32, A: CUdeviceptr, lda: i32, Ainv: CUdeviceptr, lda_inv: i32, info: CUdeviceptr, batchSize: i32)
+call cublasSetSmCountTarget sync (handle: cublasHandle, smCountTarget: i32)
+call cublasGetSmCountTarget sync (handle: cublasHandle, smCountTarget: out i32)
+call cublasGetVersion sync (handle: cublasHandle, version: out i32)
+call cublasGetVersion_v2 sync (handle: cublasHandle, version: out i32)
+guest cublasGetProperty (kind: u32, value: ptr)
+guest cublasGetStatusName (status: u32) -> text
+guest cublasGetStatusString (status: u32) -> text
+call cublasLtCreate sync (lightHandle: out cublasHandle)
+call cublasLtDestroy sync (lightHandle: drop cublasHandle)
+guest cublasLtGetVersion () -> size
+call cublasLtMatmulAlgoCheck sync (lightHandle: cublasHandle, operationDesc: cublasLtMatmulDesc, Adesc: cublasLtMatrixLayout, Bdesc: cublasLtMatrixLayout, Cdesc: cublasLtMatrixLayout, Ddesc: cublasLtMatrixLayout, algo: in cublasLtMatmulAlgo, result: out cublasLtMatmulHeuristicResult)
+call cublasLtMatmulAlgoInit sync (lightHandle: cublasHandle, computeType: u32, scaleType: u32, Atype: u32, Btype: u32, Ctype: u32, Dtype: u32, algoId: i32, algo: out cublasLtMatmulAlgo)
+call cublasLtMatmulAlgoConfigGetAttribute sync (algo: in cublasLtMatmulAlgo, attr: u32, buf: out u8[sizeInBytes], sizeInBytes: usize, sizeWritten: out usize)
+call cublasLtMatmulAlgoConfigSetAttribute sync (algo: io cublasLtMatmulAlgo, attr: u32, buf: in u8[sizeInBytes], sizeInBytes: usize)
+host lt_version sync (version: out usize)
+host gemm_ex sync (handle: cublasHandle, shape: in cublasShape, alpha: CUdeviceptr, own_alpha: in u8[scalar], beta: CUdeviceptr, own_beta: in u8[scalar], scalar: usize, A: CUdeviceptr, Atype: u32, lda: i32, strideA: i64, B: CUdeviceptr, Btype: u32, ldb: i32, strideB: i64, C: CUdeviceptr, Ctype: u32, ldc: i32, strideC: i64, batchCount: i32, computeType: u32, algo: u32)
+host dot_ex sync (handle: cublasHandle, n: i32, x: CUdeviceptr, xType: u32, incx: i32, y: CUdeviceptr, yType: u32, incy: i32, result: CUdeviceptr, own_result: out u8[scalar], scalar: usize, resultType: u32, executionType: u32)
+
+# cuBLASLt. Its handle is cuBLAS's.
+guest cublasLtMatmul (lightHandle: cublasHandle, computeDesc: cublasLtMatmulDesc, alpha: ptr, A: ptr, Adesc: cublasLtMatrixLayout, B: ptr, Bdesc: cublasLtMatrixLayout, beta: ptr, C: ptr, Cdesc: cublasLtMatrixLayout, D: ptr, Ddesc: cublasLtMatrixLayout, algo: in cublasLtMatmulAlgo, workspace: ptr, workspaceSizeInBytes: usize, stream: CUstream)
+call cublasLtMatmulAlgoGetHeuristic sync (lightHandle: cublasHandle, operationDesc: cublasLtMatmulDesc, Adesc: cublasLtMatrixLayout, Bdesc: cublasLtMatrixLayout, Cdesc: cublasLtMatrixLayout, Ddesc: cublasLtMatrixLayout, preference: cublasLtMatmulPreference, requestedAlgoCount: i32, heuristicResultsArray: out cublasLtMatmulHeuristicResult[requestedAlgoCount], returnAlgoCount: out i32)
+bent cublasLtMatmulDescCreate sync (matmulDesc: out cublasLtMatmulDesc, computeType: u32, scaleType: u32)
+bent cublasLtMatmulDescDestroy sync (matmulDesc: drop cublasLtMatmulDesc)
+bent cublasLtMatmulDescSetAttribute sync (matmulDesc: cublasLtMatmulDesc, attr: u32, buf: in u8[sizeInBytes], sizeInBytes: usize)
+call cublasLtMatmulPreferenceCreate sync (pref: out cublasLtMatmulPreference)
+call cublasLtMatmulPreferenceDestroy sync (pref: drop cublasLtMatmulPreference)
+call cublasLtMatmulPreferenceSetAttribute sync (pref: cublasLtMatmulPreference, attr: u32, buf: in u8[sizeInBytes], sizeInBytes: usize)
+call cublasLtMatrixLayoutCreate sync (matLayout: out cublasLtMatrixLayout, type_: u32, rows: u64, cols: u64, ld: i64)
+call cublasLtMatrixLayoutDestroy sync (matLayout: drop cublasLtMatrixLayout)
+call cublasLtMatrixLayoutSetAttribute sync (matLayout: cublasLtMatrixLayout, attr: u32, buf: in u8[sizeInBytes], sizeInBytes: usize)
+host matmul sync (handle: cublasHandle, desc: cublasLtMatmulDesc, alpha: CUdeviceptr, own_alpha: in u8[alpha_size], alpha_size: usize, A: CUdeviceptr, Adesc: cublasLtMatrixLayout, B: CUdeviceptr, Bdesc: cublasLtMatrixLayout, beta: CUdeviceptr, own_beta: in u8[beta_size], beta_size: usize, C: CUdeviceptr, Cdesc: cublasLtMatrixLayout, D: CUdeviceptr, Ddesc: cublasLtMatrixLayout, algo: in cublasLtMatmulAlgo, workspace: CUdeviceptr, workspaceSize: usize, stream: CUstream)
+
+# Not there yet. A program that calls one is told so by name.
+absent cublasAlloc cublasAsumEx cublasAsumEx_64 cublasAxpyEx cublasAxpyEx_64 cublasCaxpy
+absent cublasCaxpy_v2_64 cublasCbdmm cublasCcopy cublasCcopy_v2_64 cublasCdgmm cublasCdgmm_64
+absent cublasCdotc cublasCdotc_v2_64 cublasCdotu cublasCdotu_v2_64 cublasCgbmv cublasCgbmv_v2
+absent cublasCgbmv_v2_64 cublasCgeam_64 cublasCgemm cublasCgemm3m cublasCgemm3mBatched
+absent cublasCgemm3mBatched_64 cublasCgemm3mEx cublasCgemm3mEx_64 cublasCgemm3mStridedBatched
+absent cublasCgemm3mStridedBatched_64 cublasCgemm3m_64 cublasCgemmBatched_64 cublasCgemmEx
+absent cublasCgemmEx_64 cublasCgemmStridedBatched_64 cublasCgemm_v2_64 cublasCgemv
+absent cublasCgemvBatched cublasCgemvBatched_64 cublasCgemvStridedBatched
+absent cublasCgemvStridedBatched_64 cublasCgemv_v2_64 cublasCgerc cublasCgerc_v2_64 cublasCgeru
+absent cublasCgeru_v2_64 cublasChbmv cublasChbmv_v2 cublasChbmv_v2_64
+absent cublasChemm cublasChemm_v2_64 cublasChemv cublasChemv_v2_64 cublasCher cublasCher2
+absent cublasCher2_v2_64 cublasCher2k cublasCher2k_v2_64 cublasCher_v2_64 cublasCherk
+absent cublasCherk3mEx cublasCherk3mEx_64 cublasCherkEx cublasCherkEx_64 cublasCherk_v2_64
+absent cublasCherkx cublasCherkx_64 cublasChpmv cublasChpmv_v2 cublasChpmv_v2_64 cublasChpr
+absent cublasChpr2 cublasChpr2_v2 cublasChpr2_v2_64 cublasChpr_v2 cublasChpr_v2_64
+absent cublasCopyEx cublasCopyEx_64 cublasCrot cublasCrot_v2_64 cublasCrotg
+absent cublasCscal cublasCscal_v2_64 cublasCsrot cublasCsrot_v2_64 cublasCsscal cublasCsscal_v2_64
+absent cublasCswap cublasCswap_v2_64 cublasCsymm cublasCsymm_v2_64 cublasCsymv_v2_64
+absent cublasCsyr2_v2_64 cublasCsyr2k cublasCsyr2k_v2_64 cublasCsyr_v2_64 cublasCsyrk
+absent cublasCsyrk3mEx cublasCsyrk3mEx_64 cublasCsyrkEx cublasCsyrkEx_64 cublasCsyrk_v2_64
+absent cublasCsyrkx cublasCsyrkx_64 cublasCtbmv cublasCtbmv_v2 cublasCtbmv_v2_64 cublasCtbsv
+absent cublasCtbsv_v2 cublasCtbsv_v2_64 cublasCtpmv cublasCtpmv_v2 cublasCtpmv_v2_64 cublasCtpsv
+absent cublasCtpsv_v2 cublasCtpsv_v2_64 cublasCtpttr cublasCtrmm cublasCtrmm_v2_64 cublasCtrmv
+absent cublasCtrmv_v2_64 cublasCtrsm cublasCtrsmBatched_64 cublasCtrsm_v2_64 cublasCtrsv
+absent cublasCtrsv_v2_64 cublasCtrttp cublasDasum cublasDasum_v2_64 cublasDaxpy cublasDaxpy_v2_64
+absent cublasDbdmm cublasDcopy cublasDcopy_v2_64 cublasDdgmm cublasDdgmm_64 cublasDdot
+absent cublasDdot_v2_64 cublasDgbmv cublasDgbmv_v2 cublasDgbmv_v2_64 cublasDgeam_64
+absent cublasDgemm cublasDgemmBatched_64 cublasDgemmGroupedBatched cublasDgemmGroupedBatched_64
+absent cublasDgemmStridedBatched_64 cublasDgemm_v2_64 cublasDgemv cublasDgemvBatched
+absent cublasDgemvBatched_64 cublasDgemvStridedBatched cublasDgemvStridedBatched_64
+absent cublasDgemv_v2_64 cublasDger cublasDger_v2_64
+absent cublasDnrm2 cublasDnrm2_v2_64 cublasDotEx_64 cublasDotcEx cublasDotcEx_64 cublasDrot
+absent cublasDrot_v2_64 cublasDrotg cublasDrotm cublasDrotm_v2_64 cublasDrotmg cublasDsbmv
+absent cublasDsbmv_v2 cublasDsbmv_v2_64 cublasDscal cublasDscal_v2_64 cublasDspmv cublasDspmv_v2
+absent cublasDspmv_v2_64 cublasDspr cublasDspr2 cublasDspr2_v2 cublasDspr2_v2_64 cublasDspr_v2
+absent cublasDspr_v2_64 cublasDswap cublasDswap_v2_64 cublasDsymm cublasDsymm_v2_64 cublasDsymv
+absent cublasDsymv_v2_64 cublasDsyr cublasDsyr2 cublasDsyr2_v2_64 cublasDsyr2k cublasDsyr2k_v2_64
+absent cublasDsyr_v2_64 cublasDsyrk cublasDsyrk_v2_64 cublasDsyrkx cublasDsyrkx_64 cublasDtbmv
+absent cublasDtbmv_v2 cublasDtbmv_v2_64 cublasDtbsv cublasDtbsv_v2 cublasDtbsv_v2_64 cublasDtpmv
+absent cublasDtpmv_v2 cublasDtpmv_v2_64 cublasDtpsv cublasDtpsv_v2 cublasDtpsv_v2_64 cublasDtpttr
+absent cublasDtrmm cublasDtrmm_v2_64 cublasDtrmv cublasDtrmv_v2_64 cublasDtrsm
+absent cublasDtrsmBatched_64 cublasDtrsm_v2_64 cublasDtrsv cublasDtrsv_v2_64 cublasDtrttp
+absent cublasDzasum cublasDzasum_v2_64 cublasDznrm2 cublasDznrm2_v2_64 cublasFree
+absent cublasGemmBatchedEx cublasGemmBatchedEx_64 cublasGemmEx_64 cublasGemmGroupedBatchedEx
+absent cublasGemmGroupedBatchedEx_64 cublasGemmStridedBatchedEx_64 cublasGetAtomicsMode
+absent cublasGetBackdoor cublasGetCudartVersion cublasGetError cublasGetLoggerCallback
+absent cublasGetMatrix cublasGetMatrixAsync_64 cublasGetMatrix_64
+absent cublasGetStream_v2
+absent cublasGetVector cublasGetVectorAsync_64 cublasGetVector_64
+absent cublasHSHgemvBatched cublasHSHgemvBatched_64
+absent cublasHSHgemvStridedBatched cublasHSHgemvStridedBatched_64 cublasHSSgemvBatched
+absent cublasHSSgemvBatched_64 cublasHSSgemvStridedBatched cublasHSSgemvStridedBatched_64
+absent cublasHgemm cublasHgemmBatched cublasHgemmBatched_64 cublasHgemmStridedBatched
+absent cublasHgemmStridedBatched_64 cublasHgemm_64 cublasIamaxEx cublasIamaxEx_64 cublasIaminEx
+absent cublasIaminEx_64 cublasIcamax cublasIcamax_v2_64 cublasIcamin cublasIcamin_v2_64
+absent cublasIdamax cublasIdamax_v2_64 cublasIdamin cublasIdamin_v2_64 cublasInit cublasIsamax
+absent cublasIsamax_v2_64 cublasIsamin cublasIsamin_v2_64 cublasIzamax cublasIzamax_v2_64
+absent cublasIzamin cublasIzamin_v2_64 cublasLoggerConfigure cublasLtACCMatmul
+absent cublasLtACCMatmulAlgoCapGetAttribute cublasLtACCMatmulAlgoCheck
+absent cublasLtACCMatmulAlgoGetHeuristic cublasLtACCMatmulAlgoGetIds cublasLtACCMatmulAlgoInit
+absent cublasLtAlgoCharacteristicGetAttribute cublasLtBIIMatmul
+absent cublasLtBIIMatmulAlgoCapGetAttribute cublasLtBIIMatmulAlgoCheck
+absent cublasLtBIIMatmulAlgoGetHeuristic cublasLtBIIMatmulAlgoGetIds cublasLtBIIMatmulAlgoInit
+absent cublasLtBSBMatmul cublasLtBSBMatmulAlgoCapGetAttribute cublasLtBSBMatmulAlgoCheck
+absent cublasLtBSBMatmulAlgoGetHeuristic cublasLtBSBMatmulAlgoGetIds cublasLtBSBMatmulAlgoInit
+absent cublasLtBSSMatmul cublasLtBSSMatmulAlgoCapGetAttribute cublasLtBSSMatmulAlgoCheck
+absent cublasLtBSSMatmulAlgoGetHeuristic cublasLtBSSMatmulAlgoGetIds cublasLtBSSMatmulAlgoInit
+absent cublasLtCCCMatmul cublasLtCCCMatmulAlgoCapGetAttribute cublasLtCCCMatmulAlgoCheck
+absent cublasLtCCCMatmulAlgoGetHeuristic cublasLtCCCMatmulAlgoGetIds cublasLtCCCMatmulAlgoInit
+absent cublasLtCtxInit cublasLtDDDMatmul cublasLtDDDMatmulAlgoCapGetAttribute
+absent cublasLtDDDMatmulAlgoCheck cublasLtDDDMatmulAlgoGetHeuristic cublasLtDDDMatmulAlgoGetIds
+absent cublasLtDDDMatmulAlgoInit cublasLtGetCudartVersion cublasLtGetProperty
+absent cublasLtGetStatusName cublasLtGetStatusString cublasLtHHHMatmul
+absent cublasLtHHHMatmulAlgoCapGetAttribute cublasLtHHHMatmulAlgoCheck
+absent cublasLtHHHMatmulAlgoGetHeuristic cublasLtHHHMatmulAlgoGetIds cublasLtHHHMatmulAlgoInit
+absent cublasLtHSHMatmul cublasLtHSHMatmulAlgoCapGetAttribute cublasLtHSHMatmulAlgoCheck
+absent cublasLtHSHMatmulAlgoGetHeuristic cublasLtHSHMatmulAlgoGetIds cublasLtHSHMatmulAlgoInit
+absent cublasLtHSSMatmul cublasLtHSSMatmulAlgoCapGetAttribute cublasLtHSSMatmulAlgoCheck
+absent cublasLtHSSMatmulAlgoGetHeuristic cublasLtHSSMatmulAlgoGetIds cublasLtHSSMatmulAlgoInit
+absent cublasLtHeuristicLutSerializeEntry cublasLtHeuristicsCacheGetCapacity
+absent cublasLtHeuristicsCacheSetCapacity cublasLtKCCMatmul cublasLtKCCMatmulAlgoCapGetAttribute
+absent cublasLtKCCMatmulAlgoCheck cublasLtKCCMatmulAlgoGetHeuristic cublasLtKCCMatmulAlgoGetIds
+absent cublasLtKCCMatmulAlgoInit cublasLtKCKMatmul cublasLtKCKMatmulAlgoCapGetAttribute
+absent cublasLtKCKMatmulAlgoCheck cublasLtKCKMatmulAlgoGetHeuristic cublasLtKCKMatmulAlgoGetIds
+absent cublasLtKCKMatmulAlgoInit cublasLtLegacyGemmACC cublasLtLegacyGemmBII cublasLtLegacyGemmBSS
+absent cublasLtLegacyGemmCCC cublasLtLegacyGemmDDD cublasLtLegacyGemmHHH cublasLtLegacyGemmHSH
+absent cublasLtLegacyGemmHSS cublasLtLegacyGemmSSS cublasLtLegacyGemmTSS cublasLtLegacyGemmTST
+absent cublasLtLegacyGemmUtilizationCCC cublasLtLegacyGemmUtilizationDDD
+absent cublasLtLegacyGemmUtilizationZZZ cublasLtLegacyGemmZZZ cublasLtLoggerForceDisable
+absent cublasLtLoggerOpenFile cublasLtLoggerSetCallback cublasLtLoggerSetFile
+absent cublasLtLoggerSetLevel cublasLtLoggerSetMask cublasLtMatmulAlgoCapGetAttribute
+absent cublasLtMatmulAlgoConfigGetAttributeRange
+absent cublasLtMatmulAlgoGetIds cublasLtMatmulDescGetAttribute
+absent cublasLtMatmulDescInit_internal cublasLtMatmulPreferenceGetAttribute
+absent cublasLtMatmulPreferenceInit_internal cublasLtMatrixLayoutGetAttribute
+absent cublasLtMatrixLayoutInit_internal cublasLtMatrixTransform cublasLtMatrixTransformDescCreate
+absent cublasLtMatrixTransformDescDestroy cublasLtMatrixTransformDescGetAttribute
+absent cublasLtMatrixTransformDescInit_internal cublasLtMatrixTransformDescSetAttribute
+absent cublasLtSSSMatmul cublasLtSSSMatmulAlgoCapGetAttribute cublasLtSSSMatmulAlgoCheck
+absent cublasLtSSSMatmulAlgoGetHeuristic cublasLtSSSMatmulAlgoGetIds cublasLtSSSMatmulAlgoInit
+absent cublasLtShutdownCtx cublasLtTSSMatmul cublasLtTSSMatmulAlgoCapGetAttribute
+absent cublasLtTSSMatmulAlgoCheck cublasLtTSSMatmulAlgoGetHeuristic cublasLtTSSMatmulAlgoGetIds
+absent cublasLtTSSMatmulAlgoInit cublasLtTSTMatmul cublasLtTSTMatmulAlgoCapGetAttribute
+absent cublasLtTSTMatmulAlgoCheck cublasLtTSTMatmulAlgoGetHeuristic cublasLtTSTMatmulAlgoGetIds
+absent cublasLtTSTMatmulAlgoInit cublasLtVCCMatmul cublasLtVCCMatmulAlgoCapGetAttribute
+absent cublasLtVCCMatmulAlgoCheck cublasLtVCCMatmulAlgoGetHeuristic cublasLtVCCMatmulAlgoGetIds
+absent cublasLtVCCMatmulAlgoInit cublasLtVCVMatmul cublasLtVCVMatmulAlgoCapGetAttribute
+absent cublasLtVCVMatmulAlgoCheck cublasLtVCVMatmulAlgoGetHeuristic cublasLtVCVMatmulAlgoGetIds
+absent cublasLtVCVMatmulAlgoInit cublasLtZZZMatmul cublasLtZZZMatmulAlgoCapGetAttribute
+absent cublasLtZZZMatmulAlgoCheck cublasLtZZZMatmulAlgoGetHeuristic cublasLtZZZMatmulAlgoGetIds
+absent cublasLtZZZMatmulAlgoInit cublasLt_for_cublas_BII cublasLt_for_cublas_BSS
+absent cublasLt_for_cublas_CCC cublasLt_for_cublas_DDD cublasLt_for_cublas_HHH
+absent cublasLt_for_cublas_HSH cublasLt_for_cublas_HSS cublasLt_for_cublas_SSS
+absent cublasLt_for_cublas_TSS cublasLt_for_cublas_TST cublasLt_for_cublas_ZZZ cublasNrm2Ex
+absent cublasNrm2Ex_64 cublasRotEx cublasRotEx_64 cublasRotgEx cublasRotmEx cublasRotmEx_64
+absent cublasRotmgEx cublasSasum cublasSasum_v2_64 cublasSaxpy cublasSaxpy_v2_64 cublasSbdmm
+absent cublasScalEx cublasScalEx_64 cublasScasum cublasScasum_v2_64 cublasScnrm2
+absent cublasScnrm2_v2_64 cublasScopy cublasScopy_v2_64 cublasSdgmm cublasSdgmm_64 cublasSdot
+absent cublasSdot_v2_64 cublasSetAtomicsMode cublasSetBackdoor cublasSetBackdoorEx
+absent cublasSetKernelStream cublasSetLoggerCallback cublasSetMatrix cublasSetMatrixAsync_64
+absent cublasSetMatrix_64 cublasSetVector cublasSetVectorAsync_64
+absent cublasSetVector_64 cublasSgbmv cublasSgbmv_v2 cublasSgbmv_v2_64 cublasSgeam_64
+absent cublasSgemm cublasSgemmBatched_64 cublasSgemmEx_64 cublasSgemmGroupedBatched
+absent cublasSgemmGroupedBatched_64 cublasSgemmStridedBatched_64 cublasSgemm_v2_64 cublasSgemv
+absent cublasSgemvBatched cublasSgemvBatched_64 cublasSgemvStridedBatched
+absent cublasSgemvStridedBatched_64 cublasSgemv_v2_64 cublasSger cublasSger_v2_64
+absent cublasShutdown cublasSnrm2 cublasSnrm2_v2_64
+absent cublasSrot cublasSrot_v2_64 cublasSrotg cublasSrotm cublasSrotm_v2_64 cublasSrotmg
+absent cublasSsbmv cublasSsbmv_v2 cublasSsbmv_v2_64 cublasSscal cublasSscal_v2_64 cublasSspmv
+absent cublasSspmv_v2 cublasSspmv_v2_64 cublasSspr cublasSspr2 cublasSspr2_v2 cublasSspr2_v2_64
+absent cublasSspr_v2 cublasSspr_v2_64 cublasSswap cublasSswap_v2_64 cublasSsymm cublasSsymm_v2_64
+absent cublasSsymv cublasSsymv_v2_64 cublasSsyr cublasSsyr2 cublasSsyr2_v2_64 cublasSsyr2k
+absent cublasSsyr2k_v2_64 cublasSsyr_v2_64 cublasSsyrk cublasSsyrk_v2_64 cublasSsyrkx
+absent cublasSsyrkx_64 cublasStbmv cublasStbmv_v2 cublasStbmv_v2_64 cublasStbsv cublasStbsv_v2
+absent cublasStbsv_v2_64 cublasStpmv cublasStpmv_v2 cublasStpmv_v2_64 cublasStpsv cublasStpsv_v2
+absent cublasStpsv_v2_64 cublasStpttr cublasStrmm cublasStrmm_v2_64 cublasStrmv cublasStrmv_v2_64
+absent cublasStrsm cublasStrsmBatched_64 cublasStrsm_v2_64 cublasStrsv cublasStrsv_v2_64
+absent cublasStrttp cublasSwapEx cublasSwapEx_64 cublasTSSgemvBatched cublasTSSgemvBatched_64
+absent cublasTSSgemvStridedBatched cublasTSSgemvStridedBatched_64 cublasTSTgemvBatched
+absent cublasTSTgemvBatched_64 cublasTSTgemvStridedBatched cublasTSTgemvStridedBatched_64
+absent cublasUint8gemmBias cublasXerbla cublasXtCgemm cublasXtChemm cublasXtCher2k cublasXtCherk
+absent cublasXtCherkx cublasXtCreate cublasXtCspmm cublasXtCsymm cublasXtCsyr2k cublasXtCsyrk
+absent cublasXtCsyrkx cublasXtCtrmm cublasXtCtrsm cublasXtDestroy cublasXtDeviceSelect
+absent cublasXtDgemm cublasXtDspmm cublasXtDsymm cublasXtDsyr2k cublasXtDsyrk cublasXtDsyrkx
+absent cublasXtDtrmm cublasXtDtrsm cublasXtGetBlockDim cublasXtGetNumBoards
+absent cublasXtGetPinningMemMode cublasXtMaxBoards cublasXtSetBlockDim cublasXtSetCpuRatio
+absent cublasXtSetCpuRoutine cublasXtSetPinningMemMode cublasXtSgemm cublasXtSspmm cublasXtSsymm
+absent cublasXtSsyr2k cublasXtSsyrk cublasXtSsyrkx cublasXtStrmm cublasXtStrsm cublasXtZgemm
+absent cublasXtZhemm cublasXtZher2k cublasXtZherk cublasXtZherkx cublasXtZspmm cublasXtZsymm
+absent cublasXtZsyr2k cublasXtZsyrk cublasXtZsyrkx cublasXtZtrmm cublasXtZtrsm cublasZaxpy
+absent cublasZaxpy_v2_64 cublasZbdmm cublasZcopy cublasZcopy_v2_64 cublasZdgmm cublasZdgmm_64
+absent cublasZdotc cublasZdotc_v2_64 cublasZdotu cublasZdotu_v2_64 cublasZdrot cublasZdrot_v2_64
+absent cublasZdscal cublasZdscal_v2_64 cublasZgbmv cublasZgbmv_v2 cublasZgbmv_v2_64
+absent cublasZgeam_64 cublasZgemm cublasZgemm3m cublasZgemm3m_64 cublasZgemmBatched_64
+absent cublasZgemmStridedBatched_64 cublasZgemm_v2_64 cublasZgemv cublasZgemvBatched
+absent cublasZgemvBatched_64 cublasZgemvStridedBatched cublasZgemvStridedBatched_64
+absent cublasZgemv_v2_64 cublasZgerc cublasZgerc_v2_64 cublasZgeru cublasZgeru_v2_64
+absent cublasZhbmv cublasZhbmv_v2 cublasZhbmv_v2_64 cublasZhemm
+absent cublasZhemm_v2_64 cublasZhemv cublasZhemv_v2_64 cublasZher cublasZher2 cublasZher2_v2_64
+absent cublasZher2k cublasZher2k_v2_64 cublasZher_v2_64 cublasZherk cublasZherk_v2_64 cublasZherkx
+absent cublasZherkx_64 cublasZhpmv cublasZhpmv_v2 cublasZhpmv_v2_64 cublasZhpr cublasZhpr2
+absent cublasZhpr2_v2 cublasZhpr2_v2_64 cublasZhpr_v2 cublasZhpr_v2_64
+absent cublasZrot cublasZrot_v2_64 cublasZrotg cublasZscal cublasZscal_v2_64 cublasZswap
+absent cublasZswap_v2_64 cublasZsymm cublasZsymm_v2_64 cublasZsymv_v2_64 cublasZsyr2_v2_64
+absent cublasZsyr2k cublasZsyr2k_v2_64 cublasZsyr_v2_64 cublasZsyrk cublasZsyrk_v2_64 cublasZsyrkx
+absent cublasZsyrkx_64 cublasZtbmv cublasZtbmv_v2 cublasZtbmv_v2_64 cublasZtbsv cublasZtbsv_v2
+absent cublasZtbsv_v2_64 cublasZtpmv cublasZtpmv_v2 cublasZtpmv_v2_64 cublasZtpsv cublasZtpsv_v2
+absent cublasZtpsv_v2_64 cublasZtpttr cublasZtrmm cublasZtrmm_v2_64 cublasZtrmv cublasZtrmv_v2_64
+absent cublasZtrsm cublasZtrsmBatched_64 cublasZtrsm_v2_64 cublasZtrsv cublasZtrsv_v2_64
+absent cublasZtrttp

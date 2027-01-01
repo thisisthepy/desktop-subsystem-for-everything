@@ -1,0 +1,265 @@
+# NVIDIA's cuSPARSE as DSL carries it (libcusparse.so.12 of CUDA 12 and 13), beside the driver API of
+# cuda.calls. How a line is read is said in src/generate.rs. The names and arguments are those of
+# NVIDIA's public documentation.
+#
+# Those that are here are all that PyTorch 2.9.1 and 2.16.0 and TensorFlow 2.22.1 call. Matrices and
+# vectors are the device's. A `scalar` is one number of the program's, or the address of one that the
+# device has, as the program said for the handle (cusparseSetPointerMode).
+
+# As cusparseStatus_t says them.
+errors unsupported=10 handle=3 invalid=3 lost=7
+
+struct cuComplex 8
+struct cuDoubleComplex 16
+
+call cusparseCbsrmm sync (handle: cusparseHandle, dirA: u32, transA: u32, transB: u32, mb: i32, n: i32, kb: i32, nnzb: i32, alpha: scalar cuComplex, descrA: cusparseMatDescr, bsrSortedValA: CUdeviceptr, bsrSortedRowPtrA: CUdeviceptr, bsrSortedColIndA: CUdeviceptr, blockSize: i32, B: CUdeviceptr, ldb: i32, beta: scalar cuComplex, C: CUdeviceptr, ldc: i32)
+call cusparseCbsrmv sync (handle: cusparseHandle, dirA: u32, transA: u32, mb: i32, nb: i32, nnzb: i32, alpha: scalar cuComplex, descrA: cusparseMatDescr, bsrSortedValA: CUdeviceptr, bsrSortedRowPtrA: CUdeviceptr, bsrSortedColIndA: CUdeviceptr, blockDim: i32, x: CUdeviceptr, beta: scalar cuComplex, y: CUdeviceptr)
+call cusparseCbsrsm2_analysis sync (handle: cusparseHandle, dirA: u32, transA: u32, transXY: u32, mb: i32, n: i32, nnzb: i32, descrA: cusparseMatDescr, bsrSortedVal: CUdeviceptr, bsrSortedRowPtr: CUdeviceptr, bsrSortedColInd: CUdeviceptr, blockSize: i32, info: bsrsm2Info, policy: u32, pBuffer: CUdeviceptr)
+call cusparseCbsrsm2_bufferSize sync (handle: cusparseHandle, dirA: u32, transA: u32, transXY: u32, mb: i32, n: i32, nnzb: i32, descrA: cusparseMatDescr, bsrSortedVal: CUdeviceptr, bsrSortedRowPtr: CUdeviceptr, bsrSortedColInd: CUdeviceptr, blockSize: i32, info: bsrsm2Info, pBufferSizeInBytes: out i32)
+call cusparseCbsrsm2_solve sync (handle: cusparseHandle, dirA: u32, transA: u32, transXY: u32, mb: i32, n: i32, nnzb: i32, alpha: scalar cuComplex, descrA: cusparseMatDescr, bsrSortedVal: CUdeviceptr, bsrSortedRowPtr: CUdeviceptr, bsrSortedColInd: CUdeviceptr, blockSize: i32, info: bsrsm2Info, B: CUdeviceptr, ldb: i32, X: CUdeviceptr, ldx: i32, policy: u32, pBuffer: CUdeviceptr)
+call cusparseCbsrsv2_analysis sync (handle: cusparseHandle, dirA: u32, transA: u32, mb: i32, nnzb: i32, descrA: cusparseMatDescr, bsrSortedValA: CUdeviceptr, bsrSortedRowPtrA: CUdeviceptr, bsrSortedColIndA: CUdeviceptr, blockDim: i32, info: bsrsv2Info, policy: u32, pBuffer: CUdeviceptr)
+call cusparseCbsrsv2_bufferSize sync (handle: cusparseHandle, dirA: u32, transA: u32, mb: i32, nnzb: i32, descrA: cusparseMatDescr, bsrSortedValA: CUdeviceptr, bsrSortedRowPtrA: CUdeviceptr, bsrSortedColIndA: CUdeviceptr, blockDim: i32, info: bsrsv2Info, pBufferSizeInBytes: out i32)
+call cusparseCbsrsv2_solve sync (handle: cusparseHandle, dirA: u32, transA: u32, mb: i32, nnzb: i32, alpha: scalar cuComplex, descrA: cusparseMatDescr, bsrSortedValA: CUdeviceptr, bsrSortedRowPtrA: CUdeviceptr, bsrSortedColIndA: CUdeviceptr, blockDim: i32, info: bsrsv2Info, f: CUdeviceptr, x: CUdeviceptr, policy: u32, pBuffer: CUdeviceptr)
+call cusparseCcsrgeam2 sync (handle: cusparseHandle, m: i32, n: i32, alpha: scalar cuComplex, descrA: cusparseMatDescr, nnzA: i32, csrSortedValA: CUdeviceptr, csrSortedRowPtrA: CUdeviceptr, csrSortedColIndA: CUdeviceptr, beta: scalar cuComplex, descrB: cusparseMatDescr, nnzB: i32, csrSortedValB: CUdeviceptr, csrSortedRowPtrB: CUdeviceptr, csrSortedColIndB: CUdeviceptr, descrC: cusparseMatDescr, csrSortedValC: CUdeviceptr, csrSortedRowPtrC: CUdeviceptr, csrSortedColIndC: CUdeviceptr, pBuffer: CUdeviceptr)
+call cusparseCcsrgeam2_bufferSizeExt sync (handle: cusparseHandle, m: i32, n: i32, alpha: scalar cuComplex, descrA: cusparseMatDescr, nnzA: i32, csrSortedValA: CUdeviceptr, csrSortedRowPtrA: CUdeviceptr, csrSortedColIndA: CUdeviceptr, beta: scalar cuComplex, descrB: cusparseMatDescr, nnzB: i32, csrSortedValB: CUdeviceptr, csrSortedRowPtrB: CUdeviceptr, csrSortedColIndB: CUdeviceptr, descrC: cusparseMatDescr, csrSortedValC: CUdeviceptr, csrSortedRowPtrC: CUdeviceptr, csrSortedColIndC: CUdeviceptr, pBufferSizeInBytes: out usize)
+call cusparseCcsru2csr sync (handle: cusparseHandle, m: i32, n: i32, nnz: i32, descrA: cusparseMatDescr, csrVal: CUdeviceptr, csrRowPtr: CUdeviceptr, csrColInd: CUdeviceptr, info: csru2csrInfo, pBuffer: CUdeviceptr)
+call cusparseCcsru2csr_bufferSizeExt sync (handle: cusparseHandle, m: i32, n: i32, nnz: i32, csrVal: CUdeviceptr, csrRowPtr: CUdeviceptr, csrColInd: CUdeviceptr, info: csru2csrInfo, pBufferSizeInBytes: out usize)
+call cusparseCgtsv2 sync (handle: cusparseHandle, m: i32, n: i32, dl: CUdeviceptr, d: CUdeviceptr, du: CUdeviceptr, B: CUdeviceptr, ldb: i32, pBuffer: CUdeviceptr)
+call cusparseCgtsv2StridedBatch sync (handle: cusparseHandle, m: i32, dl: CUdeviceptr, d: CUdeviceptr, du: CUdeviceptr, x: CUdeviceptr, batchCount: i32, batchStride: i32, pBuffer: CUdeviceptr)
+call cusparseCgtsv2StridedBatch_bufferSizeExt sync (handle: cusparseHandle, m: i32, dl: CUdeviceptr, d: CUdeviceptr, du: CUdeviceptr, x: CUdeviceptr, batchCount: i32, batchStride: i32, bufferSizeInBytes: out usize)
+call cusparseCgtsv2_bufferSizeExt sync (handle: cusparseHandle, m: i32, n: i32, dl: CUdeviceptr, d: CUdeviceptr, du: CUdeviceptr, B: CUdeviceptr, ldb: i32, bufferSizeInBytes: out usize)
+call cusparseCgtsv2_nopivot sync (handle: cusparseHandle, m: i32, n: i32, dl: CUdeviceptr, d: CUdeviceptr, du: CUdeviceptr, B: CUdeviceptr, ldb: i32, pBuffer: CUdeviceptr)
+call cusparseCgtsv2_nopivot_bufferSizeExt sync (handle: cusparseHandle, m: i32, n: i32, dl: CUdeviceptr, d: CUdeviceptr, du: CUdeviceptr, B: CUdeviceptr, ldb: i32, bufferSizeInBytes: out usize)
+call cusparseCooSetStridedBatch sync (spMatDescr: cusparseSpMat, batchCount: i32, batchStride: i64)
+call cusparseCreate sync (handle: out cusparseHandle)
+call cusparseCreateBsrsm2Info sync (info: out bsrsm2Info)
+call cusparseCreateBsrsv2Info sync (info: out bsrsv2Info)
+call cusparseCreateConstCsr sync (spMatDescr: out cusparseSpMat, rows: i64, cols: i64, nnz: i64, csrRowOffsets: CUdeviceptr, csrColInd: CUdeviceptr, csrValues: CUdeviceptr, csrRowOffsetsType: u32, csrColIndType: u32, idxBase: u32, valueType: u32)
+call cusparseCreateCoo sync (spMatDescr: out cusparseSpMat, rows: i64, cols: i64, nnz: i64, cooRowInd: CUdeviceptr, cooColInd: CUdeviceptr, cooValues: CUdeviceptr, cooIdxType: u32, idxBase: u32, valueType: u32)
+call cusparseCreateCsr sync (spMatDescr: out cusparseSpMat, rows: i64, cols: i64, nnz: i64, csrRowOffsets: CUdeviceptr, csrColInd: CUdeviceptr, csrValues: CUdeviceptr, csrRowOffsetsType: u32, csrColIndType: u32, idxBase: u32, valueType: u32)
+call cusparseCreateCsru2csrInfo sync (info: out csru2csrInfo)
+call cusparseCreateDnMat sync (dnMatDescr: out cusparseDnMat, rows: i64, cols: i64, ld: i64, values: CUdeviceptr, valueType: u32, order: u32)
+call cusparseCreateDnVec sync (dnVecDescr: out cusparseDnVec, size: i64, values: CUdeviceptr, valueType: u32)
+call cusparseCreateIdentityPermutation sync (handle: cusparseHandle, n: i32, p: CUdeviceptr)
+call cusparseCreateMatDescr sync (descrA: out cusparseMatDescr)
+call cusparseCsr2cscEx2 sync (handle: cusparseHandle, m: i32, n: i32, nnz: i32, csrVal: CUdeviceptr, csrRowPtr: CUdeviceptr, csrColInd: CUdeviceptr, cscVal: CUdeviceptr, cscColPtr: CUdeviceptr, cscRowInd: CUdeviceptr, valType: u32, copyValues: u32, idxBase: u32, alg: u32, buffer: CUdeviceptr)
+call cusparseCsr2cscEx2_bufferSize sync (handle: cusparseHandle, m: i32, n: i32, nnz: i32, csrVal: CUdeviceptr, csrRowPtr: CUdeviceptr, csrColInd: CUdeviceptr, cscVal: CUdeviceptr, cscColPtr: CUdeviceptr, cscRowInd: CUdeviceptr, valType: u32, copyValues: u32, idxBase: u32, alg: u32, bufferSize: out usize)
+call cusparseCsrSetPointers sync (spMatDescr: cusparseSpMat, csrRowOffsets: CUdeviceptr, csrColInd: CUdeviceptr, csrValues: CUdeviceptr)
+call cusparseCsrSetStridedBatch sync (spMatDescr: cusparseSpMat, batchCount: i32, offsetsBatchStride: i64, columnsValuesBatchStride: i64)
+call cusparseDbsrmm sync (handle: cusparseHandle, dirA: u32, transA: u32, transB: u32, mb: i32, n: i32, kb: i32, nnzb: i32, alpha: scalar f64, descrA: cusparseMatDescr, bsrSortedValA: CUdeviceptr, bsrSortedRowPtrA: CUdeviceptr, bsrSortedColIndA: CUdeviceptr, blockSize: i32, B: CUdeviceptr, ldb: i32, beta: scalar f64, C: CUdeviceptr, ldc: i32)
+call cusparseDbsrmv sync (handle: cusparseHandle, dirA: u32, transA: u32, mb: i32, nb: i32, nnzb: i32, alpha: scalar f64, descrA: cusparseMatDescr, bsrSortedValA: CUdeviceptr, bsrSortedRowPtrA: CUdeviceptr, bsrSortedColIndA: CUdeviceptr, blockDim: i32, x: CUdeviceptr, beta: scalar f64, y: CUdeviceptr)
+call cusparseDbsrsm2_analysis sync (handle: cusparseHandle, dirA: u32, transA: u32, transXY: u32, mb: i32, n: i32, nnzb: i32, descrA: cusparseMatDescr, bsrSortedVal: CUdeviceptr, bsrSortedRowPtr: CUdeviceptr, bsrSortedColInd: CUdeviceptr, blockSize: i32, info: bsrsm2Info, policy: u32, pBuffer: CUdeviceptr)
+call cusparseDbsrsm2_bufferSize sync (handle: cusparseHandle, dirA: u32, transA: u32, transXY: u32, mb: i32, n: i32, nnzb: i32, descrA: cusparseMatDescr, bsrSortedVal: CUdeviceptr, bsrSortedRowPtr: CUdeviceptr, bsrSortedColInd: CUdeviceptr, blockSize: i32, info: bsrsm2Info, pBufferSizeInBytes: out i32)
+call cusparseDbsrsm2_solve sync (handle: cusparseHandle, dirA: u32, transA: u32, transXY: u32, mb: i32, n: i32, nnzb: i32, alpha: scalar f64, descrA: cusparseMatDescr, bsrSortedVal: CUdeviceptr, bsrSortedRowPtr: CUdeviceptr, bsrSortedColInd: CUdeviceptr, blockSize: i32, info: bsrsm2Info, B: CUdeviceptr, ldb: i32, X: CUdeviceptr, ldx: i32, policy: u32, pBuffer: CUdeviceptr)
+call cusparseDbsrsv2_analysis sync (handle: cusparseHandle, dirA: u32, transA: u32, mb: i32, nnzb: i32, descrA: cusparseMatDescr, bsrSortedValA: CUdeviceptr, bsrSortedRowPtrA: CUdeviceptr, bsrSortedColIndA: CUdeviceptr, blockDim: i32, info: bsrsv2Info, policy: u32, pBuffer: CUdeviceptr)
+call cusparseDbsrsv2_bufferSize sync (handle: cusparseHandle, dirA: u32, transA: u32, mb: i32, nnzb: i32, descrA: cusparseMatDescr, bsrSortedValA: CUdeviceptr, bsrSortedRowPtrA: CUdeviceptr, bsrSortedColIndA: CUdeviceptr, blockDim: i32, info: bsrsv2Info, pBufferSizeInBytes: out i32)
+call cusparseDbsrsv2_solve sync (handle: cusparseHandle, dirA: u32, transA: u32, mb: i32, nnzb: i32, alpha: scalar f64, descrA: cusparseMatDescr, bsrSortedValA: CUdeviceptr, bsrSortedRowPtrA: CUdeviceptr, bsrSortedColIndA: CUdeviceptr, blockDim: i32, info: bsrsv2Info, f: CUdeviceptr, x: CUdeviceptr, policy: u32, pBuffer: CUdeviceptr)
+call cusparseDcsrgeam2 sync (handle: cusparseHandle, m: i32, n: i32, alpha: scalar f64, descrA: cusparseMatDescr, nnzA: i32, csrSortedValA: CUdeviceptr, csrSortedRowPtrA: CUdeviceptr, csrSortedColIndA: CUdeviceptr, beta: scalar f64, descrB: cusparseMatDescr, nnzB: i32, csrSortedValB: CUdeviceptr, csrSortedRowPtrB: CUdeviceptr, csrSortedColIndB: CUdeviceptr, descrC: cusparseMatDescr, csrSortedValC: CUdeviceptr, csrSortedRowPtrC: CUdeviceptr, csrSortedColIndC: CUdeviceptr, pBuffer: CUdeviceptr)
+call cusparseDcsrgeam2_bufferSizeExt sync (handle: cusparseHandle, m: i32, n: i32, alpha: scalar f64, descrA: cusparseMatDescr, nnzA: i32, csrSortedValA: CUdeviceptr, csrSortedRowPtrA: CUdeviceptr, csrSortedColIndA: CUdeviceptr, beta: scalar f64, descrB: cusparseMatDescr, nnzB: i32, csrSortedValB: CUdeviceptr, csrSortedRowPtrB: CUdeviceptr, csrSortedColIndB: CUdeviceptr, descrC: cusparseMatDescr, csrSortedValC: CUdeviceptr, csrSortedRowPtrC: CUdeviceptr, csrSortedColIndC: CUdeviceptr, pBufferSizeInBytes: out usize)
+call cusparseDcsru2csr sync (handle: cusparseHandle, m: i32, n: i32, nnz: i32, descrA: cusparseMatDescr, csrVal: CUdeviceptr, csrRowPtr: CUdeviceptr, csrColInd: CUdeviceptr, info: csru2csrInfo, pBuffer: CUdeviceptr)
+call cusparseDcsru2csr_bufferSizeExt sync (handle: cusparseHandle, m: i32, n: i32, nnz: i32, csrVal: CUdeviceptr, csrRowPtr: CUdeviceptr, csrColInd: CUdeviceptr, info: csru2csrInfo, pBufferSizeInBytes: out usize)
+bent cusparseDestroy sync (handle: drop cusparseHandle)
+call cusparseDestroyBsrsm2Info sync (info: drop bsrsm2Info)
+call cusparseDestroyBsrsv2Info sync (info: drop bsrsv2Info)
+call cusparseDestroyCsru2csrInfo sync (info: drop csru2csrInfo)
+call cusparseDestroyDnMat sync (dnMatDescr: drop cusparseDnMat)
+call cusparseDestroyDnVec sync (dnVecDescr: drop cusparseDnVec)
+call cusparseDestroyMatDescr sync (descrA: drop cusparseMatDescr)
+call cusparseDestroySpMat sync (spMatDescr: drop cusparseSpMat)
+call cusparseDgtsv2 sync (handle: cusparseHandle, m: i32, n: i32, dl: CUdeviceptr, d: CUdeviceptr, du: CUdeviceptr, B: CUdeviceptr, ldb: i32, pBuffer: CUdeviceptr)
+call cusparseDgtsv2StridedBatch sync (handle: cusparseHandle, m: i32, dl: CUdeviceptr, d: CUdeviceptr, du: CUdeviceptr, x: CUdeviceptr, batchCount: i32, batchStride: i32, pBuffer: CUdeviceptr)
+call cusparseDgtsv2StridedBatch_bufferSizeExt sync (handle: cusparseHandle, m: i32, dl: CUdeviceptr, d: CUdeviceptr, du: CUdeviceptr, x: CUdeviceptr, batchCount: i32, batchStride: i32, bufferSizeInBytes: out usize)
+call cusparseDgtsv2_bufferSizeExt sync (handle: cusparseHandle, m: i32, n: i32, dl: CUdeviceptr, d: CUdeviceptr, du: CUdeviceptr, B: CUdeviceptr, ldb: i32, bufferSizeInBytes: out usize)
+call cusparseDgtsv2_nopivot sync (handle: cusparseHandle, m: i32, n: i32, dl: CUdeviceptr, d: CUdeviceptr, du: CUdeviceptr, B: CUdeviceptr, ldb: i32, pBuffer: CUdeviceptr)
+call cusparseDgtsv2_nopivot_bufferSizeExt sync (handle: cusparseHandle, m: i32, n: i32, dl: CUdeviceptr, d: CUdeviceptr, du: CUdeviceptr, B: CUdeviceptr, ldb: i32, bufferSizeInBytes: out usize)
+call cusparseDnMatSetStridedBatch sync (dnMatDescr: cusparseDnMat, batchCount: i32, batchStride: i64)
+guest cusparseGetErrorString (status: u32) -> text
+call cusparseGetPointerMode sync (handle: cusparseHandle, mode: out u32)
+guest cusparseGetProperty (kind: u32, value: ptr)
+call cusparseGetStream sync (handle: cusparseHandle, streamId: out CUstream)
+call cusparseGetVersion sync (handle: cusparseHandle, version: out i32)
+call cusparseSDDMM sync (handle: cusparseHandle, opA: u32, opB: u32, alpha: scalar of computeType, matA: cusparseDnMat, matB: cusparseDnMat, beta: scalar of computeType, matC: cusparseSpMat, computeType: u32, alg: u32, externalBuffer: CUdeviceptr)
+call cusparseSDDMM_bufferSize sync (handle: cusparseHandle, opA: u32, opB: u32, alpha: scalar of computeType, matA: cusparseDnMat, matB: cusparseDnMat, beta: scalar of computeType, matC: cusparseSpMat, computeType: u32, alg: u32, bufferSize: out usize)
+call cusparseSDDMM_preprocess sync (handle: cusparseHandle, opA: u32, opB: u32, alpha: scalar of computeType, matA: cusparseDnMat, matB: cusparseDnMat, beta: scalar of computeType, matC: cusparseSpMat, computeType: u32, alg: u32, externalBuffer: CUdeviceptr)
+call cusparseSbsrmm sync (handle: cusparseHandle, dirA: u32, transA: u32, transB: u32, mb: i32, n: i32, kb: i32, nnzb: i32, alpha: scalar f32, descrA: cusparseMatDescr, bsrSortedValA: CUdeviceptr, bsrSortedRowPtrA: CUdeviceptr, bsrSortedColIndA: CUdeviceptr, blockSize: i32, B: CUdeviceptr, ldb: i32, beta: scalar f32, C: CUdeviceptr, ldc: i32)
+call cusparseSbsrmv sync (handle: cusparseHandle, dirA: u32, transA: u32, mb: i32, nb: i32, nnzb: i32, alpha: scalar f32, descrA: cusparseMatDescr, bsrSortedValA: CUdeviceptr, bsrSortedRowPtrA: CUdeviceptr, bsrSortedColIndA: CUdeviceptr, blockDim: i32, x: CUdeviceptr, beta: scalar f32, y: CUdeviceptr)
+call cusparseSbsrsm2_analysis sync (handle: cusparseHandle, dirA: u32, transA: u32, transXY: u32, mb: i32, n: i32, nnzb: i32, descrA: cusparseMatDescr, bsrSortedVal: CUdeviceptr, bsrSortedRowPtr: CUdeviceptr, bsrSortedColInd: CUdeviceptr, blockSize: i32, info: bsrsm2Info, policy: u32, pBuffer: CUdeviceptr)
+call cusparseSbsrsm2_bufferSize sync (handle: cusparseHandle, dirA: u32, transA: u32, transXY: u32, mb: i32, n: i32, nnzb: i32, descrA: cusparseMatDescr, bsrSortedVal: CUdeviceptr, bsrSortedRowPtr: CUdeviceptr, bsrSortedColInd: CUdeviceptr, blockSize: i32, info: bsrsm2Info, pBufferSizeInBytes: out i32)
+call cusparseSbsrsm2_solve sync (handle: cusparseHandle, dirA: u32, transA: u32, transXY: u32, mb: i32, n: i32, nnzb: i32, alpha: scalar f32, descrA: cusparseMatDescr, bsrSortedVal: CUdeviceptr, bsrSortedRowPtr: CUdeviceptr, bsrSortedColInd: CUdeviceptr, blockSize: i32, info: bsrsm2Info, B: CUdeviceptr, ldb: i32, X: CUdeviceptr, ldx: i32, policy: u32, pBuffer: CUdeviceptr)
+call cusparseSbsrsv2_analysis sync (handle: cusparseHandle, dirA: u32, transA: u32, mb: i32, nnzb: i32, descrA: cusparseMatDescr, bsrSortedValA: CUdeviceptr, bsrSortedRowPtrA: CUdeviceptr, bsrSortedColIndA: CUdeviceptr, blockDim: i32, info: bsrsv2Info, policy: u32, pBuffer: CUdeviceptr)
+call cusparseSbsrsv2_bufferSize sync (handle: cusparseHandle, dirA: u32, transA: u32, mb: i32, nnzb: i32, descrA: cusparseMatDescr, bsrSortedValA: CUdeviceptr, bsrSortedRowPtrA: CUdeviceptr, bsrSortedColIndA: CUdeviceptr, blockDim: i32, info: bsrsv2Info, pBufferSizeInBytes: out i32)
+call cusparseSbsrsv2_solve sync (handle: cusparseHandle, dirA: u32, transA: u32, mb: i32, nnzb: i32, alpha: scalar f32, descrA: cusparseMatDescr, bsrSortedValA: CUdeviceptr, bsrSortedRowPtrA: CUdeviceptr, bsrSortedColIndA: CUdeviceptr, blockDim: i32, info: bsrsv2Info, f: CUdeviceptr, x: CUdeviceptr, policy: u32, pBuffer: CUdeviceptr)
+call cusparseScsrgeam2 sync (handle: cusparseHandle, m: i32, n: i32, alpha: scalar f32, descrA: cusparseMatDescr, nnzA: i32, csrSortedValA: CUdeviceptr, csrSortedRowPtrA: CUdeviceptr, csrSortedColIndA: CUdeviceptr, beta: scalar f32, descrB: cusparseMatDescr, nnzB: i32, csrSortedValB: CUdeviceptr, csrSortedRowPtrB: CUdeviceptr, csrSortedColIndB: CUdeviceptr, descrC: cusparseMatDescr, csrSortedValC: CUdeviceptr, csrSortedRowPtrC: CUdeviceptr, csrSortedColIndC: CUdeviceptr, pBuffer: CUdeviceptr)
+call cusparseScsrgeam2_bufferSizeExt sync (handle: cusparseHandle, m: i32, n: i32, alpha: scalar f32, descrA: cusparseMatDescr, nnzA: i32, csrSortedValA: CUdeviceptr, csrSortedRowPtrA: CUdeviceptr, csrSortedColIndA: CUdeviceptr, beta: scalar f32, descrB: cusparseMatDescr, nnzB: i32, csrSortedValB: CUdeviceptr, csrSortedRowPtrB: CUdeviceptr, csrSortedColIndB: CUdeviceptr, descrC: cusparseMatDescr, csrSortedValC: CUdeviceptr, csrSortedRowPtrC: CUdeviceptr, csrSortedColIndC: CUdeviceptr, pBufferSizeInBytes: out usize)
+call cusparseScsru2csr sync (handle: cusparseHandle, m: i32, n: i32, nnz: i32, descrA: cusparseMatDescr, csrVal: CUdeviceptr, csrRowPtr: CUdeviceptr, csrColInd: CUdeviceptr, info: csru2csrInfo, pBuffer: CUdeviceptr)
+call cusparseScsru2csr_bufferSizeExt sync (handle: cusparseHandle, m: i32, n: i32, nnz: i32, csrVal: CUdeviceptr, csrRowPtr: CUdeviceptr, csrColInd: CUdeviceptr, info: csru2csrInfo, pBufferSizeInBytes: out usize)
+call cusparseSetMatDiagType sync (descrA: cusparseMatDescr, diagType: u32)
+call cusparseSetMatFillMode sync (descrA: cusparseMatDescr, fillMode: u32)
+call cusparseSetMatIndexBase sync (descrA: cusparseMatDescr, base: u32)
+call cusparseSetMatType sync (descrA: cusparseMatDescr, kind: u32)
+bent cusparseSetPointerMode sync (handle: cusparseHandle, mode: u32)
+bent cusparseSetStream sync (handle: cusparseHandle, streamId: CUstream)
+call cusparseSgtsv2 sync (handle: cusparseHandle, m: i32, n: i32, dl: CUdeviceptr, d: CUdeviceptr, du: CUdeviceptr, B: CUdeviceptr, ldb: i32, pBuffer: CUdeviceptr)
+call cusparseSgtsv2StridedBatch sync (handle: cusparseHandle, m: i32, dl: CUdeviceptr, d: CUdeviceptr, du: CUdeviceptr, x: CUdeviceptr, batchCount: i32, batchStride: i32, pBuffer: CUdeviceptr)
+call cusparseSgtsv2StridedBatch_bufferSizeExt sync (handle: cusparseHandle, m: i32, dl: CUdeviceptr, d: CUdeviceptr, du: CUdeviceptr, x: CUdeviceptr, batchCount: i32, batchStride: i32, bufferSizeInBytes: out usize)
+call cusparseSgtsv2_bufferSizeExt sync (handle: cusparseHandle, m: i32, n: i32, dl: CUdeviceptr, d: CUdeviceptr, du: CUdeviceptr, B: CUdeviceptr, ldb: i32, bufferSizeInBytes: out usize)
+call cusparseSgtsv2_nopivot sync (handle: cusparseHandle, m: i32, n: i32, dl: CUdeviceptr, d: CUdeviceptr, du: CUdeviceptr, B: CUdeviceptr, ldb: i32, pBuffer: CUdeviceptr)
+call cusparseSgtsv2_nopivot_bufferSizeExt sync (handle: cusparseHandle, m: i32, n: i32, dl: CUdeviceptr, d: CUdeviceptr, du: CUdeviceptr, B: CUdeviceptr, ldb: i32, bufferSizeInBytes: out usize)
+call cusparseSpGEMM_compute sync (handle: cusparseHandle, opA: u32, opB: u32, alpha: scalar of computeType, matA: cusparseSpMat, matB: cusparseSpMat, beta: scalar of computeType, matC: cusparseSpMat, computeType: u32, alg: u32, spgemmDescr: cusparseSpGEMMDescr, bufferSize2: out usize, externalBuffer2: CUdeviceptr)
+call cusparseSpGEMM_copy sync (handle: cusparseHandle, opA: u32, opB: u32, alpha: scalar of computeType, matA: cusparseSpMat, matB: cusparseSpMat, beta: scalar of computeType, matC: cusparseSpMat, computeType: u32, alg: u32, spgemmDescr: cusparseSpGEMMDescr)
+call cusparseSpGEMM_createDescr sync (descr: out cusparseSpGEMMDescr)
+call cusparseSpGEMM_destroyDescr sync (descr: drop cusparseSpGEMMDescr)
+call cusparseSpGEMM_workEstimation sync (handle: cusparseHandle, opA: u32, opB: u32, alpha: scalar of computeType, matA: cusparseSpMat, matB: cusparseSpMat, beta: scalar of computeType, matC: cusparseSpMat, computeType: u32, alg: u32, spgemmDescr: cusparseSpGEMMDescr, bufferSize1: out usize, externalBuffer1: CUdeviceptr)
+call cusparseSpMM sync (handle: cusparseHandle, opA: u32, opB: u32, alpha: scalar of computeType, matA: cusparseSpMat, matB: cusparseDnMat, beta: scalar of computeType, matC: cusparseDnMat, computeType: u32, alg: u32, externalBuffer: CUdeviceptr)
+call cusparseSpMM_bufferSize sync (handle: cusparseHandle, opA: u32, opB: u32, alpha: scalar of computeType, matA: cusparseSpMat, matB: cusparseDnMat, beta: scalar of computeType, matC: cusparseDnMat, computeType: u32, alg: u32, bufferSize: out usize)
+call cusparseSpMV sync (handle: cusparseHandle, opA: u32, alpha: scalar of computeType, matA: cusparseSpMat, vecX: cusparseDnVec, beta: scalar of computeType, vecY: cusparseDnVec, computeType: u32, alg: u32, externalBuffer: CUdeviceptr)
+call cusparseSpMV_bufferSize sync (handle: cusparseHandle, opA: u32, alpha: scalar of computeType, matA: cusparseSpMat, vecX: cusparseDnVec, beta: scalar of computeType, vecY: cusparseDnVec, computeType: u32, alg: u32, bufferSize: out usize)
+call cusparseSpMatGetSize sync (spMatDescr: cusparseSpMat, rows: out i64, cols: out i64, nnz: out i64)
+call cusparseSpMatSetAttribute sync (spMatDescr: cusparseSpMat, attribute: u32, data: in u8[dataSize], dataSize: usize)
+call cusparseSpSM_analysis sync (handle: cusparseHandle, opA: u32, opB: u32, alpha: scalar of computeType, matA: cusparseSpMat, matB: cusparseDnMat, matC: cusparseDnMat, computeType: u32, alg: u32, spsmDescr: cusparseSpSMDescr, externalBuffer: CUdeviceptr)
+call cusparseSpSM_bufferSize sync (handle: cusparseHandle, opA: u32, opB: u32, alpha: scalar of computeType, matA: cusparseSpMat, matB: cusparseDnMat, matC: cusparseDnMat, computeType: u32, alg: u32, spsmDescr: cusparseSpSMDescr, bufferSize: out usize)
+call cusparseSpSM_createDescr sync (descr: out cusparseSpSMDescr)
+call cusparseSpSM_destroyDescr sync (descr: drop cusparseSpSMDescr)
+call cusparseSpSM_solve sync (handle: cusparseHandle, opA: u32, opB: u32, alpha: scalar of computeType, matA: cusparseSpMat, matB: cusparseDnMat, matC: cusparseDnMat, computeType: u32, alg: u32, spsmDescr: cusparseSpSMDescr)
+call cusparseSpSV_analysis sync (handle: cusparseHandle, opA: u32, alpha: scalar of computeType, matA: cusparseSpMat, vecX: cusparseDnVec, vecY: cusparseDnVec, computeType: u32, alg: u32, spsvDescr: cusparseSpSVDescr, externalBuffer: CUdeviceptr)
+call cusparseSpSV_bufferSize sync (handle: cusparseHandle, opA: u32, alpha: scalar of computeType, matA: cusparseSpMat, vecX: cusparseDnVec, vecY: cusparseDnVec, computeType: u32, alg: u32, spsvDescr: cusparseSpSVDescr, bufferSize: out usize)
+call cusparseSpSV_createDescr sync (descr: out cusparseSpSVDescr)
+call cusparseSpSV_destroyDescr sync (descr: drop cusparseSpSVDescr)
+call cusparseSpSV_solve sync (handle: cusparseHandle, opA: u32, alpha: scalar of computeType, matA: cusparseSpMat, vecX: cusparseDnVec, vecY: cusparseDnVec, computeType: u32, alg: u32, spsvDescr: cusparseSpSVDescr)
+call cusparseXbsrsm2_zeroPivot sync (handle: cusparseHandle, info: bsrsm2Info, position: scalar out i32)
+call cusparseXbsrsv2_zeroPivot sync (handle: cusparseHandle, info: bsrsv2Info, position: scalar out i32)
+call cusparseXcoo2csr sync (handle: cusparseHandle, cooRowInd: CUdeviceptr, nnz: i32, m: i32, csrSortedRowPtr: CUdeviceptr, idxBase: u32)
+call cusparseXcoosortByRow sync (handle: cusparseHandle, m: i32, n: i32, nnz: i32, cooRowsA: CUdeviceptr, cooColsA: CUdeviceptr, P: CUdeviceptr, pBuffer: CUdeviceptr)
+call cusparseXcoosort_bufferSizeExt sync (handle: cusparseHandle, m: i32, n: i32, nnz: i32, cooRowsA: CUdeviceptr, cooColsA: CUdeviceptr, pBufferSizeInBytes: out usize)
+call cusparseXcsr2coo sync (handle: cusparseHandle, csrSortedRowPtr: CUdeviceptr, nnz: i32, m: i32, cooRowInd: CUdeviceptr, idxBase: u32)
+call cusparseXcsrgeam2Nnz sync (handle: cusparseHandle, m: i32, n: i32, descrA: cusparseMatDescr, nnzA: i32, csrSortedRowPtrA: CUdeviceptr, csrSortedColIndA: CUdeviceptr, descrB: cusparseMatDescr, nnzB: i32, csrSortedRowPtrB: CUdeviceptr, csrSortedColIndB: CUdeviceptr, descrC: cusparseMatDescr, csrSortedRowPtrC: CUdeviceptr, nnzTotalDevHostPtr: scalar out i32, workspace: CUdeviceptr)
+call cusparseXcsrsort sync (handle: cusparseHandle, m: i32, n: i32, nnz: i32, descrA: cusparseMatDescr, csrRowPtrA: CUdeviceptr, csrColIndA: CUdeviceptr, P: CUdeviceptr, pBuffer: CUdeviceptr)
+call cusparseXcsrsort_bufferSizeExt sync (handle: cusparseHandle, m: i32, n: i32, nnz: i32, csrRowPtrA: CUdeviceptr, csrColIndA: CUdeviceptr, pBufferSizeInBytes: out usize)
+call cusparseZbsrmm sync (handle: cusparseHandle, dirA: u32, transA: u32, transB: u32, mb: i32, n: i32, kb: i32, nnzb: i32, alpha: scalar cuDoubleComplex, descrA: cusparseMatDescr, bsrSortedValA: CUdeviceptr, bsrSortedRowPtrA: CUdeviceptr, bsrSortedColIndA: CUdeviceptr, blockSize: i32, B: CUdeviceptr, ldb: i32, beta: scalar cuDoubleComplex, C: CUdeviceptr, ldc: i32)
+call cusparseZbsrmv sync (handle: cusparseHandle, dirA: u32, transA: u32, mb: i32, nb: i32, nnzb: i32, alpha: scalar cuDoubleComplex, descrA: cusparseMatDescr, bsrSortedValA: CUdeviceptr, bsrSortedRowPtrA: CUdeviceptr, bsrSortedColIndA: CUdeviceptr, blockDim: i32, x: CUdeviceptr, beta: scalar cuDoubleComplex, y: CUdeviceptr)
+call cusparseZbsrsm2_analysis sync (handle: cusparseHandle, dirA: u32, transA: u32, transXY: u32, mb: i32, n: i32, nnzb: i32, descrA: cusparseMatDescr, bsrSortedVal: CUdeviceptr, bsrSortedRowPtr: CUdeviceptr, bsrSortedColInd: CUdeviceptr, blockSize: i32, info: bsrsm2Info, policy: u32, pBuffer: CUdeviceptr)
+call cusparseZbsrsm2_bufferSize sync (handle: cusparseHandle, dirA: u32, transA: u32, transXY: u32, mb: i32, n: i32, nnzb: i32, descrA: cusparseMatDescr, bsrSortedVal: CUdeviceptr, bsrSortedRowPtr: CUdeviceptr, bsrSortedColInd: CUdeviceptr, blockSize: i32, info: bsrsm2Info, pBufferSizeInBytes: out i32)
+call cusparseZbsrsm2_solve sync (handle: cusparseHandle, dirA: u32, transA: u32, transXY: u32, mb: i32, n: i32, nnzb: i32, alpha: scalar cuDoubleComplex, descrA: cusparseMatDescr, bsrSortedVal: CUdeviceptr, bsrSortedRowPtr: CUdeviceptr, bsrSortedColInd: CUdeviceptr, blockSize: i32, info: bsrsm2Info, B: CUdeviceptr, ldb: i32, X: CUdeviceptr, ldx: i32, policy: u32, pBuffer: CUdeviceptr)
+call cusparseZbsrsv2_analysis sync (handle: cusparseHandle, dirA: u32, transA: u32, mb: i32, nnzb: i32, descrA: cusparseMatDescr, bsrSortedValA: CUdeviceptr, bsrSortedRowPtrA: CUdeviceptr, bsrSortedColIndA: CUdeviceptr, blockDim: i32, info: bsrsv2Info, policy: u32, pBuffer: CUdeviceptr)
+call cusparseZbsrsv2_bufferSize sync (handle: cusparseHandle, dirA: u32, transA: u32, mb: i32, nnzb: i32, descrA: cusparseMatDescr, bsrSortedValA: CUdeviceptr, bsrSortedRowPtrA: CUdeviceptr, bsrSortedColIndA: CUdeviceptr, blockDim: i32, info: bsrsv2Info, pBufferSizeInBytes: out i32)
+call cusparseZbsrsv2_solve sync (handle: cusparseHandle, dirA: u32, transA: u32, mb: i32, nnzb: i32, alpha: scalar cuDoubleComplex, descrA: cusparseMatDescr, bsrSortedValA: CUdeviceptr, bsrSortedRowPtrA: CUdeviceptr, bsrSortedColIndA: CUdeviceptr, blockDim: i32, info: bsrsv2Info, f: CUdeviceptr, x: CUdeviceptr, policy: u32, pBuffer: CUdeviceptr)
+call cusparseZcsrgeam2 sync (handle: cusparseHandle, m: i32, n: i32, alpha: scalar cuDoubleComplex, descrA: cusparseMatDescr, nnzA: i32, csrSortedValA: CUdeviceptr, csrSortedRowPtrA: CUdeviceptr, csrSortedColIndA: CUdeviceptr, beta: scalar cuDoubleComplex, descrB: cusparseMatDescr, nnzB: i32, csrSortedValB: CUdeviceptr, csrSortedRowPtrB: CUdeviceptr, csrSortedColIndB: CUdeviceptr, descrC: cusparseMatDescr, csrSortedValC: CUdeviceptr, csrSortedRowPtrC: CUdeviceptr, csrSortedColIndC: CUdeviceptr, pBuffer: CUdeviceptr)
+call cusparseZcsrgeam2_bufferSizeExt sync (handle: cusparseHandle, m: i32, n: i32, alpha: scalar cuDoubleComplex, descrA: cusparseMatDescr, nnzA: i32, csrSortedValA: CUdeviceptr, csrSortedRowPtrA: CUdeviceptr, csrSortedColIndA: CUdeviceptr, beta: scalar cuDoubleComplex, descrB: cusparseMatDescr, nnzB: i32, csrSortedValB: CUdeviceptr, csrSortedRowPtrB: CUdeviceptr, csrSortedColIndB: CUdeviceptr, descrC: cusparseMatDescr, csrSortedValC: CUdeviceptr, csrSortedRowPtrC: CUdeviceptr, csrSortedColIndC: CUdeviceptr, pBufferSizeInBytes: out usize)
+call cusparseZcsru2csr sync (handle: cusparseHandle, m: i32, n: i32, nnz: i32, descrA: cusparseMatDescr, csrVal: CUdeviceptr, csrRowPtr: CUdeviceptr, csrColInd: CUdeviceptr, info: csru2csrInfo, pBuffer: CUdeviceptr)
+call cusparseZcsru2csr_bufferSizeExt sync (handle: cusparseHandle, m: i32, n: i32, nnz: i32, csrVal: CUdeviceptr, csrRowPtr: CUdeviceptr, csrColInd: CUdeviceptr, info: csru2csrInfo, pBufferSizeInBytes: out usize)
+call cusparseZgtsv2 sync (handle: cusparseHandle, m: i32, n: i32, dl: CUdeviceptr, d: CUdeviceptr, du: CUdeviceptr, B: CUdeviceptr, ldb: i32, pBuffer: CUdeviceptr)
+call cusparseZgtsv2StridedBatch sync (handle: cusparseHandle, m: i32, dl: CUdeviceptr, d: CUdeviceptr, du: CUdeviceptr, x: CUdeviceptr, batchCount: i32, batchStride: i32, pBuffer: CUdeviceptr)
+call cusparseZgtsv2StridedBatch_bufferSizeExt sync (handle: cusparseHandle, m: i32, dl: CUdeviceptr, d: CUdeviceptr, du: CUdeviceptr, x: CUdeviceptr, batchCount: i32, batchStride: i32, bufferSizeInBytes: out usize)
+call cusparseZgtsv2_bufferSizeExt sync (handle: cusparseHandle, m: i32, n: i32, dl: CUdeviceptr, d: CUdeviceptr, du: CUdeviceptr, B: CUdeviceptr, ldb: i32, bufferSizeInBytes: out usize)
+call cusparseZgtsv2_nopivot sync (handle: cusparseHandle, m: i32, n: i32, dl: CUdeviceptr, d: CUdeviceptr, du: CUdeviceptr, B: CUdeviceptr, ldb: i32, pBuffer: CUdeviceptr)
+call cusparseZgtsv2_nopivot_bufferSizeExt sync (handle: cusparseHandle, m: i32, n: i32, dl: CUdeviceptr, d: CUdeviceptr, du: CUdeviceptr, B: CUdeviceptr, ldb: i32, bufferSizeInBytes: out usize)
+
+# The rest of the documentation's.
+absent cusparseAxpby cusparseBlockedEllGet cusparseBsrSetStridedBatch cusparseCbsr2csr
+absent cusparseCbsric02 cusparseCbsric02_analysis cusparseCbsric02_bufferSize
+absent cusparseCbsric02_bufferSizeExt cusparseCbsrilu02 cusparseCbsrilu02_analysis
+absent cusparseCbsrilu02_bufferSize cusparseCbsrilu02_bufferSizeExt cusparseCbsrilu02_numericBoost
+absent cusparseCbsrsm2_bufferSizeExt cusparseCbsrsv2_bufferSizeExt cusparseCbsrxmv cusparseCcsr2bsr
+absent cusparseCcsr2csr_compress cusparseCcsr2csru cusparseCcsr2gebsr cusparseCcsr2gebsr_bufferSize
+absent cusparseCcsr2gebsr_bufferSizeExt cusparseCcsrcolor cusparseCcsric02 cusparseCcsric02_analysis
+absent cusparseCcsric02_bufferSize cusparseCcsric02_bufferSizeExt cusparseCcsrilu02
+absent cusparseCcsrilu02_analysis cusparseCcsrilu02_bufferSize cusparseCcsrilu02_bufferSizeExt
+absent cusparseCcsrilu02_numericBoost cusparseCgebsr2csr cusparseCgebsr2gebsc
+absent cusparseCgebsr2gebsc_bufferSize cusparseCgebsr2gebsc_bufferSizeExt cusparseCgebsr2gebsr
+absent cusparseCgebsr2gebsr_bufferSize cusparseCgebsr2gebsr_bufferSizeExt cusparseCgemvi
+absent cusparseCgemvi_bufferSize cusparseCgpsvInterleavedBatch
+absent cusparseCgpsvInterleavedBatch_bufferSizeExt cusparseCgtsvInterleavedBatch
+absent cusparseCgtsvInterleavedBatch_bufferSizeExt cusparseCnnz cusparseCnnz_compress
+absent cusparseConstBlockedEllGet cusparseConstCooGet cusparseConstCscGet cusparseConstCsrGet
+absent cusparseConstDnMatGet cusparseConstDnMatGetValues cusparseConstDnVecGet
+absent cusparseConstDnVecGetValues cusparseConstSpMatGetValues cusparseConstSpVecGet
+absent cusparseConstSpVecGetValues cusparseCooGet cusparseCooSetPointers cusparseCreateBlockedEll
+absent cusparseCreateBsr cusparseCreateBsric02Info cusparseCreateBsrilu02Info
+absent cusparseCreateColorInfo cusparseCreateConstBlockedEll cusparseCreateConstBsr
+absent cusparseCreateConstCoo cusparseCreateConstCsc cusparseCreateConstDnMat
+absent cusparseCreateConstDnVec cusparseCreateConstSlicedEll cusparseCreateConstSpVec
+absent cusparseCreateCsc cusparseCreateCsric02Info cusparseCreateCsrilu02Info
+absent cusparseCreatePruneInfo cusparseCreateSlicedEll cusparseCreateSpVec cusparseCscGet
+absent cusparseCscSetPointers cusparseCsrGet cusparseDbsr2csr cusparseDbsric02
+absent cusparseDbsric02_analysis cusparseDbsric02_bufferSize cusparseDbsric02_bufferSizeExt
+absent cusparseDbsrilu02 cusparseDbsrilu02_analysis cusparseDbsrilu02_bufferSize
+absent cusparseDbsrilu02_bufferSizeExt cusparseDbsrilu02_numericBoost cusparseDbsrsm2_bufferSizeExt
+absent cusparseDbsrsv2_bufferSizeExt cusparseDbsrxmv cusparseDcsr2bsr cusparseDcsr2csr_compress
+absent cusparseDcsr2csru cusparseDcsr2gebsr cusparseDcsr2gebsr_bufferSize
+absent cusparseDcsr2gebsr_bufferSizeExt cusparseDcsrcolor cusparseDcsric02 cusparseDcsric02_analysis
+absent cusparseDcsric02_bufferSize cusparseDcsric02_bufferSizeExt cusparseDcsrilu02
+absent cusparseDcsrilu02_analysis cusparseDcsrilu02_bufferSize cusparseDcsrilu02_bufferSizeExt
+absent cusparseDcsrilu02_numericBoost cusparseDenseToSparse_analysis
+absent cusparseDenseToSparse_bufferSize cusparseDenseToSparse_convert cusparseDestroyBsric02Info
+absent cusparseDestroyBsrilu02Info cusparseDestroyColorInfo cusparseDestroyCsric02Info
+absent cusparseDestroyCsrilu02Info cusparseDestroyPruneInfo cusparseDestroySpVec cusparseDgebsr2csr
+absent cusparseDgebsr2gebsc cusparseDgebsr2gebsc_bufferSize cusparseDgebsr2gebsc_bufferSizeExt
+absent cusparseDgebsr2gebsr cusparseDgebsr2gebsr_bufferSize cusparseDgebsr2gebsr_bufferSizeExt
+absent cusparseDgemvi cusparseDgemvi_bufferSize cusparseDgpsvInterleavedBatch
+absent cusparseDgpsvInterleavedBatch_bufferSizeExt cusparseDgtsvInterleavedBatch
+absent cusparseDgtsvInterleavedBatch_bufferSizeExt cusparseDnMatGet cusparseDnMatGetStridedBatch
+absent cusparseDnMatGetValues cusparseDnMatSetValues cusparseDnVecGet cusparseDnVecGetValues
+absent cusparseDnVecSetValues cusparseDnnz cusparseDnnz_compress cusparseDpruneCsr2csr
+absent cusparseDpruneCsr2csrByPercentage cusparseDpruneCsr2csrByPercentage_bufferSizeExt
+absent cusparseDpruneCsr2csrNnz cusparseDpruneCsr2csrNnzByPercentage
+absent cusparseDpruneCsr2csr_bufferSizeExt cusparseDpruneDense2csr
+absent cusparseDpruneDense2csrByPercentage cusparseDpruneDense2csrByPercentage_bufferSizeExt
+absent cusparseDpruneDense2csrNnz cusparseDpruneDense2csrNnzByPercentage
+absent cusparseDpruneDense2csr_bufferSizeExt cusparseGather cusparseGetErrorName
+absent cusparseGetMatDiagType cusparseGetMatFillMode cusparseGetMatIndexBase cusparseGetMatType
+absent cusparseHpruneCsr2csr cusparseHpruneCsr2csrByPercentage
+absent cusparseHpruneCsr2csrByPercentage_bufferSizeExt cusparseHpruneCsr2csrNnz
+absent cusparseHpruneCsr2csrNnzByPercentage cusparseHpruneCsr2csr_bufferSizeExt
+absent cusparseHpruneDense2csr cusparseHpruneDense2csrByPercentage
+absent cusparseHpruneDense2csrByPercentage_bufferSizeExt cusparseHpruneDense2csrNnz
+absent cusparseHpruneDense2csrNnzByPercentage cusparseHpruneDense2csr_bufferSizeExt
+absent cusparseLoggerForceDisable cusparseLoggerOpenFile cusparseLoggerSetCallback
+absent cusparseLoggerSetFile cusparseLoggerSetLevel cusparseLoggerSetMask cusparseRot
+absent cusparseSbsr2csr cusparseSbsric02 cusparseSbsric02_analysis cusparseSbsric02_bufferSize
+absent cusparseSbsric02_bufferSizeExt cusparseSbsrilu02 cusparseSbsrilu02_analysis
+absent cusparseSbsrilu02_bufferSize cusparseSbsrilu02_bufferSizeExt cusparseSbsrilu02_numericBoost
+absent cusparseSbsrsm2_bufferSizeExt cusparseSbsrsv2_bufferSizeExt cusparseSbsrxmv cusparseScatter
+absent cusparseScsr2bsr cusparseScsr2csr_compress cusparseScsr2csru cusparseScsr2gebsr
+absent cusparseScsr2gebsr_bufferSize cusparseScsr2gebsr_bufferSizeExt cusparseScsrcolor
+absent cusparseScsric02 cusparseScsric02_analysis cusparseScsric02_bufferSize
+absent cusparseScsric02_bufferSizeExt cusparseScsrilu02 cusparseScsrilu02_analysis
+absent cusparseScsrilu02_bufferSize cusparseScsrilu02_bufferSizeExt cusparseScsrilu02_numericBoost
+absent cusparseSgebsr2csr cusparseSgebsr2gebsc cusparseSgebsr2gebsc_bufferSize
+absent cusparseSgebsr2gebsc_bufferSizeExt cusparseSgebsr2gebsr cusparseSgebsr2gebsr_bufferSize
+absent cusparseSgebsr2gebsr_bufferSizeExt cusparseSgemvi cusparseSgemvi_bufferSize
+absent cusparseSgpsvInterleavedBatch cusparseSgpsvInterleavedBatch_bufferSizeExt
+absent cusparseSgtsvInterleavedBatch cusparseSgtsvInterleavedBatch_bufferSizeExt cusparseSnnz
+absent cusparseSnnz_compress cusparseSpGEMM_estimateMemory cusparseSpGEMM_getNumProducts
+absent cusparseSpGEMMreuse_compute cusparseSpGEMMreuse_copy cusparseSpGEMMreuse_nnz
+absent cusparseSpGEMMreuse_workEstimation cusparseSpMMOp cusparseSpMMOp_createPlan
+absent cusparseSpMMOp_destroyPlan cusparseSpMM_preprocess cusparseSpMVOp cusparseSpMVOp_bufferSize
+absent cusparseSpMVOp_createDescr cusparseSpMVOp_createPlan cusparseSpMVOp_destroyDescr
+absent cusparseSpMVOp_destroyPlan cusparseSpMVOp_setGlobalUserData cusparseSpMV_preprocess
+absent cusparseSpMatGetAttribute cusparseSpMatGetFormat cusparseSpMatGetIndexBase
+absent cusparseSpMatGetStridedBatch cusparseSpMatGetValues cusparseSpMatSetValues
+absent cusparseSpSM_updateMatrix cusparseSpSV_updateMatrix cusparseSpVV cusparseSpVV_bufferSize
+absent cusparseSpVecGet cusparseSpVecGetIndexBase cusparseSpVecGetValues cusparseSpVecSetValues
+absent cusparseSparseToDense cusparseSparseToDense_bufferSize cusparseSpruneCsr2csr
+absent cusparseSpruneCsr2csrByPercentage cusparseSpruneCsr2csrByPercentage_bufferSizeExt
+absent cusparseSpruneCsr2csrNnz cusparseSpruneCsr2csrNnzByPercentage
+absent cusparseSpruneCsr2csr_bufferSizeExt cusparseSpruneDense2csr
+absent cusparseSpruneDense2csrByPercentage cusparseSpruneDense2csrByPercentage_bufferSizeExt
+absent cusparseSpruneDense2csrNnz cusparseSpruneDense2csrNnzByPercentage
+absent cusparseSpruneDense2csr_bufferSizeExt cusparseXbsric02_zeroPivot cusparseXbsrilu02_zeroPivot
+absent cusparseXcoosortByColumn cusparseXcscsort cusparseXcscsort_bufferSizeExt cusparseXcsr2bsrNnz
+absent cusparseXcsr2gebsrNnz cusparseXcsric02_zeroPivot cusparseXcsrilu02_zeroPivot
+absent cusparseXgebsr2csr cusparseXgebsr2gebsrNnz cusparseZbsr2csr cusparseZbsric02
+absent cusparseZbsric02_analysis cusparseZbsric02_bufferSize cusparseZbsric02_bufferSizeExt
+absent cusparseZbsrilu02 cusparseZbsrilu02_analysis cusparseZbsrilu02_bufferSize
+absent cusparseZbsrilu02_bufferSizeExt cusparseZbsrilu02_numericBoost cusparseZbsrsm2_bufferSizeExt
+absent cusparseZbsrsv2_bufferSizeExt cusparseZbsrxmv cusparseZcsr2bsr cusparseZcsr2csr_compress
+absent cusparseZcsr2csru cusparseZcsr2gebsr cusparseZcsr2gebsr_bufferSize
+absent cusparseZcsr2gebsr_bufferSizeExt cusparseZcsrcolor cusparseZcsric02 cusparseZcsric02_analysis
+absent cusparseZcsric02_bufferSize cusparseZcsric02_bufferSizeExt cusparseZcsrilu02
+absent cusparseZcsrilu02_analysis cusparseZcsrilu02_bufferSize cusparseZcsrilu02_bufferSizeExt
+absent cusparseZcsrilu02_numericBoost cusparseZgebsr2csr cusparseZgebsr2gebsc
+absent cusparseZgebsr2gebsc_bufferSize cusparseZgebsr2gebsc_bufferSizeExt cusparseZgebsr2gebsr
+absent cusparseZgebsr2gebsr_bufferSize cusparseZgebsr2gebsr_bufferSizeExt cusparseZgemvi
+absent cusparseZgemvi_bufferSize cusparseZgpsvInterleavedBatch
+absent cusparseZgpsvInterleavedBatch_bufferSizeExt cusparseZgtsvInterleavedBatch
+absent cusparseZgtsvInterleavedBatch_bufferSizeExt cusparseZnnz cusparseZnnz_compress

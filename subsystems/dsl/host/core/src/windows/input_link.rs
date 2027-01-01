@@ -2,8 +2,8 @@
 //! window manager. The window layer's own messages carry it, and DSL's own carry the keyboard,
 //! which only a guest that types itself has.
 
-use dsl_windows_protocol::types::envelope::Body;
-use dsl_windows_protocol::types::{KeyPressed, KeyboardLayout};
+use dsx_guest_windows::types::envelope::Body;
+use dsx_guest_windows::types::{KeyPressed, KeyboardLayout};
 use dsx_protocol::host_api;
 use dsx_protocol::host_api::types::envelope::Body as Shared;
 use dsx_window::ime::ImeEvent;
@@ -18,7 +18,7 @@ const OWN: u8 = 1;
 
 /// `event` as one frame. `None` for the keys of a guest that does not type itself.
 pub fn encode(event: &InputEvent) -> Option<Vec<u8>> {
-    let own = |body| [vec![OWN], dsl_windows_protocol::encode(body)].concat();
+    let own = |body| [vec![OWN], dsx_guest_windows::encode(body)].concat();
     let shared = match event {
         InputEvent::Pointer(pointer) => Shared::PointerEvent(pointer.to_wire()),
         InputEvent::Capture(capture) => capture.to_wire(),
@@ -80,7 +80,7 @@ pub fn decode(frame: &[u8]) -> Result<InputEvent, String> {
                 _ => return Err(nothing()),
             })
         }
-        OWN => match dsl_windows_protocol::decode(message).map_err(|why| why.to_string())? {
+        OWN => match dsx_guest_windows::decode(message).map_err(|why| why.to_string())? {
             Body::Key(key) => Ok(InputEvent::Seat(SeatInput::Key {
                 task_id: key.window_id,
                 code: key.code,
@@ -169,7 +169,7 @@ mod tests {
         for frame in [&[][..], &[9], &[SHARED], &[SHARED, 0xff], &[OWN, 0xff]] {
             assert!(decode(frame).is_err(), "{frame:?}");
         }
-        let other = dsl_windows_protocol::encode(Body::Monitors(Default::default()));
+        let other = dsx_guest_windows::encode(Body::Monitors(Default::default()));
         assert!(decode(&[vec![OWN], other].concat()).is_err());
     }
 }

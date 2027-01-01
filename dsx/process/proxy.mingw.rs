@@ -10,7 +10,7 @@ pub(crate) struct Hand;
 impl Hand {
     /// The number the kernel's process fetches `stream` by.
     pub(crate) fn over(self, stream: &TcpStream) -> std::io::Result<u64> {
-        Ok(stream.as_raw_socket())
+        Ok(crate::answers::handle(stream.as_raw_socket()))
     }
 }
 

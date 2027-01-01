@@ -25,8 +25,13 @@
 //! distros/<id>/settings              which folders and drives of the host it sees
 //! distros/<id>/options               its other settings that the user chose
 //! distros/<id>/first-values          what its own `/etc/wsl.conf` said when it last started
+//! distros/<id>/desktops               the desktops that are packages of it, one id per line
+//! distros/<id>+<desktop>/            the same of a desktop with a file system of its own, except for the
+//!                                    settings, which are the distribution's
 //! distros/<id>/features-after        after how many days what nobody uses of its system goes
 //! distros/<id>/imported              there when it came with users of its own
+//! distros/<id>/publisher             what its publisher says of its first user and its profile in the terminal
+//! distros/<id>/icon.ico              and its picture there
 //! distros/<id>/asking                held by the window that asks for its default user
 //! distros/<id>/ports                 which of its ports the user changed
 //! distros/<id>.place                 where all of that is instead, when the user chose another folder,
@@ -45,6 +50,7 @@ use std::path::{Path, PathBuf};
 
 use crate::kernel::{NAMES_FILE, SYSTEM_FILE};
 use crate::place;
+use crate::systems::kernel_of;
 
 /// The folders of the publisher's files and of what changed, in a distribution's own.
 pub const SYSTEM: &str = "system";
@@ -53,7 +59,7 @@ pub const FILES: &str = "files";
 pub const OLD_DATA: &str = "data";
 
 /// All that DSL keeps in a distribution's folder, which may be one that the user chose.
-pub const OF_A_DISTRIBUTION: [&str; 11] = [
+pub const OF_A_DISTRIBUTION: [&str; 15] = [
     SYSTEM,
     FILES,
     OLD_DATA,
@@ -63,12 +69,24 @@ pub const OF_A_DISTRIBUTION: [&str; 11] = [
     "options",
     "first-values",
     "features-after",
+    "desktops",
     IMPORTED,
     "asking",
+    GUIDED,
+    PUBLISHER,
+    ICON,
 ];
+
+/// What a distribution's publisher says of it, and its icon ([`crate::publisher`]).
+pub const PUBLISHER: &str = "publisher";
+pub const ICON: &str = "icon.ico";
 
 /// There in the folder of a distribution that came with users of its own.
 pub const IMPORTED: &str = "imported";
+
+/// There in the folder of a distribution, or of the state, once its first settings were gone through or left
+/// for later.
+pub const GUIDED: &str = "guided";
 
 /// The end of the name of the file that says where a distribution is.
 pub const PLACE: &str = ".place";
@@ -97,7 +115,7 @@ pub fn starting(state: &Path) -> PathBuf {
     state.join("starting")
 }
 
-/// Which process of the host is the service's kernel.
+/// Which processes of the host are the service's kernels.
 pub fn kernel_process(state: &Path) -> PathBuf {
     state.join("kernel")
 }
@@ -213,9 +231,14 @@ pub fn app_windows(state: &Path) -> PathBuf {
     state.join("app-windows")
 }
 
-/// What the user chose for one distribution: gone with it.
+/// Which folders of the host a distribution sees, and every desktop of it: gone with it.
 pub fn settings(state: &Path, id: &str) -> PathBuf {
-    distribution(state, id).join("settings")
+    distribution(state, kernel_of(id)).join("settings")
+}
+
+/// The desktops of that distribution that are packages of it ([`crate::desktops`]).
+pub fn desktops(state: &Path, id: &str) -> PathBuf {
+    distribution(state, id).join("desktops")
 }
 
 /// The distribution the user made the default one, by its id.
@@ -248,6 +271,23 @@ pub fn imported(state: &Path, id: &str) -> PathBuf {
     distribution(state, id).join(IMPORTED)
 }
 
+/// What the publisher of that distribution says of it, and its icon ([`crate::publisher`]).
+pub fn publisher(state: &Path, id: &str) -> PathBuf {
+    distribution(state, id).join(PUBLISHER)
+}
+
+pub fn icon(state: &Path, id: &str) -> PathBuf {
+    distribution(state, id).join(ICON)
+}
+
+/// Whether the first settings of that distribution, or of DSL itself, were gone through ([`GUIDED`]).
+pub fn guided(state: &Path, id: Option<&str>) -> PathBuf {
+    match id {
+        Some(id) => distribution(state, id).join(GUIDED),
+        None => state.join(GUIDED),
+    }
+}
+
 /// Held by the window that asks for that distribution's default user.
 pub fn asking(state: &Path, id: &str) -> PathBuf {
     distribution(state, id).join("asking")
@@ -256,6 +296,11 @@ pub fn asking(state: &Path, id: &str) -> PathBuf {
 /// What the user chose for that distribution's ports at the host's localhost.
 pub fn ports(state: &Path, id: &str) -> PathBuf {
     distribution(state, id).join("ports")
+}
+
+/// macOS: the profiles of the distributions for the Terminal app, which has no folder of its own for them.
+pub fn terminal_profiles(state: &Path) -> PathBuf {
+    state.join("terminal")
 }
 
 /// The apps' icons, and which entries of the host's start menu are DSL's.

@@ -1,0 +1,11 @@
+[package]
+name = "dsg-exe-resources"
+version = "0.1.0"
+description = "The names, version information and icon every DSG program carries, as resources"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+dsx-exe-resources = { path = "../../../../../../dsx/base/exe-resources" }

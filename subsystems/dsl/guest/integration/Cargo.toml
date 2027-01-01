@@ -17,6 +17,8 @@ path = "src/main.rs"
 
 [dependencies]
 dsl-integration-protocol = { path = "../../protocol/integration" }
+# Where a file is by the name the kernel mounts its folder of the host's by.
+dsl-run = { path = "../run" }
 dsx-base = { path = "../../../../dsx/base" }
 dsx-protocol = { path = "../../../../dsx/protocol" }
 dsx-transport = { path = "../../../../dsx/protocol/transport" }

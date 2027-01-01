@@ -1,0 +1,104 @@
+diff --git a/host/vulkan/VkDecoderGlobalState.cpp b/host/vulkan/VkDecoderGlobalState.cpp
+index 8921d40..10c1d63 100644
+--- a/host/vulkan/VkDecoderGlobalState.cpp
++++ b/host/vulkan/VkDecoderGlobalState.cpp
+@@ -7564,6 +7564,9 @@ class VkDecoderGlobalState::Impl {
+         VALIDATE_NEW_HANDLE_INFO_ENTRY(mRenderPassInfo, *pRenderPass);
+         auto& renderPassInfo = mRenderPassInfo[*pRenderPass];
+         renderPassInfo.device = device;
++        for (uint32_t i = 0; i < pCreateInfo->attachmentCount; i++) {
++            renderPassInfo.finalLayouts.push_back(pCreateInfo->pAttachments[i].finalLayout);
++        }
+ 
+         *pRenderPass = new_boxed_non_dispatchable_VkRenderPass(*pRenderPass);
+ 
+@@ -7587,6 +7590,9 @@ class VkDecoderGlobalState::Impl {
+         VALIDATE_NEW_HANDLE_INFO_ENTRY(mRenderPassInfo, *pRenderPass);
+         auto& renderPassInfo = mRenderPassInfo[*pRenderPass];
+         renderPassInfo.device = device;
++        for (uint32_t i = 0; i < pCreateInfo->attachmentCount; i++) {
++            renderPassInfo.finalLayouts.push_back(pCreateInfo->pAttachments[i].finalLayout);
++        }
+ 
+         *pRenderPass = new_boxed_non_dispatchable_VkRenderPass(*pRenderPass);
+ 
+@@ -7646,6 +7652,26 @@ class VkDecoderGlobalState::Impl {
+ 
+         cmdBufferInfo->releasedColorBuffers.insert(fbInfo->attachedColorBuffers.begin(),
+                                                    fbInfo->attachedColorBuffers.end());
++
++        // An app that presents what a render pass drew need say no layout by a barrier: the pass
++        // leaves the picture in one. Whoever reads the ColorBuffer next begins from it.
++        const auto* renderPassInfo =
++            android::base::find(mRenderPassInfo, pRenderPassBegin->renderPass);
++        if (!renderPassInfo) return true;
++        std::vector<std::optional<HandleType>> attachments = fbInfo->attachments;
++        const auto* imageless =
++            vk_find_struct<VkRenderPassAttachmentBeginInfo>(pRenderPassBegin);
++        for (uint32_t i = 0; imageless && i < imageless->attachmentCount; i++) {
++            auto* imageViewInfo =
++                android::base::find(mImageViewInfo, imageless->pAttachments[i]);
++            attachments.push_back(imageViewInfo ? imageViewInfo->boundColorBuffer : std::nullopt);
++        }
++        const size_t known = std::min(attachments.size(), renderPassInfo->finalLayouts.size());
++        for (size_t i = 0; i < known; i++) {
++            if (attachments[i]) {
++                cmdBufferInfo->cbLayouts[*attachments[i]] = renderPassInfo->finalLayouts[i];
++            }
++        }
+         return true;
+     }
+ 
+@@ -7730,7 +7756,9 @@ class VkDecoderGlobalState::Impl {
+             // But the guest does not always add it to pipeline barrier.
+             for (uint32_t i = 0; i < pCreateInfo->attachmentCount; i++) {
+                 auto* imageViewInfo = android::base::find(mImageViewInfo, pCreateInfo->pAttachments[i]);
+-                if (imageViewInfo->boundColorBuffer.has_value()) {
++                framebufferInfo.attachments.push_back(
++                    imageViewInfo ? imageViewInfo->boundColorBuffer : std::nullopt);
++                if (imageViewInfo && imageViewInfo->boundColorBuffer.has_value()) {
+                     framebufferInfo.attachedColorBuffers.push_back(
+                         imageViewInfo->boundColorBuffer.value());
+                 }
+diff --git a/host/vulkan/VkDecoderInternalStructs.h b/host/vulkan/VkDecoderInternalStructs.h
+index ea7e69f..e437aa2 100644
+--- a/host/vulkan/VkDecoderInternalStructs.h
++++ b/host/vulkan/VkDecoderInternalStructs.h
+@@ -28,6 +28,7 @@
+ #include <set>
+ #include <string>
+ #include <unordered_map>
++#include <vector>
+ 
+ #include "DebugUtilsHelper.h"
+ #include "DeviceOpTracker.h"
+@@ -439,11 +440,15 @@ struct PipelineInfo {
+ 
+ struct RenderPassInfo {
+     VkDevice device;
++    // The layout the pass leaves each attachment in.
++    std::vector<VkImageLayout> finalLayouts;
+ };
+ 
+ struct FramebufferInfo {
+     VkDevice device;
+     std::vector<HandleType> attachedColorBuffers;
++    // The ColorBuffer each attachment is, none for one that is of the app's own memory.
++    std::vector<std::optional<HandleType>> attachments;
+ };
+ 
+ typedef std::function<void()> PreprocessFunc;
+diff --git a/host/vulkan/cereal/common/vk_struct_id.h b/host/vulkan/cereal/common/vk_struct_id.h
+index 65f428b..878bf14 100644
+--- a/host/vulkan/cereal/common/vk_struct_id.h
++++ b/host/vulkan/cereal/common/vk_struct_id.h
+@@ -57,6 +57,9 @@ REGISTER_VK_STRUCT_ID(VkSamplerYcbcrConversionInfo,
+                       VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO);
+ REGISTER_VK_STRUCT_ID(VkImportBufferGOOGLE, VK_STRUCTURE_TYPE_IMPORT_BUFFER_GOOGLE);
+ REGISTER_VK_STRUCT_ID(VkCreateBlobGOOGLE, VK_STRUCTURE_TYPE_CREATE_BLOB_GOOGLE);
++REGISTER_VK_STRUCT_ID(VkRenderPassBeginInfo, VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO);
++REGISTER_VK_STRUCT_ID(VkRenderPassAttachmentBeginInfo,
++                      VK_STRUCTURE_TYPE_RENDER_PASS_ATTACHMENT_BEGIN_INFO);
+ 
+ #ifdef _WIN32
+ REGISTER_VK_STRUCT_ID(VkImportMemoryWin32HandleInfoKHR,

@@ -20,8 +20,9 @@ use windows_sys::Wdk::Storage::FileSystem::{
 use windows_sys::Win32::Foundation::{
     RtlNtStatusToDosError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_INVALID_FUNCTION,
     ERROR_INVALID_PARAMETER, ERROR_LOCK_VIOLATION, ERROR_NOT_SAME_DEVICE, ERROR_NOT_SUPPORTED,
-    ERROR_NO_MORE_FILES, ERROR_SHARING_VIOLATION, ERROR_USER_MAPPED_FILE, FILETIME, GENERIC_READ,
-    GENERIC_WRITE, INVALID_HANDLE_VALUE, OBJ_CASE_INSENSITIVE, UNICODE_STRING,
+    ERROR_NO_MORE_FILES, ERROR_PRIVILEGE_NOT_HELD, ERROR_SHARING_VIOLATION, ERROR_TOO_MANY_LINKS,
+    ERROR_USER_MAPPED_FILE, FILETIME, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
+    OBJ_CASE_INSENSITIVE, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FileAllocationInfo, FileBasicInfo, FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo,
@@ -32,14 +33,14 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO,
     FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
     FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED, FILE_ID_BOTH_DIR_INFO, FILE_ID_EXTD_DIR_INFO,
-    FILE_NAME_OPENED, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FILE_STANDARD_INFO, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, SYNCHRONIZE,
-    VOLUME_NAME_NT, WIN32_FIND_DATAW,
+    FILE_FLAG_NO_BUFFERING, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED,
+    FILE_ID_BOTH_DIR_INFO, FILE_ID_EXTD_DIR_INFO, FILE_NAME_OPENED, FILE_READ_ATTRIBUTES,
+    FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
+    FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, SYNCHRONIZE, VOLUME_NAME_NT, WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
 
-use super::{About, Errno, FILE, FOLDER};
+use super::{About, Errno, FILE, FOLDER, LINK};
 use crate::errno;
 pub(super) use crate::safe_paths::is_below;
 
@@ -47,6 +48,12 @@ pub(super) use crate::safe_paths::is_below;
 mod holes;
 pub(super) use holes::{
     clear, emptied, fill, hole, keep_holes, skip, write_at, Holes, CLEARED_AS_ONE,
+};
+
+#[path = "folder_links.mingw.rs"]
+mod links;
+pub(super) use links::{
+    link, link_text, make_link, mode_of, name_for, name_of, remove_link, LinkAt,
 };
 
 #[path = "folder_parts.mingw.rs"]
@@ -80,6 +87,29 @@ pub(super) const NOTES_LATE: bool = true;
 pub(super) const GIVEN_WHOLE: bool = true;
 
 pub(super) fn open(path: &Path, purpose: For) -> Result<File> {
+    open_with(path, purpose, 0)
+}
+
+/// As [`open`], but a link that is at `path` is opened itself, by its names alone. What else has a
+/// reparse point there, such as a file that is only online so far, is opened as every program does.
+pub(super) fn open_itself(path: &Path, purpose: For) -> Result<File> {
+    let file = open_as_it_is(path, purpose)?;
+    if links::leads_on(&file)? {
+        return open_with(&links::verbatim(path), purpose, 0);
+    }
+    Ok(file)
+}
+
+/// Opens what has the name, whatever it leads to.
+fn open_as_it_is(path: &Path, purpose: For) -> Result<File> {
+    open_with(
+        &links::verbatim(path),
+        purpose,
+        FILE_FLAG_OPEN_REPARSE_POINT,
+    )
+}
+
+fn open_with(path: &Path, purpose: For, more: u32) -> Result<File> {
     OpenOptions::new()
         .access_mode(match purpose {
             For::Looking => FILE_READ_ATTRIBUTES,
@@ -89,14 +119,16 @@ pub(super) fn open(path: &Path, purpose: For) -> Result<File> {
             For::Changing => FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
         })
         // Without it the host opens no folder.
-        .custom_flags(match purpose {
-            For::Direct => FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_NO_BUFFERING,
-            // Only such a file is read into several places at once.
-            For::ReadingDirect => {
-                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED
-            }
-            _ => FILE_FLAG_BACKUP_SEMANTICS,
-        })
+        .custom_flags(
+            match purpose {
+                For::Direct => FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_NO_BUFFERING,
+                // Only such a file is read into several places at once.
+                For::ReadingDirect => {
+                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED
+                }
+                _ => FILE_FLAG_BACKUP_SEMANTICS,
+            } | more,
+        )
         .open(path)
 }
 
@@ -143,6 +175,7 @@ pub(super) fn about(file: &File) -> Result<About> {
         return Err(Error::last_os_error());
     }
     let is = |attribute: u32| info.dwFileAttributes & attribute != 0;
+    let link = is(FILE_ATTRIBUTE_REPARSE_POINT) && links::is_link(file)?;
     let folder = is(FILE_ATTRIBUTE_DIRECTORY);
     Ok(About {
         id: u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow),
@@ -152,11 +185,16 @@ pub(super) fn about(file: &File) -> Result<About> {
         read: nanoseconds(info.ftLastAccessTime),
         changed: nanoseconds(info.ftLastWriteTime),
         size: u64::from(info.nFileSizeHigh) << 32 | u64::from(info.nFileSizeLow),
-        kind: if folder { FOLDER } else { FILE },
+        kind: match (link, folder) {
+            (true, _) => LINK,
+            (false, true) => FOLDER,
+            (false, false) => FILE,
+        },
         links: info.nNumberOfLinks,
         // On a folder the attribute says something else: that the shell shows it its own way.
-        read_only: (!folder && is(FILE_ATTRIBUTE_READONLY)).into(),
+        read_only: (!link && !folder && is(FILE_ATTRIBUTE_READONLY)).into(),
         folds: FOLDS,
+        ..About::default()
     })
 }
 
@@ -186,6 +224,11 @@ pub(super) fn sync(file: &File) -> Result<()> {
     // The host flushes only what is open to be written, and a folder by the right to add to it.
     // No name at all is the open file itself.
     opened(file, "", FILE_OPEN, 0, FILE_WRITE_DATA)?.sync_all()
+}
+
+/// [`sync`] of a disk that is a device.
+pub(super) fn sync_device(file: &File) -> Result<()> {
+    file.sync_all()
 }
 
 pub(super) fn reserve(file: &File, at: u64, length: u64) -> Result<()> {
@@ -435,20 +478,26 @@ pub(super) fn rename(
             drop(there);
             give_name(&file, new, new_name, false)
         }
+        // Nor in that of a link that is a folder for it. The guest knows that it is a link.
+        Err(why)
+            if replace && (is(&why, ERROR_ACCESS_DENIED) || is(&why, ERROR_ALREADY_EXISTS)) =>
+        {
+            if !links::clear_way(new, new_name).unwrap_or(false) {
+                return Err(why);
+            }
+            give_name(&file, new, new_name, false)
+        }
         done => done,
     }
 }
 
-fn give_name(file: &File, parent: &File, name: &str, replace: bool) -> Result<()> {
+/// What gives a file the name `name` in the open folder `parent`, and how long it is.
+fn named(parent: &File, name: &str, flags: u32) -> (Vec<u64>, usize) {
     let name: Vec<u16> = name.encode_utf16().collect();
     let name_at = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
     let length = (name_at + name.len() * 2).max(size_of::<FILE_RENAME_INFO>());
     let mut words = vec![0u64; length.div_ceil(8)];
     let info = words.as_mut_ptr().cast::<FILE_RENAME_INFO>();
-    let mut flags = FILE_RENAME_POSIX_SEMANTICS | FILE_RENAME_IGNORE_READONLY_ATTRIBUTE;
-    if replace {
-        flags |= FILE_RENAME_REPLACE_IF_EXISTS;
-    }
     // SAFETY: the words are as many as the structure with the name at its end, and begin at a
     // multiple of 8 as it must.
     unsafe {
@@ -458,6 +507,16 @@ fn give_name(file: &File, parent: &File, name: &str, replace: bool) -> Result<()
         let to = info.cast::<u8>().add(name_at).cast::<u16>();
         std::ptr::copy_nonoverlapping(name.as_ptr(), to, name.len());
     }
+    (words, length)
+}
+
+fn give_name(file: &File, parent: &File, name: &str, replace: bool) -> Result<()> {
+    let mut flags = FILE_RENAME_POSIX_SEMANTICS | FILE_RENAME_IGNORE_READONLY_ATTRIBUTE;
+    if replace {
+        flags |= FILE_RENAME_REPLACE_IF_EXISTS;
+    }
+    let (mut words, length) = named(parent, name, flags);
+    let info = words.as_mut_ptr().cast::<FILE_RENAME_INFO>();
     // SAFETY: the structure above.
     match unsafe { tell(file, FileRenameInformationEx, info.cast(), length) } {
         Err(why) if not_known(&why) => {
@@ -475,7 +534,8 @@ pub(super) fn is_spelled(path: &Path) -> Result<bool> {
     let Some(name) = path.file_name() else {
         return Ok(true);
     };
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let whole = links::verbatim(path);
+    let wide: Vec<u16> = whole.as_os_str().encode_wide().chain(Some(0)).collect();
     let mut found = WIN32_FIND_DATAW::default();
     // SAFETY: a path that ends in zero, and a structure the call fills.
     let search = unsafe { FindFirstFileW(wide.as_ptr(), &mut found) };
@@ -696,6 +756,8 @@ pub(super) fn number_of(why: &Error) -> Option<Errno> {
             Some(errno::EBUSY)
         }
         ERROR_NOT_SAME_DEVICE => Some(errno::EXDEV),
+        ERROR_TOO_MANY_LINKS => Some(errno::EMLINK),
+        ERROR_PRIVILEGE_NOT_HELD => Some(errno::EPERM),
         _ => None,
     }
 }

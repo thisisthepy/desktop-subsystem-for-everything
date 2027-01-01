@@ -34,15 +34,13 @@ pub enum Wait {
     Thread,
     Pages,
     Socket,
-    Names,
-    Proxy,
     Files,
     Lock,
     Empty,
 }
 
 impl Wait {
-    const ALL: [Wait; 17] = [
+    const ALL: [Wait; 15] = [
         Wait::Code,
         Wait::Changes,
         Wait::Program,
@@ -55,8 +53,6 @@ impl Wait {
         Wait::Thread,
         Wait::Pages,
         Wait::Socket,
-        Wait::Names,
-        Wait::Proxy,
         Wait::Files,
         Wait::Lock,
         Wait::Empty,
@@ -77,8 +73,6 @@ impl Wait {
             Wait::Thread => "start a thread",
             Wait::Pages => "let go of the pages of a thread that ended",
             Wait::Socket => "make a socket",
-            Wait::Names => "answer names",
-            Wait::Proxy => "find a way for a proxy's request",
             Wait::Files => "say which pages it holds",
             Wait::Lock => "let go of a lock of the kernel's",
             Wait::Empty => "empty itself for the next child",

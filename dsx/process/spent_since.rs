@@ -111,6 +111,13 @@ struct Process {
     ended: (u64, Counts),
 }
 
+/// What was spent since it was asked before, before anybody has a name.
+struct Gathered {
+    /// How long ago that was.
+    asked: Option<Duration>,
+    processes: BTreeMap<u32, Process>,
+}
+
 #[derive(Default)]
 pub struct SpentSince {
     asked: Option<Instant>,
@@ -149,11 +156,22 @@ impl SpentSince {
     /// What was spent since this was asked before, or since each thread began. `threads` are the
     /// ones that are there, each with its space and its process; `names` is asked after them for
     /// the guest's number and the name of the process of each space.
+    ///
+    /// The kernel is asked for the names with nothing held. A processor that lets go of a thread adds what it
+    /// spent ([`SpentSince::ended`]). One that waited for that would take no interrupts until the kernel
+    /// answered, and the kernel may need that very processor to.
     pub fn say(
-        &mut self,
+        spent: &Mutex<Self>,
         threads: Vec<(u64, u32, Counts)>,
         names: impl FnOnce() -> BTreeMap<u64, (u32, String)>,
     ) -> String {
+        let locked = || spent.lock().unwrap_or_else(|held| held.into_inner());
+        let gathered = locked().gather(threads);
+        let names = names();
+        locked().told(gathered, &names)
+    }
+
+    fn gather(&mut self, threads: Vec<(u64, u32, Counts)>) -> Gathered {
         let now = Instant::now();
         let asked = self.asked.replace(now);
         let before = std::mem::take(&mut self.before);
@@ -171,8 +189,14 @@ impl SpentSince {
         for (host, ended) in std::mem::take(&mut self.ended) {
             processes.entry(host).or_default().ended = ended;
         }
-        let names = names();
+        Gathered {
+            asked: asked.map(|asked| now - asked),
+            processes,
+        }
+    }
 
+    fn told(&mut self, gathered: Gathered, names: &BTreeMap<u64, (u32, String)>) -> String {
+        let Gathered { asked, processes } = gathered;
         let mut processes: Vec<_> = (processes.into_iter())
             .map(|(host, process)| {
                 let all = (process.threads.iter())
@@ -184,7 +208,7 @@ impl SpentSince {
         let mut said = match asked {
             Some(asked) => format!(
                 "spent: {} ms since it was asked before\n",
-                (now - asked).as_millis()
+                asked.as_millis()
             ),
             None => "spent: since each thread began\n".to_string(),
         };
@@ -630,6 +654,55 @@ impl Marks {
     }
 }
 
+/// How long it took that one guest process let go of what the kernel gave back, told when it goes and it was
+/// long: whoever gives memory back waited for it.
+pub(crate) struct Letting {
+    began: std::time::Instant,
+    process: u32,
+    /// Until its space was this one's, and until the pieces were out of it.
+    has: std::time::Duration,
+    taken: std::time::Duration,
+}
+
+impl Letting {
+    /// What is worth a line.
+    const LONG: std::time::Duration = std::time::Duration::from_millis(50);
+
+    pub(crate) fn go() -> Self {
+        Self {
+            began: std::time::Instant::now(),
+            process: 0,
+            has: std::time::Duration::ZERO,
+            taken: std::time::Duration::ZERO,
+        }
+    }
+
+    pub(crate) fn has(&mut self, process: u32) {
+        self.process = process;
+        self.has = self.began.elapsed();
+    }
+
+    pub(crate) fn taken(&mut self) {
+        self.taken = self.began.elapsed();
+    }
+}
+
+impl Drop for Letting {
+    fn drop(&mut self) {
+        let all = self.began.elapsed();
+        if all >= Self::LONG {
+            eprintln!(
+                "spent: host process {} let go of the kernel's pieces in {} ms: {} until it was \
+                 looked at, {} until they were out of it, and the rest until it applied that",
+                self.process,
+                all.as_millis(),
+                self.has.as_millis(),
+                self.taken.saturating_sub(self.has).as_millis(),
+            );
+        }
+    }
+}
+
 /// Sums as a line of text, with so many of the call numbers. Times are in microseconds.
 struct Told<'a>(&'a Counts, usize);
 
@@ -812,6 +885,24 @@ impl std::fmt::Display for Told<'_> {
             ] {
                 write!(to, " {what} {}x{}", count(called), count(calling) / 1000)?;
             }
+            write!(
+                to,
+                ", by the clock the runs lasted {} us and the calls for registers, states, processors and \
+                 looks {} us, waited for the memory {} times for {} us and to count {} times for {} us",
+                us(Work::LastedRun),
+                us(Work::LastedOthers),
+                count(Work::Stood),
+                us(Work::Standing),
+                count(Work::StoodToLook),
+                us(Work::StandingToLook)
+            )?;
+        }
+        if count(Work::BesideAnother) != 0 {
+            write!(
+                to,
+                ", answered {} times while another thread had the other half of its core",
+                count(Work::BesideAnother)
+            )?;
         }
         if count(Work::LongRuns) != 0 {
             write!(
@@ -838,12 +929,19 @@ impl std::fmt::Display for Told<'_> {
                 us(Work::PieceAttaching)
             )?;
         }
-        let left = [Work::LeftAtFault, Work::LeftStopped, Work::LeftWithoutPiece].map(count);
+        let left = [
+            Work::LeftByItself,
+            Work::LeftAtFault,
+            Work::LeftStopped,
+            Work::LeftWithoutPiece,
+        ]
+        .map(count);
         if left.iter().any(|&one| one != 0) {
-            let [fault, stopped, without] = left;
+            let [itself, fault, stopped, without] = left;
             write!(
                 to,
-                ", left the kernel's code {fault} times by itself, {stopped} stopped and {without} \
+                ", left the kernel's code {itself} times by itself, {fault} at a fault, {stopped} \
+                 stopped and {without} \
                  without a piece, {} of them in no call",
                 count(Work::LeftNoCall)
             )?;
@@ -1002,12 +1100,12 @@ mod tests {
     #[test]
     fn nfr4_what_a_thread_spent_is_said_since_it_was_asked_before() {
         let channel = channel();
-        let mut since = SpentSince::default();
+        let since = Mutex::new(SpentSince::default());
         for _ in 0..100 {
             channel.call(call(39)).unwrap();
         }
         channel.did(Work::Ran, 2 * LITTLE);
-        let first = since.say(vec![(5, 1234, channel.counts())], names);
+        let first = SpentSince::say(&since, vec![(5, 1234, channel.counts())], names);
         assert!(first.contains("process 42 settings (host 1234)"), "{first}");
         assert!(first.contains("calls 100 "), "{first}");
 
@@ -1045,7 +1143,7 @@ mod tests {
         };
         channel.passed(Why::Touched, passes);
         channel.passed(Why::Touched, passes);
-        let second = since.say(vec![(5, 1234, channel.counts())], names);
+        let second = SpentSince::say(&since, vec![(5, 1234, channel.counts())], names);
         assert!(second.contains("calls 4 "), "{second}");
         assert!(second.contains("its code 0 runs 3000 us"), "{second}");
         assert!(second.contains(" 39x3="), "{second}");
@@ -1076,7 +1174,7 @@ mod tests {
             "{second}"
         );
         assert!(
-            second.contains(" 0 times by itself, 1 stopped and 0 without a piece,"),
+            second.contains(" 0 times by itself, 0 at a fault, 1 stopped and 0 without a piece,"),
             "{second}"
         );
         assert!(
@@ -1112,15 +1210,34 @@ mod tests {
     }
 
     #[test]
+    fn nfr4_a_thread_ends_while_the_kernel_is_asked_for_names() {
+        let channel = channel();
+        let since = Mutex::new(SpentSince::default());
+        channel.call(call(39)).unwrap();
+        let ended = || {
+            let mut since = since.try_lock().expect("a processor would wait here");
+            since.ended(1234, &channel.counts());
+            names()
+        };
+        let threads = vec![(5, 1234, channel.counts())];
+        let said = SpentSince::say(&since, threads, ended);
+        assert!(said.contains("calls 1 "), "{said}");
+        // It is said once, though it ended after it was looked at.
+        let said = SpentSince::say(&since, Vec::new(), names);
+        assert!(!said.contains("calls 1 "), "{said}");
+        channel.close();
+    }
+
+    #[test]
     fn nfr4_a_thread_that_ended_between_two_questions_is_said_with_its_process() {
         let channel = channel();
-        let mut since = SpentSince::default();
+        let since = Mutex::new(SpentSince::default());
         channel.call(call(39)).unwrap();
-        since.say(vec![(5, 1234, channel.counts())], names);
+        SpentSince::say(&since, vec![(5, 1234, channel.counts())], names);
         channel.call(call(39)).unwrap();
         channel.did(Work::Ran, 2 * LITTLE);
-        since.ended(1234, &channel.counts());
-        let said = since.say(Vec::new(), names);
+        since.lock().unwrap().ended(1234, &channel.counts());
+        let said = SpentSince::say(&since, Vec::new(), names);
         assert!(
             said.contains("spent: 1 processes that ended, 1 threads: "),
             "{said}"
@@ -1139,14 +1256,14 @@ mod tests {
         };
         let small = busy(2 * LITTLE);
         let large = (5000, 5000, busy(3000 * LITTLE));
-        let alone = SpentSince::default().say(vec![large.clone()], names);
+        let alone = SpentSince::say(&Mutex::default(), vec![large.clone()], names);
         let mut threads: Vec<_> = (0..3000).map(|n| (n, n as u32, small.clone())).collect();
         threads.push(large);
-        let mut since = SpentSince::default();
+        let since = Mutex::new(SpentSince::default());
         for host in 6000..6500 {
-            since.ended(host, &small);
+            since.lock().unwrap().ended(host, &small);
         }
-        let said = since.say(threads, names);
+        let said = SpentSince::say(&since, threads, names);
         assert!(said.contains("spent: 500 processes that ended, 500 threads: "));
         assert!(said.contains("(host 5000)"), "{said}");
         assert!(said.contains("spent: 3000 more processes, each busy less than "));

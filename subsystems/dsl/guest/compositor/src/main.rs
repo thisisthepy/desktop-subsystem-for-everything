@@ -7,7 +7,12 @@ fn main() -> std::process::ExitCode {
         eprintln!("dsl-compositor: the X server does not start: {error}");
         return std::process::ExitCode::FAILURE;
     }
-    match dsl_compositor::server::run() {
+    let uid = std::env::args().nth(1).and_then(|uid| uid.parse().ok());
+    let Some(uid) = uid else {
+        eprintln!("usage: dsl-compositor <the user's number>");
+        return std::process::ExitCode::FAILURE;
+    };
+    match dsl_compositor::server::run(uid) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("dsl-compositor: {error}");

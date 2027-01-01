@@ -1,0 +1,15 @@
+[package]
+name = "dsl-guest-cuda-services"
+version = "0.1.0"
+description = "Which services of a distribution bring a CUDA runtime of their own, and take DSL's instead"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "dsl-cuda-services"
+path = "src/main.rs"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

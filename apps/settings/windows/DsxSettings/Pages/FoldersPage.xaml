@@ -1,0 +1,50 @@
+<l:InstancePage
+    x:Class="Dsx.Settings.Pages.FoldersPage"
+    ScrollViewer.CanContentScroll="False"
+    l:SmoothScroll.IsEnabled="True"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+    xmlns:l="clr-namespace:Dsx.Settings">
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+        <Grid Style="{StaticResource PageHeader}">
+            <TextBlock Text="{l:Text Folders_Title}" Style="{StaticResource PageTitle}" />
+        </Grid>
+        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+            <StackPanel Style="{StaticResource PageContent}">
+                <TextBlock Text="{l:Text Folders_Text}" Style="{StaticResource PageIntro}" />
+                <l:RowList ItemsSource="{Binding Shares, Mode=OneWay}">
+                    <l:RowList.ItemTemplate>
+                        <DataTemplate>
+                            <ui:CardControl>
+                                <ui:CardControl.Header>
+                                    <TextBlock l:Words.Text="{Binding Title, Mode=OneWay}" Style="{StaticResource CardTitle}" />
+                                </ui:CardControl.Header>
+                                <l:SettingSwitch IsChecked="{Binding IsOn, Mode=OneWay}" Click="OnShareSwitched"
+                                                 AutomationProperties.Name="{Binding Title}" />
+                            </ui:CardControl>
+                        </DataTemplate>
+                    </l:RowList.ItemTemplate>
+                </l:RowList>
+                <l:RowList ItemsSource="{Binding Folders, Mode=OneWay}">
+                    <l:RowList.ItemTemplate>
+                        <DataTemplate>
+                            <ui:CardControl Icon="{ui:SymbolIcon Folder24}">
+                                <ui:CardControl.Header>
+                                    <TextBlock Text="{Binding Path, Mode=OneWay}" Style="{StaticResource CardTitle}" />
+                                </ui:CardControl.Header>
+                                <ui:Button Content="{l:Text Folder_Remove}" Click="OnFolderRemoved"
+                                           AutomationProperties.HelpText="{Binding Path}" />
+                            </ui:CardControl>
+                        </DataTemplate>
+                    </l:RowList.ItemTemplate>
+                </l:RowList>
+                <ui:Button Content="{l:Text Folder_Add}" Icon="{ui:SymbolIcon Add24}" Click="OnFolderAdded" Margin="0,8,0,0" />
+            </StackPanel>
+        </ScrollViewer>
+    </Grid>
+</l:InstancePage>

@@ -114,12 +114,22 @@ impl Settings {
         names(path).try_fold(self, |key, name| key.keys.get(&name))
     }
 
+    /// Takes the key `name` out of these, with all that is in it. Whether it was there.
+    pub fn take_key(&mut self, name: &str) -> bool {
+        self.keys.remove(&Name(name.to_owned())).is_some()
+    }
+
     pub fn value(&self, name: &str) -> Option<&(u32, Vec<u8>)> {
         self.values.get(&Name(name.to_owned()))
     }
 
     pub fn set(&mut self, name: &str, kind: u32, bytes: Vec<u8>) {
         self.values.insert(Name(name.to_owned()), (kind, bytes));
+    }
+
+    /// Takes the value `name` out of these. Whether it was there.
+    pub fn take(&mut self, name: &str) -> bool {
+        self.values.remove(&Name(name.to_owned())).is_some()
     }
 
     /// Has the value `name` go from the file that these are put into.
@@ -147,7 +157,8 @@ const NOWHERE: u32 = u32::MAX;
 const HEAD: usize = 32;
 /// The most keys that one list has, so that it fits into a page. More of them are a list of lists.
 const LISTED: usize = 500;
-/// The longest value that is in one cell. A longer one is in parts of that length.
+/// The longest value that is in one cell. A longer one is in parts of that length. The cell of its last part is as long as
+/// the others, however little is in it: the kernel takes a value with a shorter one for damaged, and removes it.
 const PART: usize = 16344;
 
 /// The file as it is written: the stretches of cells, each of whole pages.
@@ -317,7 +328,12 @@ fn add_value(cells: &mut Cells, name: &Name, (kind, bytes): &(u32, Vec<u8>)) -> 
         }
         5..=PART => (len, cells.add(bytes)),
         _ => {
-            let parts: Vec<u32> = bytes.chunks(PART).map(|part| cells.add(part)).collect();
+            let parts = bytes.chunks(PART).map(|part| {
+                let mut whole = part.to_vec();
+                whole.resize(PART, 0);
+                cells.add(&whole)
+            });
+            let parts: Vec<u32> = parts.collect();
             let list = cells.add(&words(&parts));
             let mut head = b"db".to_vec();
             head.extend((parts.len() as u16).to_le_bytes());

@@ -16,6 +16,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -40,11 +41,21 @@
 namespace {
 
 static std::atomic<bool> s_initialized{false};
-static std::atomic<uint64_t> s_next_puid{1};
 static std::atomic<int> s_live_processes{0};
 static std::mutex s_post_cb_mutex;
 static dsx_color_buffer_post_fn s_color_buffer_post_cb = nullptr;
 static void* s_color_buffer_post_ctx = nullptr;
+
+/* A number for a guest process. It says it on each of its streams, and whoever says it is that
+ * process, so nobody else can work it out. */
+static uint64_t new_puid() {
+    std::random_device random;
+    uint64_t puid;
+    do {
+        puid = static_cast<uint64_t>(random()) << 32 | static_cast<uint32_t>(random());
+    } while (puid == 0 || puid == UINT64_MAX);
+    return puid;
+}
 
 static void dummy_fence_cb(void*, struct stream_renderer_fence*) {}
 
@@ -428,7 +439,7 @@ extern "C" DSX_GFX_EXPORT void dsx_gfx_teardown(void) {
 }
 
 extern "C" DSX_GFX_EXPORT uint64_t dsx_gfx_on_process_create(void) {
-    uint64_t puid = s_next_puid.fetch_add(1, std::memory_order_relaxed);
+    uint64_t puid = new_puid();
     s_live_processes.fetch_add(1, std::memory_order_relaxed);
     const auto& renderer = android_getOpenglesRenderer();
     if (renderer) {
@@ -493,11 +504,11 @@ extern "C" DSX_GFX_EXPORT int dsx_gfx_process_pipe(dsx_stream_read_fn read_cb,
 
     /* The process gets its ID before anything else happens on its behalf. The guest's driver
      * waits for this answer with nothing else to go on, so nothing the renderer does for the
-     * process (registering it with the FrameBuffer) may stand in front of it. The ID comes from
-     * a counter and needs no lock. The guest uses it only on a command stream it opens after
+     * process (registering it with the FrameBuffer) may stand in front of it. The ID is
+     * drawn and needs no lock. The guest uses it only on a command stream it opens after
      * reading it, and that stream looks the process up when its first call arrives, after the
      * registration below. */
-    const uint64_t puid = s_next_puid.fetch_add(1, std::memory_order_relaxed);
+    const uint64_t puid = new_puid();
     s_live_processes.fetch_add(1, std::memory_order_relaxed);
     size_t sent = 0;
     while (sent < sizeof(puid)) {
@@ -667,9 +678,8 @@ static int direct_stream_write(void* user, const void* buf, size_t count) {
     return stream->write_cb(stream->user_data, buf, count);
 }
 
-extern "C" DSX_GFX_EXPORT int dsx_gfx_serve_stream(dsx_stream_read_fn read_cb,
-                                                  dsx_stream_write_fn write_cb,
-                                                  void* user_data) {
+static int serve_guest_stream(dsx_stream_read_fn read_cb, dsx_stream_write_fn write_cb,
+                              void* user_data, bool of_app) {
     if (!read_cb || !write_cb) {
         return -1;
     }
@@ -689,7 +699,7 @@ extern "C" DSX_GFX_EXPORT int dsx_gfx_serve_stream(dsx_stream_read_fn read_cb,
      * the guest, and an empty buffer wakes the render thread, which waits on the channel for
      * the guest's first bytes, so that it takes the stream instead. */
     DirectStreamUser user{read_cb, write_cb, user_data};
-    const dsx::DirectStream direct{direct_stream_read, direct_stream_write, &user};
+    const dsx::DirectStream direct{direct_stream_read, direct_stream_write, &user, of_app};
     dsx::directStreams().add(impl, &direct);
     channel->tryWrite(gfxstream::RenderChannel::Buffer());
 
@@ -722,6 +732,18 @@ extern "C" DSX_GFX_EXPORT int dsx_gfx_serve_stream(dsx_stream_read_fn read_cb,
     impl->renderThread()->waitForFinished();
     dsx::directStreams().remove(impl);
     return 0;
+}
+
+extern "C" DSX_GFX_EXPORT int dsx_gfx_serve_stream(dsx_stream_read_fn read_cb,
+                                                  dsx_stream_write_fn write_cb,
+                                                  void* user_data) {
+    return serve_guest_stream(read_cb, write_cb, user_data, false);
+}
+
+extern "C" DSX_GFX_EXPORT int dsx_gfx_serve_app_stream(dsx_stream_read_fn read_cb,
+                                                       dsx_stream_write_fn write_cb,
+                                                       void* user_data) {
+    return serve_guest_stream(read_cb, write_cb, user_data, true);
 }
 
 extern "C" DSX_GFX_EXPORT int dsx_gfx_set_post_callback(dsx_post_callback_fn cb, void* user_data) {

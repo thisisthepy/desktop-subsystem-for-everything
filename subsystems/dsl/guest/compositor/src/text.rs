@@ -59,9 +59,29 @@ impl Surrounding {
     }
 }
 
+/// What turns the text `shown` before the cursor into `wanted`: how many characters go first, and
+/// what is typed then.
+pub fn retyped<'a>(shown: &str, wanted: &'a str) -> (usize, &'a str) {
+    let same: usize = (shown.chars().zip(wanted.chars()))
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a.len_utf8())
+        .sum();
+    (shown[same..].chars().count(), &wanted[same..])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn l_fr5_a_syllable_grows_in_an_app_that_takes_only_keys() {
+        assert_eq!(retyped("", "ㅎ"), (0, "ㅎ"));
+        assert_eq!(retyped("ㅎ", "하"), (1, "하"));
+        assert_eq!(retyped("한", "한"), (0, ""));
+        // The last sound goes over to the next syllable.
+        assert_eq!(retyped("안녕핫", "안녕하"), (1, "하"));
+        assert_eq!(retyped("한", ""), (1, ""));
+    }
 
     #[test]
     fn lfr5_positions_go_between_the_hosts_count_and_the_apps() {

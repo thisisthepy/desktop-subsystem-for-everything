@@ -9,20 +9,40 @@ public struct Kind: Hashable, Sendable {
     public static let all = [Kind(tag: "dsl", program: "dsl")]
 }
 
+/// A kind of system that is no more than its kernel yet. There is no installer of either for macOS.
+public struct KernelKind: Hashable, Sendable {
+    public let tag: String
+    public let name: String
+
+    public static let all = [KernelKind(tag: "dsw", name: "DSW"), KernelKind(tag: "dsg", name: "DSG")]
+}
+
 /// What went wrong, as the subsystem's program or the system says it.
 public struct Failure: Error, Equatable {
     public let why: String
     public init(_ why: String) { self.why = why }
+
+    /// What to say of any error.
+    static func why(_ error: Error) -> String { (error as? Failure)?.why ?? error.localizedDescription }
 }
 
 /// A subsystem as the app speaks to it.
 public protocol Subsystem: Sendable {
     /// Has it do something, and gives what it printed once it did. It throws a `Failure` with
-    /// what it said.
+    /// what it said. `line` is what nobody else may see, such as a password: the words a program is
+    /// started with can be read by every other one.
     @discardableResult
-    func run(_ words: [String]) async throws -> String
+    func run(_ words: [String], line: String?) async throws -> String
+    /// Has it do something that takes a while: each line it prints of how far that is, until it did. It
+    /// throws a `Failure` with what it said, and is stopped when the reader stops.
+    func work(_ words: [String]) -> AsyncThrowingStream<String, Error>
     /// What it has, now and at each change, until the reader stops or the program ends.
     func follow() -> AsyncThrowingStream<String, Error>
+}
+
+extension Subsystem {
+    @discardableResult
+    public func run(_ words: [String]) async throws -> String { try await run(words, line: nil) }
 }
 
 /// Reads a pipe to its end on a thread of its own.
@@ -66,11 +86,12 @@ public struct SubsystemProgram: Subsystem {
     }
 
     @discardableResult
-    public func run(_ words: [String]) async throws -> String {
+    public func run(_ words: [String], line: String?) async throws -> String {
         let process = self.process(words)
+        let typed = Pipe()
         let printed = Reading()
         let said = Pipe()
-        process.standardInput = FileHandle.nullDevice
+        process.standardInput = typed
         process.standardOutput = printed.pipe
         process.standardError = said
         return try await withCheckedThrowingContinuation { (done: CheckedContinuation<String, Error>) in
@@ -81,6 +102,11 @@ public struct SubsystemProgram: Subsystem {
                     done.resume(throwing: failure(error))
                     return
                 }
+                let input = typed.fileHandleForWriting
+                // One that ended before it read the line says why, and does not end this app.
+                _ = fcntl(input.fileDescriptor, F_SETNOSIGPIPE, 1)
+                if let line { try? input.write(contentsOf: Data((line + "\n").utf8)) }
+                try? input.close()
                 // Both are read at once: a full pipe that nobody reads would stop the program.
                 printed.start()
                 let error = said.fileHandleForReading.readDataToEndOfFile()
@@ -97,13 +123,27 @@ public struct SubsystemProgram: Subsystem {
     }
 
     public func follow() -> AsyncThrowingStream<String, Error> {
+        lines(of: ["settings", "--json", "--watch"], fails: false)
+    }
+
+    public func work(_ words: [String]) -> AsyncThrowingStream<String, Error> {
+        lines(of: words, fails: true)
+    }
+
+    /// Each line it prints. `fails` has one that ended with an error throw what it said.
+    private func lines(of words: [String], fails: Bool) -> AsyncThrowingStream<String, Error> {
         AsyncThrowingStream { lines in
-            let process = self.process(["settings", "--json", "--watch"])
+            let process = self.process(words)
             let input = Pipe()
             let output = Pipe()
+            let said = Pipe()
             process.standardInput = input
             process.standardOutput = output
-            process.standardError = FileHandle.nullDevice
+            if fails {
+                process.standardError = said
+            } else {
+                process.standardError = FileHandle.nullDevice
+            }
             do {
                 try process.run()
             } catch {
@@ -124,8 +164,14 @@ public struct SubsystemProgram: Subsystem {
                         pending.removeSubrange(pending.startIndex...end)
                     }
                 }
+                let why = fails ? said.fileHandleForReading.readDataToEndOfFile() : Data()
                 process.waitUntilExit()
-                lines.finish()
+                if fails && process.terminationStatus != 0 {
+                    let text = String(decoding: why, as: UTF8.self)
+                    lines.finish(throwing: Failure(text.trimmingCharacters(in: .whitespacesAndNewlines)))
+                } else {
+                    lines.finish()
+                }
             }
         }
     }

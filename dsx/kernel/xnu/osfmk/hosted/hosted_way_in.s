@@ -20,16 +20,22 @@
  *
  * The host enters it in the compartment, on the few bytes below the registers, with interrupts off. The
  * processor walks the kernel's tables from here on, so it says so first, for whoever changes them, and
- * then forgets what it read of them before that: writing to CR3 does both in this order.
+ * then forgets what it read of them before that: writing to CR4 does both in this order. A change of the
+ * bit there that allows global entries, of which there are none, has the processor forget all of them. The
+ * host may give the thread another CR3 at any instruction, so nothing here writes back one that it read.
  */
+#define FORGET	  \
+	movq	%cr4, %rax			; \
+	xorq	$(CR4_PGE), %rax		; \
+	movq	%rax, %cr4
+
 	.globl	EXT(hosted_door_enter)
 	.globl	EXT(hosted_door_entered)
 	.align	4, 0x90
 EXT(hosted_door_enter):
 	movq	(HT_PROCESSOR - HT_REGISTERS)(%rdi), %rax
 	movl	$1, CPU_HOSTED_INSIDE(%rax)
-	movq	%cr3, %rax
-	movq	%rax, %cr3
+	FORGET
 	movq	(HT_STACK - HT_REGISTERS)(%rdi), %rsp
 	xorl	%ebp, %ebp
 EXT(hosted_door_entered):
@@ -163,7 +169,8 @@ EXT(hosted_window_word_left):
 /*
  * bool hosted_ring(unsigned long cpu)
  *
- * The program's process wakes the processor, which sleeps, and the code goes on behind the halt. False
+ * The program's process wakes the processor, which sleeps, and the code goes on behind the halt. It reads the
+ * number in the first word of what the host keeps of the thread, which GS leads to in a compartment. False
  * where the code may not halt, and then nobody was woken.
  */
 	.globl	EXT(hosted_ring)
@@ -174,6 +181,7 @@ EXT(hosted_ring):
 	movl	%cs, %eax
 	testb	$3, %al
 	jnz	EXT(hosted_ring_not)
+	movq	%rdi, %gs:0
 	hlt
 EXT(hosted_ring_done):
 	movl	$1, %eax
@@ -195,8 +203,7 @@ EXT(hosted_tables_forget):
 	movl	%cs, %eax
 	testb	$3, %al
 	jnz	EXT(hosted_tables_forget_end)
-	movq	%cr3, %rax
-	movq	%rax, %cr3
+	FORGET
 EXT(hosted_tables_forget_end):
 	ret
 

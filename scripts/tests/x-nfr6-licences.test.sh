@@ -4,7 +4,7 @@
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
-RELEASE_FILES="$(bash .github/scripts/release/assets.sh names --version 0.0.1 --hosts "windows-x64 linux-arm64 macos-arm64")"
+RELEASE_FILES="$(bash .github/scripts/release/assets.sh names --version 0.0.1 --hosts "windows-x64 linux-arm64 macos-arm64 dsw-windows-x64 dsg-windows-x64 dsg-linux-x64")"
 export RELEASE_FILES
 if command -v uv >/dev/null; then
     uv run --no-project python scripts/tests/licences_test.py

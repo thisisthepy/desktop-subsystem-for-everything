@@ -123,6 +123,83 @@ fn fr48_a_kernel_image_is_placed_where_the_host_has_room_and_its_addresses_follo
     }
 }
 
+/// An image with a set of branches in its code, and three of them in what it only reads.
+fn with_branches() -> Vec<u8> {
+    const SET: usize = 16;
+    const AT: usize = 0x300;
+    const SETS: usize = 0x340;
+    let note = 0x380;
+    let mut bytes = Sample::new().bytes;
+    bytes.resize(0x400, 0);
+    let (load, second) = (HEADER, HEADER + SEGMENT);
+    // Read and run alone. The other segment is the note, so nothing is relocated.
+    put32(&mut bytes, load + 4, 5);
+    put64(&mut bytes, load + 32, 0x400);
+    put32(&mut bytes, second, 4);
+    put64(&mut bytes, second + 8, note as u64);
+    put64(&mut bytes, second + 16, note as u64);
+    put64(&mut bytes, second + 32, 16 + 32);
+    for (index, word) in [4, 32, 3, u32::from_le_bytes(*b"DSX\0")].iter().enumerate() {
+        put32(&mut bytes, note + 4 * index, *word);
+    }
+    for (index, word) in [AT, SETS, SET, 3].iter().enumerate() {
+        put64(&mut bytes, note + 16 + 8 * index, *word as u64);
+    }
+    for (kind, at) in [(0, AT), (0, SETS), (1, SETS + SET), (2, SETS + 2 * SET)] {
+        put32(&mut bytes, at, kind);
+        bytes[at + 4..at + SET].fill(0xA0 + kind as u8);
+    }
+    bytes
+}
+
+#[test]
+fn x_nfr5_the_image_branches_as_the_host_says_for_its_processor() {
+    let bytes = with_branches();
+    let image = Image::parse(&bytes).expect("it is an image");
+    // The host shows no piece of the file that is written before the kernel runs.
+    assert_eq!(image.first_moved().unwrap(), 0x300);
+    for kind in 0..3 {
+        let mut memory = vec![0; image.span()];
+        image.place(&mut memory, 0x7ff6_1234_0000).unwrap();
+        image.uses_branches(&mut memory, kind).unwrap();
+        assert_eq!(memory[0x300..0x304], kind.to_le_bytes());
+        assert_eq!(memory[0x304..0x310], [0xA0 + kind as u8; 12]);
+        // Nothing else changed.
+        assert_eq!(memory[..0x300], bytes[..0x300]);
+        assert_eq!(memory[0x310..0x400], bytes[0x310..]);
+    }
+    let mut memory = vec![0; image.span()];
+    assert_eq!(
+        image.uses_branches(&mut memory, 3),
+        Err(ImageError::Branches(3))
+    );
+}
+
+#[test]
+fn x_nfr5_an_image_that_cannot_branch_as_the_processor_needs_is_refused() {
+    let sample = Sample::new();
+    let image = Image::parse(&sample.bytes).unwrap();
+    let mut memory = vec![0; image.span()];
+    assert_eq!(image.uses_branches(&mut memory, 0), Ok(()));
+    assert_eq!(
+        image.uses_branches(&mut memory, 1),
+        Err(ImageError::Branches(1))
+    );
+    // Sets that lie outside the image, or where the kernel writes.
+    let mut bytes = with_branches();
+    put64(&mut bytes, 0x380 + 16 + 8, 0x3F8);
+    assert!(matches!(
+        Image::parse(&bytes),
+        Err(ImageError::OutOfBounds(_))
+    ));
+    let mut bytes = with_branches();
+    put32(&mut bytes, HEADER + 4, 7);
+    assert!(matches!(
+        Image::parse(&bytes),
+        Err(ImageError::OutOfBounds(_))
+    ));
+}
+
 #[test]
 fn fr48_an_image_with_no_relocations_is_placed_as_it_is() {
     let mut sample = Sample::new();

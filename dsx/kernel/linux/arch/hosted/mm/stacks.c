@@ -6,7 +6,7 @@
  * mostly stands in the last page of it: below its stack pointer nothing is in use, and nobody reads
  * there. Android has some 850 threads at rest, nearly all asleep, so that is about three quarters of
  * what their stacks hold. The pages stay the stack's own. The host has their memory until the thread
- * goes that deep again, and they are zeroes then.
+ * goes that deep again, and what is in them then is undefined.
  *
  * It is part of the pass of small.c, so it is done when an app ended or the screen went off. A thread
  * that did not run since the last pass has used nothing since, and the host is not asked again.
@@ -112,6 +112,52 @@ void hosted_stacks_give_back(bool again)
 		cond_resched();
 	}
 	took_us = ktime_us_delta(ktime_get(), start);
+}
+
+/*
+ * A thread that ran again since uses little more of its stack than it did, so those that the host was given
+ * something of once are not counted. They are looked at as they are: one that wakes meanwhile is counted too.
+ */
+unsigned long hosted_stacks_new(void)
+{
+	struct task_struct *task;
+	unsigned long pages = 0;
+	int number = 1;
+
+	while ((task = next_thread_from(&number))) {
+		if (!READ_ONCE(task->thread.stack_given) && !READ_ONCE(task->on_rq) &&
+		    !READ_ONCE(task->on_cpu) && try_get_task_stack(task)) {
+			unsigned long low = HOSTED_GRANULE_ALIGN((unsigned long)task_stack_page(task));
+			unsigned long end = READ_ONCE(task->thread.sp) & HOSTED_GRANULE_MASK;
+
+			if (end > low && end < low + THREAD_SIZE)
+				pages += (end - low) >> PAGE_SHIFT;
+			put_task_stack(task);
+		}
+		put_task_struct(task);
+		cond_resched();
+	}
+	return pages;
+}
+
+unsigned long hosted_stacks_there(void)
+{
+	unsigned char held[THREAD_SIZE >> PAGE_SHIFT];
+	struct task_struct *task;
+	unsigned long there = 0;
+	int number = 1, at;
+
+	while ((task = next_thread_from(&number))) {
+		if (try_get_task_stack(task)) {
+			hosted_host->memory_held(__pa(task_stack_page(task)), ARRAY_SIZE(held), held);
+			for (at = 0; at < ARRAY_SIZE(held); at++)
+				there += held[at];
+			put_task_stack(task);
+		}
+		put_task_struct(task);
+		cond_resched();
+	}
+	return there;
 }
 
 unsigned long hosted_stacks_given(void)

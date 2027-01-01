@@ -38,6 +38,8 @@
 //! - [`location`]: the host's location, which the guest's GNSS HAL gives its apps.
 //! - [`power`]: the host's power, sleep and memory pressure, which every guest follows, and
 //!   the hub that hands them to every guest's session.
+//! - [`host_name`]: the computer's name, which a guest of Linux's is called by.
+//! - [`proxied`]: whether the host's user goes through a proxy, for a guest that is told of nothing else.
 //! - [`print`]: the documents apps in the guest print, which the host prints, and
 //!   [`print_region`], what the memory of one looks like.
 //!   [`print_job`] is one job's line between the host's print dialog and the guest, and
@@ -60,6 +62,7 @@ pub mod boundaries;
 pub mod camera;
 pub mod cellular;
 pub mod clipboard;
+pub mod clipboard_formats;
 #[cfg(windows)]
 #[path = "clipboard_window.mingw.rs"]
 pub mod clipboard_window;
@@ -79,19 +82,25 @@ pub mod graphics_link;
 pub mod graphics_memory;
 pub mod graphics_state;
 pub mod host_certificates;
+pub mod host_name;
 pub mod iio_scan;
 #[cfg(any(windows, unix))]
 pub mod lent_graphics;
 pub mod location;
+#[cfg(target_os = "macos")]
+#[path = "notification.macos.rs"]
+mod notification;
 pub mod power;
 pub mod print;
 pub mod print_job;
 pub mod print_link;
 pub mod print_region;
+pub mod proxied;
 pub mod render_gpu;
 pub mod renderer_memory;
 pub mod self_run;
 pub mod sensors;
+pub mod stream_costs;
 pub mod time_zone;
 pub mod video;
 pub mod video_keyframe;

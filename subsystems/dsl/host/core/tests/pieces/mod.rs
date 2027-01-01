@@ -2,10 +2,17 @@
 
 use super::*;
 use dsl_host_core::disk_use;
+use dsl_host_core::distros;
+use dsl_host_core::fetch;
+use dsl_host_core::image::comes::{Ahead, Disk};
 use dsl_host_core::kernel::SYSTEM_FILE;
-use dsl_host_core::system_pieces::{list_name, List, Use, SAYS};
+use dsl_host_core::system_pieces::{self, list_name, Image, List, Use, SAYS};
+use dsx_files::bytes::{Bytes, Taker};
 use dsx_files::features::Features;
 use dsx_files::pieces::{Here, Pieces, PIECE};
+use std::io;
+use std::ops::Range;
+use std::sync::{Arc, Mutex};
 
 /// A new state with the distribution from its publisher's server, installed as `how` says.
 fn fetched(name: &str, how: Option<&str>) -> Shell {
@@ -30,6 +37,7 @@ fn fetched(name: &str, how: Option<&str>) -> Shell {
         programs,
         state,
         id,
+        asks: super::stuck::Asks::default(),
     };
     if how.is_some() {
         // The service says in its log what each question to the server was for, and how long it took.
@@ -92,6 +100,76 @@ fn start_and_end(shell: &Shell) -> u64 {
     said.trim().parse().unwrap()
 }
 
+/// Notes which parts of an image somebody wants of it, and has none for them.
+struct Noted {
+    image: Arc<dyn Bytes>,
+    wanted: Mutex<Vec<Range<u64>>>,
+}
+
+impl Bytes for Noted {
+    fn read(&self, at: u64, into: &mut [u8]) -> io::Result<()> {
+        self.image.read(at, into)
+    }
+
+    fn read_each(&self, wanted: &[Range<u64>], _: Taker<'_>) -> io::Result<()> {
+        self.wanted.lock().unwrap().extend_from_slice(wanted);
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// What of the publisher's image has the pieces `these`, each part once and in the image's order.
+fn parts_of(image: &Image, list: &List, these: &[u64]) -> Vec<Range<u64>> {
+    let noted = Arc::new(Noted {
+        image: fetch::remote(&image.url, image.size),
+        wanted: Mutex::default(),
+    });
+    let places = Features::open(list.features.clone()).unwrap().places();
+    let ahead = Ahead::of(Arc::clone(&noted) as _).unwrap();
+    let disk = Disk::of(ahead, Some(&places.unwrap())).unwrap();
+    noted.wanted.lock().unwrap().clear();
+    for piece in these {
+        // It ends without the piece, as nothing gives any of it.
+        let _ = disk.take(piece * PIECE, PIECE as usize);
+    }
+    let mut wanted = std::mem::take(&mut *noted.wanted.lock().unwrap());
+    wanted.sort_unstable_by_key(|part| part.start);
+    let mut parts: Vec<Range<u64>> = Vec::new();
+    for part in wanted {
+        match parts.last_mut() {
+            Some(last) if part.start <= last.end => last.end = last.end.max(part.end),
+            _ => parts.push(part),
+        }
+    }
+    parts
+}
+
+/// How long another program takes to get `parts` of `url` in one question: what the server and the way to it take
+/// now, with nothing of DSL's in it.
+fn plainly(url: &str, parts: &[Range<u64>]) -> Duration {
+    let ranges: Vec<String> = parts
+        .iter()
+        .map(|part| format!("{}-{}", part.start, part.end - 1))
+        .collect();
+    let begin = Instant::now();
+    let got = Command::new("curl")
+        .args(["--silent", "--show-error", "--fail", "--max-time", "60"])
+        .args(["--range", &ranges.join(",")])
+        .arg(url)
+        .output()
+        .unwrap();
+    let took = begin.elapsed();
+    let bytes = parts.iter().map(|part| part.end - part.start).sum::<u64>();
+    let came = got.stdout.len() as u64;
+    // Between the parts are a few lines of each.
+    let most = bytes + 1024 * (parts.len() as u64 + 1);
+    assert!(
+        got.status.success() && (bytes..=most).contains(&came),
+        "{came} bytes came where {bytes} were asked for: {}",
+        String::from_utf8_lossy(&got.stderr)
+    );
+    took
+}
+
 fn system(shell: &Shell) -> PathBuf {
     layout::system(&shell.state, &shell.id)
 }
@@ -119,10 +197,15 @@ fn taken(shell: &Shell) -> u64 {
 #[ignore = "needs DSL's kernel and the list of a distribution's pieces"]
 fn x_fr36_a_distribution_in_pieces_is_first_used_no_later_than_a_whole_one() {
     let shell = fetched("pieces-0", Some("record"));
-    // The first start makes some files that the others read. Both are over once nothing is left that waits to begin.
-    for _ in 0..2 {
+    // The first start makes some files that the others read. Both are over once nothing is left that waits to begin,
+    // and all has come that a start may run: systemd begins to get that only once the distribution is up.
+    let start = |shell: &Shell| {
         shell.must(&["true"]);
         shell.run(&["systemctl", "is-system-running", "--wait"]);
+        has_all_to_start(shell);
+    };
+    for _ in 0..2 {
+        start(&shell);
         shell.power_off();
     }
     let (mut list, pieces) = pieces_of(&shell);
@@ -137,9 +220,9 @@ fn x_fr36_a_distribution_in_pieces_is_first_used_no_later_than_a_whole_one() {
         mib(list.first.len() as u64),
         mib(list.sums.count())
     );
-    // Each piece came by itself here, so what is there now is what was read.
-    shell.must(&["true"]);
-    shell.run(&["systemctl", "is-system-running", "--wait"]);
+    // Each piece came by itself here, so what is there now is what was read. What came for starts meanwhile would pass
+    // for the program's, and the next start would then bring all that the program reads.
+    start(&shell);
     let all = list.sums.count();
     let features = Features::open(list.features.clone()).unwrap();
     // What a program reads that needs much of the image as it begins, in whichever distribution it runs first.
@@ -153,10 +236,12 @@ fn x_fr36_a_distribution_in_pieces_is_first_used_no_later_than_a_whole_one() {
             "{program:?} reads {} pieces more",
             one.as_ref().map_or(0, |one| one.pieces.len())
         );
+        let pieces = one.as_ref().map(|one| one.pieces.clone());
         list.uses.extend(one);
+        pieces.unwrap_or_default()
     };
     // With what most programs in it have come first.
-    learn(&["python3", "-c", "import argparse, json, re, subprocess"]);
+    let by_python = learn(&["python3", "-c", "import argparse, json, re, subprocess"]);
     look_and_run(&shell);
     let read = here_now(&shell, all);
     // These two are not run below, so what they read is not counted there.
@@ -199,9 +284,23 @@ fn x_fr36_a_distribution_in_pieces_is_first_used_no_later_than_a_whole_one() {
     let said = shell.log().len();
     let first = python(&shell);
     print_questions(&shell, said);
+    // The server is slower at some times than at others, so what it takes now for the same bytes is measured and not
+    // assumed. It is asked twice, and the slower answer counts.
+    let of_list = |pin| system_pieces::image(&pin).filter(|image| image.sha256 == list.image);
+    let image = distros::pins().into_iter().find_map(of_list).unwrap();
+    let parts = parts_of(&image, &list, &by_python);
+    let plain = plainly(&image.url, &parts).max(plainly(&image.url, &parts));
+    println!(
+        "another program gets the {} KiB of python3's {} pieces in {plain:?}, in one question for {} parts",
+        parts.iter().map(|part| part.end - part.start).sum::<u64>() >> 10,
+        by_python.len(),
+        parts.len()
+    );
+    // A quarter more for how much two answers of the same server differ.
+    let most = python_whole + plain + plain / 4 + Duration::from_millis(200);
     assert!(
-        first < Duration::from_secs(2),
-        "python3 took {first:?} the first time"
+        first < most,
+        "python3 took {first:?} the first time, and {python_whole:?} where all is there; its bytes alone take {plain:?}"
     );
     println!(
         "python3 took {first:?} the first time, and {python_whole:?} where all is there: {:?} longer",
@@ -275,7 +374,7 @@ fn kept(shell: &Shell, package: &str) -> (u64, u64) {
 #[ignore = "needs DSL's kernel and the recorded list of a distribution's pieces"]
 fn x_fr38_what_the_user_installs_is_kept_with_what_it_needs() {
     let shell = fetched("pieces-kept", Some("1"));
-    shell.is_roots();
+    shell.is_default("root");
     shell.update();
     let quiet = ["-y", "-o", "Acquire::Retries=3"];
     let install = |package| {
@@ -392,7 +491,7 @@ fn x_fr38_features_go_and_come_while_the_distribution_runs() {
         python3 > MIB && used >= before + python3,
         "{before} {used} {python3}"
     );
-    shell.is_roots();
+    shell.is_default("root");
     shell.script(
         "systemd-run --quiet --unit=long python3 -c 'import time; time.sleep(600)'; \
          until pgrep -f time.sleep > /dev/null; do sleep 0.1; done",

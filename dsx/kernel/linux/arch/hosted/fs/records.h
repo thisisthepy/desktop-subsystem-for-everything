@@ -40,6 +40,9 @@ int records_keep(struct records *records, struct dentry *dentry, struct inode *i
 		 const struct record *record);
 int records_drop(struct records *records, struct dentry *dentry);
 int records_move(struct records *records, struct dentry *from, struct dentry *to);
+/* Keeps `record` of the file `inode`, which `from` names, by the name `to` as well: one record for both. */
+int records_link(struct records *records, struct dentry *from, struct dentry *to,
+		 struct inode *inode, const struct record *record);
 
 /* The extended attributes of the file `inode` that `dentry` names. */
 ssize_t records_get(struct records *records, struct dentry *dentry, struct inode *inode,

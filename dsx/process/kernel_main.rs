@@ -111,9 +111,9 @@
 //!
 //! Host processes are made before the guest asks for them where that saves it a wait
 //! ([`crate::ahead`]). The variable `DSX_PROCESS_AHEAD` in this program's environment turns that off,
-//! to measure what it brings: `off` for all of it, `begun` for those that are guesses. With
-//! `take-over` the process of a program's child that ended is its next child's, once nothing of the
-//! first is left in it, instead of one that is made for that.
+//! to measure what it brings: `off` for all of it, `begun` for those that are guesses. The process of a
+//! program's child that ended is its next child's, once nothing of the first is left in it. With `made`
+//! a new one is made for each instead.
 //!
 //! With `--inside` it starts itself again in the host's container of that name, which lets
 //! the kernel and its guest processes read the folders of this program, of the guest program
@@ -631,7 +631,8 @@ fn inside(
         .iter()
         .map(|folder| container.dismiss(folder))
         .collect();
-    let removed = Container::remove(name);
+    // Another kernel may run in the same container.
+    let removed = container.leave(name);
     let ended = ended?;
     // The kernel's process says why it ends itself, and nothing when the host ends it.
     if let Some(why) = crate::ended::by_the_host(ended) {
@@ -906,7 +907,7 @@ fn take_orders(guests: &'static crate::guests::Guests) {
         match Order::parse(&line) {
             Some(Order::Rest) => dsx_kernel::start::ask_freeze(true),
             Some(Order::GoOn) => dsx_kernel::start::ask_freeze(false),
-            Some(Order::LetGo) => guests.rest(dsx_kernel::start::ask_let_go),
+            Some(Order::LetGo(quiet)) => guests.rest(quiet, dsx_kernel::start::ask_let_go),
             Some(Order::Work(speed)) => guests.work(speed),
             Some(Order::Opens(name)) => guests.opens(name.as_deref()),
             Some(Order::PowerOff) => dsx_kernel::start::ask_power_off(),
@@ -917,12 +918,12 @@ fn take_orders(guests: &'static crate::guests::Guests) {
 }
 
 /// The whole life of the kernel's process that `program` names: the code it is to end with.
-pub fn run(program: &Kernel<'_>, test_words: &str) -> u32 {
+/// `given` is what the program was started with, without its own name.
+pub fn run(program: &Kernel<'_>, given: Vec<OsString>, test_words: &str) -> u32 {
     use crate::guests::Guests;
     use dsx_kernel::start::{host_refused, run_image, Ended, Options, StartError};
     use std::io::Write;
 
-    let given: Vec<OsString> = std::env::args_os().skip(1).collect();
     // The video decoders and the cameras may ask a child of this program what this computer has.
     if let Some(answer) = host::child_answer(&given) {
         print!("{answer}");
@@ -1106,7 +1107,7 @@ pub fn run(program: &Kernel<'_>, test_words: &str) -> u32 {
         first_files,
         // Its other processors may wait for ever for the one that is gone.
         on_fault: Some(|fault| {
-            eprintln!("{fault}");
+            tell(&fault);
             let ended = fault_code(&fault).into();
             crate::crash::fall(ended, 0, fault.stack);
             crate::ended::end(ended)
@@ -1199,6 +1200,8 @@ pub fn run(program: &Kernel<'_>, test_words: &str) -> u32 {
             }
         })
         .ok();
+    #[cfg(all(windows, feature = "settle-dump"))]
+    host::tell_tasks_when_asked(Box::new(dsx_kernel::start::ask_tasks));
     host::tell_memory_when_asked(Box::new(move || {
         #[cfg(feature = "settle-dump")]
         say_spent(true);
@@ -1215,7 +1218,7 @@ pub fn run(program: &Kernel<'_>, test_words: &str) -> u32 {
     match run_image(&file, options, &mut show, guests) {
         Ok(Ended::Halted(code)) => halt_code(code as u32, host_refused()),
         Ok(Ended::Faulted(fault)) => {
-            eprintln!("{fault}");
+            tell(&fault);
             fault_code(&fault).into()
         }
         Err(why) => {
@@ -1233,6 +1236,14 @@ pub fn run(program: &Kernel<'_>, test_words: &str) -> u32 {
 fn say_what_the_host_holds() {
     let held = dsx_memory::host_facts::host::held_for_this_process();
     eprintln!("memory: the host holds for the kernel's process: {held}");
+}
+
+/// Says what the kernel's fault was, and in a line of its own what else the host saw of it.
+fn tell(fault: &Fault) {
+    eprintln!("{fault}");
+    if let Some(seen) = dsx_kernel::fault::seen() {
+        eprintln!("{seen}");
+    }
 }
 
 /// What the program ends with when the kernel halted with `halted`; `host_refused` says that the

@@ -62,10 +62,17 @@ void hosted_run_tell(struct mm_struct *mm, struct hosted_run *run);
 void hosted_run_end(struct mm_struct *mm, struct hosted_run *run);
 
 /*
- * The same for a fault in memory a driver gave the program whole when it was mapped: with the
- * page, attaches every page of its table that the driver put there. False for other memory.
+ * Whether the program has a small page of its own process's at `address` already, and with `write` one that is its
+ * alone: the fault asks nothing of the host, and copies nothing. It is what is likely, and decides nothing but the
+ * way.
  */
-bool hosted_space_given(struct vm_area_struct *vma, unsigned long address);
+bool hosted_space_has(struct vm_area_struct *vma, unsigned long address, bool write);
+/*
+ * The same for a fault in memory a driver gave the program whole when it was mapped: with the
+ * page, attaches every page of its table that the driver put there. With `told` the fault told the host of
+ * the page already. False for other memory.
+ */
+bool hosted_space_given(struct vm_area_struct *vma, unsigned long address, bool told);
 /*
  * The same for a page of a file that is the host's own page and never changes: with the page, maps
  * and attaches the pages of the file around it. False for other memory.
@@ -96,10 +103,13 @@ bool hosted_space_empty(struct mm_struct *mm, unsigned long start, unsigned long
 void hosted_gather_add(struct mm_struct *mm, unsigned long start, unsigned long end);
 /* The host was told of all the task changed from `start` to `end`. */
 void hosted_gather_told(struct mm_struct *mm, unsigned long start, unsigned long end);
+/* Whether the task took an entry out of the tables of `mm` and has not told of it yet. */
+bool hosted_gathers(const struct mm_struct *mm);
 /* Tells it, and waits until the process has none of what was taken from it there. */
-void hosted_gather_flush(struct mm_struct *mm, unsigned long start, unsigned long end);
+struct mmu_gather;
+void hosted_gather_flush(struct mmu_gather *tlb, unsigned long start, unsigned long end);
 /* The same for what the task changed and for what others did who have not told the host yet. */
-void hosted_gather_flush_all(struct mm_struct *mm);
+void hosted_gather_flush_all(struct mmu_gather *tlb);
 /* The pages of a flush are let go of next. */
 void hosted_pages_go(void);
 

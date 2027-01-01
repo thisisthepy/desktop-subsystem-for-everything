@@ -354,6 +354,34 @@ impl Adders {
     }
 }
 
+/// A program that makes threads and waits for each to end, some of them two at a time: each has the registers
+/// it was given, whichever of the host's threads it is, and the process ends with one waiting.
+#[test]
+fn nfr4_threads_that_come_after_one_another_each_run_from_their_own_start() {
+    let Some(guest) = Adders::new() else {
+        return;
+    };
+    let (space, first) = guest.process(0);
+    guest.hand_out(space);
+    assert_eq!(guest.add(first), Left::Syscall);
+    let threads = || guest.guests.thread_open(space).unwrap();
+    for round in 0..6 {
+        let both = [threads(), threads()];
+        for thread in both {
+            assert_eq!(guest.add(thread), Left::Syscall, "round {round}");
+        }
+        for thread in both {
+            assert!(guest.guests.thread_close(thread));
+        }
+        // One that ends before it ran.
+        let never = threads();
+        assert!(guest.guests.thread_close(never));
+    }
+    assert_eq!(guest.add(first), Left::Syscall);
+    guest.guests.thread_close(first);
+    guest.guests.close(space, false);
+}
+
 #[test]
 fn fr44_a_new_page_is_the_processs_own_until_the_kernel_touches_it() {
     let Some(guest) = Adders::new() else { return };
@@ -931,6 +959,33 @@ fn fr44_a_copy_of_a_processs_own_page_is_in_its_memory_too() {
     guest.guests.close(space, false);
 }
 
+/// The page that such a copy goes to may be new, with nothing in the kernel's memory: the process makes
+/// the copy, and the kernel holds nothing of it. One that no process can make stays new.
+#[test]
+fn nfr4_a_new_page_is_filled_with_a_processs_own_without_the_kernels_memory() {
+    let Some(guest) = Adders::new() else { return };
+    let (space, thread) = guest.process(0);
+    let (copy, shared) = (PAGE_AT + PAGE, PAGE_AT + 2 * PAGE);
+    let owners = guest.guests.owners().unwrap();
+    guest.hand_out(space);
+    assert_eq!(guest.add(thread), Left::Syscall);
+    assert!(owners.ready(copy));
+    owners.set(copy, Owner::New);
+    // What the kernel has itself is the kernel's to copy.
+    guest.pool.commit(shared, PAGE).unwrap();
+    assert!(!guest.guests.own_copy(copy, shared, thread));
+    assert_eq!(owners.of(copy), Owner::New);
+    assert!(guest.guests.own_copy(copy, PAGE_AT, thread));
+    assert!(matches!(owners.of(copy), Owner::Space { space: whose, .. } if whose == space));
+    guest
+        .guests
+        .map(space, DATA_AT, 1, copy, Access::READ_WRITE);
+    assert_eq!(guest.add(thread), Left::Syscall);
+    assert_eq!(guest.own_word(copy), Some(2));
+    assert_eq!(guest.own_word(PAGE_AT), Some(1));
+    guest.guests.close(space, false);
+}
+
 /// What each part of a write to a page that a process shares takes: the test prints the times, and
 /// checks only that each copy is right.
 #[test]
@@ -1336,15 +1391,20 @@ fn x_fr23_a_process_made_ahead_runs_the_program_it_is_told_of() {
         eprintln!("skipped: this computer's hypervisor is off");
         return;
     }
-    let pool = Arc::new(Pool::create(16 * PAGE).unwrap());
-    pool.commit(0, 4 * PAGE).unwrap();
-    let guests = Guests::new(HOST.into());
-    guests.begin(&pool);
-    short_programs(&guests, &pool, u64::MAX, 4);
-    let counts = guests.made_ahead();
-    assert_eq!((counts.used, counts.begun), (2, 2), "{counts:?}");
-    guests.rests();
-    assert_eq!(guests.made_ahead().wrong, 1);
+    // Without a word of it the process is the one of the child before.
+    let with = |mode| Guests::new(HOST.into()).with_ahead(mode);
+    for (guests, kept) in [(with(Mode::All), 0), (Guests::new(HOST.into()), 3)] {
+        let pool = Arc::new(Pool::create(16 * PAGE).unwrap());
+        pool.commit(0, 4 * PAGE).unwrap();
+        guests.begin(&pool);
+        guests.on_wake(Box::new(|| {}));
+        short_programs(&guests, &pool, u64::MAX, 4);
+        let counts = guests.made_ahead();
+        assert_eq!((counts.used, counts.begun), (2, 2), "{counts:?}");
+        assert_eq!((counts.made, counts.kept), (3, kept), "{counts:?}");
+        guests.rests();
+        assert_eq!(guests.made_ahead().wrong, 1);
+    }
 }
 
 /// How long 50 short programs in a row take to start, with their processes made ahead and without. It
@@ -1665,36 +1725,230 @@ impl Looked {
 
     /// How often `word` is in the memory the process may write, at any address.
     fn has(&self, word: u64) -> usize {
-        use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+        self.places(word).len()
+    }
+
+    /// Where `word`, which is not 0, is in the memory the process may write, at any address.
+    fn places(&self, word: u64) -> Vec<usize> {
         use windows_sys::Win32::System::Memory::{
-            VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE_READWRITE,
-            PAGE_GUARD, PAGE_READWRITE, PAGE_WRITECOPY,
+            MEM_COMMIT, PAGE_EXECUTE_READWRITE, PAGE_GUARD, PAGE_READWRITE, PAGE_WRITECOPY,
         };
-        let (word, mut found, mut at) = (word.to_le_bytes(), 0, 0usize);
-        // SAFETY: each call gets memory of this function's to write to.
-        unsafe {
-            let mut region: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
-            let size = size_of_val(&region);
-            while VirtualQueryEx(self.0, at as _, &mut region, size) == size {
-                let base = region.BaseAddress as usize;
-                at = base + region.RegionSize;
-                let writes = PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE;
-                if region.State != MEM_COMMIT
-                    || region.Protect & writes == 0
-                    || region.Protect & PAGE_GUARD != 0
-                {
+        /// So much is passed over at once where there are only zeros, as in most memory.
+        const STEP: usize = 256;
+        let zeros = [0; STEP + 7];
+        let (word, mut found, mut at) = (word.to_le_bytes(), Vec::new(), 0);
+        while let Some(region) = self.region(at) {
+            let base = region.BaseAddress as usize;
+            at = base + region.RegionSize;
+            let writes = PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE;
+            if region.State != MEM_COMMIT
+                || region.Protect & writes == 0
+                || region.Protect & PAGE_GUARD != 0
+            {
+                continue;
+            }
+            let bytes = self.reads(base, region.RegionSize);
+            for start in (0..bytes.len()).step_by(STEP) {
+                // With the words that begin in this step and end in the next.
+                let step = &bytes[start..bytes.len().min(start + STEP + 7)];
+                if *step == zeros[..step.len()] {
                     continue;
                 }
-                let mut bytes = vec![0u8; region.RegionSize];
-                let mut read = 0;
-                let into = bytes.as_mut_ptr().cast();
-                ReadProcessMemory(self.0, base as _, into, bytes.len(), &mut read);
-                found += (bytes[..read].windows(8))
-                    .filter(|&bytes| bytes == word)
-                    .count();
+                let begins = step.windows(8).enumerate();
+                let there = begins.filter(|(_, bytes)| *bytes == word);
+                found.extend(there.map(|(into, _)| base + start + into));
             }
         }
         found
+    }
+
+    /// The pages from `at` on that are alike, as the host knows them. `None` behind the last ones.
+    fn region(
+        &self,
+        at: usize,
+    ) -> Option<windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION> {
+        let mut region = Default::default();
+        let size = size_of_val(&region);
+        // SAFETY: the call writes to what is this function's, of the size it is told.
+        let told = unsafe {
+            windows_sys::Win32::System::Memory::VirtualQueryEx(self.0, at as _, &mut region, size)
+        };
+        (told == size).then_some(region)
+    }
+
+    /// The bytes from `at` on, as many of `len` as could be read.
+    fn reads(&self, at: usize, len: usize) -> Vec<u8> {
+        use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+        let (mut bytes, mut read) = (vec![0u8; len], 0);
+        // SAFETY: the call writes to what is this function's, no more than its length.
+        unsafe { ReadProcessMemory(self.0, at as _, bytes.as_mut_ptr().cast(), len, &mut read) };
+        bytes.truncate(read);
+        bytes
+    }
+
+    /// What is at `at`, in words: whose memory it is, and the 64 bytes before it and from it on.
+    fn tells(&self, at: usize) -> String {
+        use windows_sys::Win32::System::Memory::{MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE};
+        // First: whatever asks the process for more may change it.
+        let around: Vec<String> = [at - 64, at]
+            .iter()
+            .map(|&from| {
+                let bytes = self.reads(from, 64);
+                let words = bytes.chunks_exact(8);
+                let words = words.map(|word| u64::from_le_bytes(word.try_into().unwrap()));
+                let words: Vec<String> = words.map(|word| format!("{word:x}")).collect();
+                words.join(" ")
+            })
+            .collect();
+        let Some(region) = self.region(at) else {
+            return format!("{at:#x}, which is gone");
+        };
+        let (base, whole) = (region.BaseAddress as usize, region.AllocationBase as usize);
+        let kind = match region.Type {
+            MEM_PRIVATE => match self.stack_at(at) {
+                Some(stack) => stack,
+                None if self.heaps().contains(&whole) => "a heap".into(),
+                None => "its own memory, no thread's stack and not the first part of a heap".into(),
+            },
+            MEM_MAPPED => format!("a view of {}", self.file_at(at)),
+            MEM_IMAGE => format!("the module {}", self.file_at(at)),
+            other => format!("memory of kind {other:#x}"),
+        };
+        format!(
+            "{at:#x}: {kind}; {:#x} into {} KiB of protection {:#x}, {:#x} into what was reserved at \
+             {whole:#x}\n      before: {}\n      from it: {}",
+            at - base,
+            region.RegionSize >> 10,
+            region.Protect,
+            at - whole,
+            around[0],
+            around[1],
+        )
+    }
+
+    /// The file whose pages are at `at`.
+    fn file_at(&self, at: usize) -> String {
+        use windows_sys::Win32::System::ProcessStatus::K32GetMappedFileNameW;
+        let mut name = [0; 512];
+        // SAFETY: the call writes to what is this function's, no more than its length.
+        let len = unsafe { K32GetMappedFileNameW(self.0, at as _, name.as_mut_ptr(), 512) };
+        match len {
+            0 => "no file".into(),
+            len => String::from_utf16_lossy(&name[..len as usize]),
+        }
+    }
+
+    /// Where each of the process's heaps begins.
+    fn heaps(&self) -> Vec<usize> {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Heap32ListFirst, Heap32ListNext, HEAPLIST32,
+            TH32CS_SNAPHEAPLIST,
+        };
+        use windows_sys::Win32::System::Threading::GetProcessId;
+        let mut heaps = Vec::new();
+        // SAFETY: the list is this function's to close, and each call writes to what is this function's, of
+        // the size that it says.
+        unsafe {
+            let list = CreateToolhelp32Snapshot(TH32CS_SNAPHEAPLIST, GetProcessId(self.0));
+            if list == INVALID_HANDLE_VALUE {
+                return heaps;
+            }
+            let mut heap: HEAPLIST32 = std::mem::zeroed();
+            heap.dwSize = size_of_val(&heap) as _;
+            let mut more = Heap32ListFirst(list, &mut heap);
+            while more != 0 {
+                heaps.push(heap.th32HeapID as usize);
+                more = Heap32ListNext(list, &mut heap);
+            }
+            CloseHandle(list);
+        }
+        heaps
+    }
+
+    /// Whose stack `at` is in, how far from its top, and whether a function has that place now.
+    fn stack_at(&self, at: usize) -> Option<String> {
+        use windows_sys::Wdk::System::Threading::{
+            NtQueryInformationThread, ThreadBasicInformation,
+        };
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            GetThreadContext, CONTEXT, CONTEXT_CONTROL_AMD64,
+        };
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+        };
+        use windows_sys::Win32::System::Threading::{
+            GetProcessId, OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT,
+            THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
+        };
+        /// The host writes the registers to an aligned place.
+        #[repr(C, align(16))]
+        struct Aligned(CONTEXT);
+
+        let mut ids = Vec::new();
+        // SAFETY: as in `heaps`.
+        unsafe {
+            let list = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if list == INVALID_HANDLE_VALUE {
+                return None;
+            }
+            let mut entry: THREADENTRY32 = std::mem::zeroed();
+            entry.dwSize = size_of_val(&entry) as u32;
+            let mut more = Thread32First(list, &mut entry);
+            while more != 0 {
+                if entry.th32OwnerProcessID == GetProcessId(self.0) {
+                    ids.push(entry.th32ThreadID);
+                }
+                more = Thread32Next(list, &mut entry);
+            }
+            CloseHandle(list);
+        }
+        ids.into_iter().find_map(|id| {
+            let rights = THREAD_QUERY_INFORMATION | THREAD_GET_CONTEXT | THREAD_SUSPEND_RESUME;
+            // The second of these words says where the thread's block is, whose second and third say from
+            // where down to where its stack is.
+            let mut about = [0usize; 6];
+            // SAFETY: the registers are plain numbers. The thread is opened and closed here, it goes on
+            // once its registers are read, and each call writes to what is this function's.
+            let pointer = unsafe {
+                let thread = OpenThread(rights, 0, id);
+                if thread.is_null() {
+                    return None;
+                }
+                let into = about.as_mut_ptr().cast();
+                let size = size_of_val(&about) as u32;
+                let none = std::ptr::null_mut();
+                NtQueryInformationThread(thread, ThreadBasicInformation, into, size, none);
+                let mut registers: Aligned = std::mem::zeroed();
+                registers.0.ContextFlags = CONTEXT_CONTROL_AMD64;
+                if SuspendThread(thread) != u32::MAX {
+                    GetThreadContext(thread, &mut registers.0);
+                    ResumeThread(thread);
+                }
+                CloseHandle(thread);
+                registers.0.Rsp as usize
+            };
+            let block = self.reads(about[1], 24);
+            let word = |index: usize| {
+                let bytes = block.get(index * 8..index * 8 + 8)?;
+                Some(usize::from_le_bytes(bytes.try_into().unwrap()))
+            };
+            let (top, low) = (word(1)?, word(2)?);
+            (low..top).contains(&at).then(|| {
+                let place = match pointer {
+                    0 => "its stack pointer is not known".into(),
+                    pointer if at >= pointer => {
+                        format!("{:#x} above its stack pointer, in use", at - pointer)
+                    }
+                    pointer => format!("{:#x} below its stack pointer, free", pointer - at),
+                };
+                format!(
+                    "the stack of thread {id}, {:#x} from its top, {place}",
+                    top - at
+                )
+            })
+        })
     }
 }
 
@@ -1745,35 +1999,63 @@ fn x_fr23_the_next_child_faults_where_the_last_one_had_memory_and_new_memory_is_
 }
 
 /// The whole memory that the process may write is looked through, its stacks and its heap too, and so is
-/// every piece of the kernel's memory that it shows.
+/// every piece of the kernel's memory that it shows. One child after another writes the mark, and each time it
+/// is looked for once the next one has the process: what a stack still has differs from time to time.
 #[test]
 fn x_fr23_nothing_of_the_last_child_is_anywhere_in_its_process() {
+    const TIMES: usize = 20;
+    let mut left = Vec::new();
     for own in [true, false] {
         let Some(children) = Children::new() else {
             return;
         };
         let first = children.begins(MAKER);
         children.ends(first, true);
-        let second = children.begins(MAKER);
-        let process = Looked::at(second.pid);
-        children.gives(&second, own);
-        let wrote = children.runs(&second, Children::WRITES);
-        assert_eq!(wrote, (Left::Syscall, children.mark));
-        assert!(process.has(children.mark) >= CHILD_PAGES as usize);
-        let pid = second.pid;
-        assert!(children.ends(second, true));
-        // The first piece has the code too, so the next child is given it. Those behind it still have the
-        // mark in the kernel's memory, which never had what the child kept as its own.
-        if !own {
-            let first_piece = vec![0; (VIEW - Children::DATA) as usize];
-            children.pool.write(Children::DATA, &first_piece).unwrap();
+        let mut child = children.begins(MAKER);
+        let pid = child.pid;
+        let process = Looked::at(pid);
+        let began = Instant::now();
+        for time in 0..TIMES {
+            children.gives(&child, own);
+            let wrote = children.runs(&child, Children::WRITES);
+            assert_eq!(wrote, (Left::Syscall, children.mark));
+            if time == 0 {
+                assert!(process.has(children.mark) >= CHILD_PAGES as usize);
+            }
+            assert!(children.ends(child, true));
+            // The first piece has the code too, so the next child is given it. Those behind it still have
+            // the mark in the kernel's memory, which never had what the child kept as its own.
+            if !own {
+                let first_piece = vec![0; (VIEW - Children::DATA) as usize];
+                children.pool.write(Children::DATA, &first_piece).unwrap();
+            }
+            // Nobody is told when it is empty but the next child, which has it from then on.
+            child = children.begins(MAKER);
+            assert_eq!(child.pid, pid, "it has another process");
+            let places = process.places(children.mark);
+            if !places.is_empty() {
+                let told = places.iter().take(4).map(|&at| process.tells(at));
+                let told: Vec<String> = told.collect();
+                let count = places.len();
+                left.push(format!(
+                    "own memory {own}, time {time}, {count} left:\n    {}",
+                    told.join("\n    ")
+                ));
+            }
         }
-        // Nobody is told when it is empty but the next child, which has it from then on.
-        let third = children.begins(MAKER);
-        assert_eq!(third.pid, pid, "it has another process");
-        assert_eq!(process.has(children.mark), 0, "own memory: {own}");
-        children.ends(third, false);
+        eprintln!(
+            "own memory {own}: {TIMES} times in {} ms",
+            began.elapsed().as_millis()
+        );
+        children.ends(child, false);
     }
+    assert!(
+        left.is_empty(),
+        "the mark was left {} times of {}:\n{}",
+        left.len(),
+        2 * TIMES,
+        left.join("\n")
+    );
 }
 
 /// After 200 children the process has as many handles as after one, and its memory is a new one's.
@@ -1835,8 +2117,8 @@ fn x_fr23_the_next_child_has_the_priority_of_its_own_state() {
     children.ends(next, false);
 }
 
-/// The kernel says nothing of a child that a signal ended or that was another user, and the host sees a
-/// second thread itself. A child of another program has a process of its own all the same.
+/// The kernel says nothing of a child that a signal ended or that was another user. A child
+/// of another program has a process of its own all the same.
 #[test]
 fn x_fr23_a_process_is_kept_for_the_next_child_of_the_same_program_alone() {
     let Some(children) = Children::new() else {
@@ -1854,15 +2136,8 @@ fn x_fr23_a_process_is_kept_for_the_next_child_of_the_same_program_alone() {
     assert!(comes_to_be(|| kept.ended()), "its process stays");
     let next = children.begins(MAKER);
 
-    // It had a second thread, which ended before it did.
-    let last = Looked::at(next.pid);
-    let second = children.guests.thread_open(next.space).unwrap();
-    children.guests.thread_close(second);
-    assert!(!children.ends(next, true), "it had two threads");
-    assert!(comes_to_be(|| last.ended()), "its process stays");
-
     // The process was asked for a socket, which another may have too.
-    let next = children.begins(MAKER);
+    let last = Looked::at(next.pid);
     let kind = SocketKind {
         ipv6: false,
         datagrams: false,
@@ -1870,8 +2145,73 @@ fn x_fr23_a_process_is_kept_for_the_next_child_of_the_same_program_alone() {
     };
     let _ = children.guests.make_socket(next.thread, kind);
     assert!(!children.ends(next, true), "a socket of its may be there");
+    assert!(comes_to_be(|| last.ended()), "its process stays");
+
+    // Two in a row left none, so one is made as the next child begins, and there are never two. The
+    // child after it leaves its own again.
+    let next = children.begins(MAKER);
+    assert!(!children.ends(next, true), "one is there already");
     let next = children.begins(MAKER);
     assert!(children.ends(next, true));
+}
+
+/// A child with more threads than one, whichever of them is the last, leaves its process too, as one that
+/// started a program without a copy does. Nothing that any of them had is anywhere in it: not on a stack, not on
+/// a processor, and the next child's threads begin as new ones.
+#[test]
+fn x_fr23_a_child_with_more_threads_leaves_its_process_with_nothing_of_theirs() {
+    let Some(children) = Children::new() else {
+        return;
+    };
+    let first = children.begins(MAKER);
+    children.ends(first, true);
+    let mut child = children.begins(MAKER);
+    let pid = child.pid;
+    let process = Looked::at(pid);
+    let guests = &children.guests;
+    // The process has the maker's own thread as the last one, another one, and one that waited to be next.
+    for (time, first_stays) in [true, false, true, false].into_iter().enumerate() {
+        children.gives(&child, true);
+        let second = guests.thread_open(child.space).unwrap();
+        for thread in [child.thread, second] {
+            let one = Child { thread, ..child };
+            let wrote = children.runs(&one, Children::WRITES);
+            assert_eq!(wrote, (Left::Syscall, children.mark));
+        }
+        // It is the next one's again, and ends as well.
+        let third = guests.thread_open(child.space).unwrap();
+        guests.thread_close(third);
+        let (stays, goes) = match first_stays {
+            true => (child.thread, second),
+            false => (second, child.thread),
+        };
+        guests.thread_close(goes);
+        let last = Child {
+            thread: stays,
+            ..child
+        };
+        assert!(children.ends(last, true), "time {time}: its process goes");
+        child = children.begins(MAKER);
+        assert_eq!(child.pid, pid, "time {time}: it has another process");
+        let places = process.places(children.mark);
+        let told: Vec<String> = (places.iter().take(4))
+            .map(|&at| process.tells(at))
+            .collect();
+        assert!(places.is_empty(), "time {time}:\n{}", told.join("\n"));
+        // A thread that begins on a processor of one that ended has zeros where that had the mark.
+        children.gives(&child, true);
+        let next = guests.thread_open(child.space).unwrap();
+        let begun = Child {
+            thread: next,
+            ..child
+        };
+        assert_eq!(children.runs(&begun, Children::READS), (Left::Syscall, 0));
+        guests.thread_close(next);
+        assert!(children.ends(child, true));
+        child = children.begins(MAKER);
+        assert_eq!(child.pid, pid);
+    }
+    children.ends(child, false);
 }
 
 #[test]
@@ -1972,4 +2312,174 @@ fn x_fr23_a_file_of_the_last_child_is_the_hosts_again_at_once() {
         file.set_len(0).unwrap();
     }
     let _ = std::fs::remove_file(&path);
+}
+
+/// A guest whose processes write a file that they have mapped, and ask the kernel something after.
+struct Mapping {
+    path: std::path::PathBuf,
+    file: std::fs::File,
+    pool: Arc<Pool>,
+    shown: Shown,
+    guests: Guests,
+}
+
+impl Mapping {
+    fn new(name: &str) -> Option<Self> {
+        if !Compartment::available() {
+            eprintln!("skipped: this computer's hypervisor is off");
+            return None;
+        }
+        let path = std::env::temp_dir().join(format!("dsx-{name}-{}", std::process::id()));
+        std::fs::write(&path, vec![0; PAGE as usize]).unwrap();
+        let file = (std::fs::File::options().read(true).write(true))
+            .open(&path)
+            .unwrap();
+        // again: inc qword [DATA_AT]; syscall; jmp again
+        let code = [
+            0x48, 0xFF, 0x04, 0x25, 0x00, 0x00, 0x60, 0x00, 0x0F, 0x05, 0xEB, 0xF4,
+        ];
+        let pool = Arc::new(Pool::with_room(VIEW, VIEW).unwrap());
+        pool.commit(0, VIEW).unwrap();
+        pool.write(CODE, &code).unwrap();
+        let shown = Shown::new(pool.clone());
+        let guests = Guests::new(HOST.into()).with_ahead(Mode::TakenOver);
+        guests.begin(&pool);
+        guests.on_wake(Box::new(|| {}));
+        Some(Self {
+            path,
+            file,
+            pool,
+            shown,
+            guests,
+        })
+    }
+
+    /// The file is as long as a page again, and a child in the queue of `index` has it mapped.
+    fn child(&self, index: u64) -> (u64, u64) {
+        self.file.set_len(PAGE).unwrap();
+        assert_eq!(self.shown.show(1, &self.file, 0, VIEW, true).unwrap(), PAGE);
+        let guests = &self.guests;
+        let queue = index * QUEUE_PAGES * PAGE;
+        // Another one had it before, and is through with it.
+        let zeros = vec![0; (QUEUE_PAGES * PAGE) as usize];
+        self.pool.write(queue, &zeros).unwrap();
+        let space = guests.open(queue, QUEUE_PAGES).unwrap();
+        guests.begins(space, MAKER, None);
+        guests.map(space, CODE_AT, 1, CODE, Access::READ_EXECUTE);
+        guests.map(space, DATA_AT, 1, VIEW, Access::READ_WRITE);
+        (space, guests.thread_open(space).unwrap())
+    }
+
+    fn runs(&self, thread: u64, processor: usize) -> Left {
+        let mut registers: Registers = [0; REGISTERS];
+        registers[IP] = CODE_AT;
+        registers[FLAGS] = 0x202;
+        (self.guests).run(processor, thread, &mut registers, true, &AtomicU64::new(0))
+    }
+
+    /// The kernel takes the file's page from the program in `space` and has no use for the file any more. The
+    /// host may shorten it from then on.
+    fn forgets(&self, space: u64) {
+        self.guests.unmap(space, DATA_AT, 1);
+        self.shown.hide(VIEW, &self.guests).unwrap();
+        self.file.set_len(0).unwrap();
+    }
+}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Has `test` run to its end, or fails: what it is about is a wait without one.
+fn comes_to_its_end(test: impl FnOnce() + Send + 'static) {
+    let (tell, told) = std::sync::mpsc::channel();
+    let runs = std::thread::spawn(move || {
+        test();
+        let _ = tell.send(());
+    });
+    if told.recv_timeout(Duration::from_secs(120))
+        == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    {
+        panic!("somebody waits for what never comes");
+    }
+    runs.join().unwrap();
+}
+
+/// The kernel forgets a file while the child that has it mapped ends on another processor, and that
+/// child's process is kept for the next one.
+#[test]
+fn x_fr23_a_file_is_forgotten_while_the_process_that_has_it_is_kept() {
+    comes_to_its_end(|| {
+        let Some(mapping) = Mapping::new("kept-meanwhile") else {
+            return;
+        };
+        for index in 2..202 {
+            // The queues take turns: two are never in use at once.
+            let (space, thread) = mapping.child(2 + index % 4);
+            assert_eq!(mapping.runs(thread, 0), Left::Syscall);
+            let kept = mapping.guests.leaves(space, MAKER);
+            assert_eq!(kept, index > 2, "time {index}");
+            mapping.guests.thread_close(thread);
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    // Each time a little later in what the other does.
+                    (0..(index % 50) * 100).for_each(|_| std::hint::spin_loop());
+                    mapping.guests.close(space, false);
+                });
+                start.wait();
+                mapping.forgets(space);
+            });
+        }
+    });
+}
+
+/// Somebody ends the host process of a program that has a file mapped, as a user can with the task manager:
+/// while it waits in the kernel, and while its code runs. The kernel forgets the file at once.
+#[test]
+fn fr51_a_file_is_forgotten_right_after_somebody_ended_the_process_that_has_it() {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+    let ends = |pid: u32| {
+        // SAFETY: plain calls on a process of this test's own, whose handle is closed after them.
+        unsafe {
+            let process = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            assert_ne!(TerminateProcess(process, 1), 0);
+            CloseHandle(process);
+        }
+    };
+    comes_to_its_end(move || {
+        let Some(mapping) = Mapping::new("ended-outside") else {
+            return;
+        };
+        for index in 0..20 {
+            let (space, thread) = mapping.child(2 + index % 4);
+            // A second thread of the same program, in some of them.
+            let second = (index % 3 == 2).then(|| mapping.guests.thread_open(space).unwrap());
+            assert_eq!(mapping.runs(thread, 0), Left::Syscall);
+            let pid = mapping.guests.host_ids()[&space];
+            if index % 2 == 0 {
+                ends(pid);
+                mapping.forgets(space);
+            } else {
+                let start = std::sync::Barrier::new(2);
+                std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        start.wait();
+                        while mapping.runs(thread, 1) == Left::Syscall {}
+                    });
+                    start.wait();
+                    ends(pid);
+                    mapping.forgets(space);
+                });
+            }
+            for thread in [Some(thread), second].into_iter().flatten() {
+                mapping.guests.thread_close(thread);
+            }
+            mapping.guests.close(space, false);
+        }
+    });
 }

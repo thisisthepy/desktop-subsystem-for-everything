@@ -11,6 +11,7 @@
 //! translation (where nothing is attached yet), and what it takes itself.
 
 use crate::aarch64::{self, Arm64, Left, Reg};
+use crate::defences_arm64::{Defences, History};
 use crate::door;
 use crate::packed::{bytes_of, bytes_of_mut, Packed};
 use crate::partition::{self, Error, Ran};
@@ -541,7 +542,7 @@ impl Vm {
             (VBAR_EL1, aarch64::VECTORS),
             (CPACR_EL1, aarch64::CPACR),
             (CNTKCTL_EL1, aarch64::CNTKCTL),
-            (SCTLR_EL1, aarch64::SCTLR),
+            (SCTLR_EL1, aarch64::sctlr(defences().keeps_off)),
         ];
         for (register, value) in system {
             self.set_system(index, register, value)?;
@@ -675,6 +676,8 @@ unsafe impl partition::Hypervisor for Vm {
 
     const BOUND: bool = true;
     const FORGETS_FIRST: bool = true;
+    /// The guest's kernel has all of them forget its own mappings at once (`tlbi`).
+    const FORGETS_FOR_ANOTHER: bool = false;
     const GRAIN: u64 = Vm::GRAIN_BYTES as u64;
 
     fn available() -> bool {
@@ -825,6 +828,11 @@ unsafe impl partition::Hypervisor for Vm {
         })
     }
 
+    /// The two kinds of tables have numbers of their own, and to change between them forgets nothing.
+    fn forgets_with_tables(&self, _index: u32) -> bool {
+        false
+    }
+
     /// The broadcast `tlbi` of the fixed pages has every processor of the machine forget.
     fn forget(&self, index: u32) -> Result<Option<u64>, Error> {
         self.call(index, aarch64::FORGET, aarch64::FORGOTTEN)
@@ -919,9 +927,27 @@ fn create(bits: Option<u32>) -> Result<(), Error> {
 
 /// Whether this computer's kernel gives programs the hypervisor: `kern.hv_support`.
 fn supported() -> bool {
+    says(c"kern.hv_support")
+}
+
+/// What Apple's processors need on the way into the kernel. All of them have PAN. The kernel's own list has
+/// none of them among those whose branches are to be forgotten but by the instruction for it, where there is
+/// one.
+pub(super) fn defences() -> Defences {
+    static NEEDED: OnceLock<Defences> = OnceLock::new();
+    *NEEDED.get_or_init(|| Defences {
+        history: match says(c"hw.optional.arm.FEAT_CLRBHB") {
+            true => History::Clears,
+            false => History::Apart,
+        },
+        keeps_off: true,
+    })
+}
+
+/// Whether the number that the system has under `name` is 1.
+fn says(name: &CStr) -> bool {
     let mut value: i32 = 0;
     let mut len = std::mem::size_of::<i32>();
-    let name: &CStr = c"kern.hv_support";
     // SAFETY: an out pointer to a local of the length given.
     let found = unsafe {
         libc::sysctlbyname(

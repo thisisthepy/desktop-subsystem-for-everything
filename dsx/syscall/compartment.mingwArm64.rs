@@ -21,6 +21,7 @@ mod whp;
 
 use crate::aarch64::{self, Arm64, Left, Reg};
 use crate::compartment::Compartment;
+use crate::defences_arm64::{Defences, Processor};
 use crate::door::{self, Doorway};
 use crate::packed::{bytes_of, bytes_of_mut, Packed};
 use crate::partition::{self, Error, Ran};
@@ -37,6 +38,7 @@ use windows_sys::Win32::System::Hypervisor::{
     WHvSetPartitionProperty, WHvSetVirtualProcessorRegisters, WHvSetVirtualProcessorState,
     WHvSetupPartition, WHvUnmapGpaRange, WHV_PARTITION_HANDLE,
 };
+use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_QWORD};
 
 fn check(call: &'static str, code: i32) -> Result<(), Error> {
     if code < 0 {
@@ -44,6 +46,52 @@ fn check(call: &'static str, code: i32) -> Result<(), Error> {
     } else {
         Ok(())
     }
+}
+
+/// What this computer's processors need on the way into the kernel, by the ID registers that Windows writes
+/// for each of them, as `CP xxxx` with the register's encoding (dsx/kernel/ids.mingw.rs).
+pub(super) fn defences() -> Defences {
+    static NEEDED: OnceLock<Defences> = OnceLock::new();
+    *NEEDED.get_or_init(|| {
+        const MIDR: u32 = 0x4000;
+        let read = |processor: usize, register: u32| {
+            let wide = |text: String| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+            let key = wide(format!(
+                "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\{processor}"
+            ));
+            let name = wide(format!("CP {register:04X}"));
+            let (mut value, mut len) = (0u64, size_of::<u64>() as u32);
+            // SAFETY: the names end with a zero, and there is room for the bytes that `len` says.
+            let code = unsafe {
+                RegGetValueW(
+                    HKEY_LOCAL_MACHINE,
+                    key.as_ptr(),
+                    name.as_ptr(),
+                    RRF_RT_REG_QWORD,
+                    std::ptr::null_mut(),
+                    (&raw mut value).cast(),
+                    &mut len,
+                )
+            };
+            (code == 0).then_some(value)
+        };
+        let processors: Vec<_> = (0..)
+            .map_while(|processor| {
+                let or_none = |register| read(processor, register).unwrap_or(0);
+                read(processor, MIDR).map(|midr| Processor {
+                    midr,
+                    pfr0: or_none(0x4020),
+                    isar2: or_none(0x4032),
+                    mmfr1: or_none(0x4039),
+                })
+            })
+            .collect();
+        match processors.is_empty() {
+            // Nobody says what they are.
+            true => Defences::of(&[Processor::default()]),
+            false => Defences::of(&processors),
+        }
+    })
 }
 
 /// The most virtual processors a partition is given, as on x86-64. A partition's processor count
@@ -546,7 +594,10 @@ impl Vm {
             (WHvArm64RegisterVbarEl1, aarch64::VECTORS),
             (WHvArm64RegisterCpacrEl1, aarch64::CPACR),
             (WHvArm64RegisterCntkctlEl1, aarch64::CNTKCTL),
-            (WHvArm64RegisterSctlrEl1, aarch64::SCTLR),
+            (
+                WHvArm64RegisterSctlrEl1,
+                aarch64::sctlr(defences().keeps_off),
+            ),
         ];
         if shape.sve.is_some() {
             system[5].1 |= CPACR_SVE;
@@ -673,6 +724,8 @@ unsafe impl partition::Hypervisor for Vm {
 
     const BOUND: bool = false;
     const FORGETS_FIRST: bool = true;
+    /// The guest's kernel has all of them forget its own mappings at once (`tlbi`).
+    const FORGETS_FOR_ANOTHER: bool = false;
     /// Seen with this platform on x86-64 processors.
     const LATER_ONES_REMEMBER: bool = true;
     const GRAIN: u64 = 0x1000;
@@ -822,6 +875,11 @@ unsafe impl partition::Hypervisor for Vm {
             },
             Run::Broken(reason) => Ran::Left(Left::Broken { reason }),
         })
+    }
+
+    /// The two kinds of tables have numbers of their own, and to change between them forgets nothing.
+    fn forgets_with_tables(&self, _index: u32) -> bool {
+        false
     }
 
     /// The broadcast `tlbi` of the fixed pages has every processor of the partition forget.

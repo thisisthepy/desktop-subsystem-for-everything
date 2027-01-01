@@ -7,6 +7,8 @@
  * everything around it: each is the fully ordered exchange the kernel asks for.
  */
 
+#include <linux/types.h>
+
 #define arch_xchg(ptr, new)							\
 ({										\
 	__typeof__(*(ptr)) __new = (new);					\
@@ -26,5 +28,23 @@
 #define arch_cmpxchg_local	arch_cmpxchg
 #define arch_cmpxchg64_local	arch_cmpxchg
 #define arch_sync_cmpxchg	arch_cmpxchg
+
+/*
+ * Sixteen bytes at once, at a multiple of sixteen. The compiler would call a library for them. Every
+ * x86-64 processor has the instruction but the first ones, on which no host with compartments runs.
+ */
+static __always_inline u128 arch_cmpxchg128(volatile u128 *ptr, u128 old, u128 new)
+{
+	u64 low = (u64)old, high = (u64)(old >> 64);
+
+	asm volatile("lock cmpxchg16b %[at]"
+		     : [at] "+m" (*ptr), "+a" (low), "+d" (high)
+		     : "b" ((u64)new), "c" ((u64)(new >> 64))
+		     : "memory", "cc");
+	return (u128)high << 64 | low;
+}
+#define arch_cmpxchg128		arch_cmpxchg128
+#define arch_cmpxchg128_local	arch_cmpxchg128
+#define system_has_cmpxchg128()	1
 
 #endif

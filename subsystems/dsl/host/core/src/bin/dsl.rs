@@ -3,14 +3,27 @@
 //! ```text
 //! dsl list                 the installed distributions, and the ones that can be added
 //! dsl install [<id>]       adds a distribution, or the default one
-//! dsl install --from-file <file> [<id>]
-//!                          adds it from its publisher's image, which was downloaded already
+//! dsl install --json [<id>]
+//!                          says how much of the download has come as lines of JSON, and stops when
+//!                          its input ends. What has come is kept for the next try
+//! dsl install --from-file <file> [<id>|<name>]
+//!                          adds it from its publisher's image, which was downloaded already, or a
+//!                          distribution of a `.wsl` file, under that name or the one the file says
 //! dsl install --location <folder> [<id>]
 //!                          keeps it in that folder, a new or an empty one, on any drive
-//! dsl remove <id>          removes a distribution and its disks, the default one too. As for an
-//!                          export and a move, one that runs is shut down for it, and the others go on
-//! dsl export <id> <file>|- [--gzip|--xz]
-//!                          writes all of its files to a tarball, or to this program's output
+//! dsl desktop <id>         the desktops that can be added to a distribution, and those it has. They share
+//!                          its kernel, and each app has a window of its own as before
+//! dsl desktop <id> add [--location <folder>] <name>
+//!                          adds one, and says first whether the programs that are installed are in it. One
+//!                          that they are not in is a system of its own, which `dsl shell -d`, `dsl start`
+//!                          and the other commands know as `<id>+<name>`
+//! dsl desktop <id> remove <name>
+//!                          takes it away. The distribution and its other desktops stay as they are
+//! dsl remove <id>          removes a distribution, its desktops and its disks, the default one too. As for a
+//!                          move, one that runs is shut down for it, and the others go on
+//! dsl export <id> <file>|- [--gzip|--xz] [--stop]
+//!                          writes all of its files to a tarball, or to this program's output. One that
+//!                          runs is shut down for it only once you said so, here or with `--stop`
 //! dsl import [--location <folder>] <name> <file>|-
 //!                          makes a distribution of such a tarball, or of one that WSL exported
 //! dsl move <id> <folder>   takes a distribution to another folder or drive
@@ -21,13 +34,22 @@
 //!                          shuts one down, or the default one, and ends once it is off; the
 //!                          others go on. With `--force` nothing in it is asked to end first
 //! dsl stop --all [--force] shuts every distribution down, and ends once DSL is gone
-//! dsl status [--json]      how DSL and each distribution are: on or off, the default one (`*`),
-//!                          its user, the memory and the disk it takes. It starts nothing
+//! dsl status [<id>] [--json]
+//!                          how DSL and each distribution, or that one, are: on or off, the default
+//!                          one (`*`), its user, the memory and the disk it takes. It starts nothing
 //! dsl set-default <id>     makes that one the default: the one that is opened when none is named
 //! dsl set-default-user <id> <user>
 //!                          whose shells and apps open in that distribution
 //! dsl add-user <id> <user> makes a user in a distribution and asks for their password there
+//! dsl first-user <id>      runs what the distribution's publisher makes its first user with, as the first
+//!                          shell in it does by itself
 //! dsl set-up-user <id>     opens a terminal window that asks for the distribution's default user
+//! dsl set-up-user <id> <user>
+//!                          makes that user the first default one, with the password that is the first
+//!                          line of this program's input; does nothing when there is a default user
+//! dsl open-terminal <id>   opens a terminal window with a shell in that distribution
+//! dsl guided [<id>]        has the settings app not open the first settings of that distribution, or of
+//!                          DSL itself, by itself again
 //! dsl option <id> [<name> [<value>|--reset]]
 //!                          the settings of a distribution, or changes one. They hold from its
 //!                          next start on, and count before those of its `/etc/wsl.conf`
@@ -48,6 +70,9 @@
 //!                          distribution's, unless it is in the host user's home, in a shared
 //!                          folder or on a drive other than the one at `/`; a relative path is
 //!                          always the host's
+//! dsl ssh <id>             what SSH's client runs for the name `<id>.dsl`, which an editor or an IDE that
+//!                          knows SSH opens a distribution by: its SSH server, over this program's input
+//!                          and output. No port is open, and the server ends with the connection
 //! dsl share <id>           the host's folders and drives a distribution sees
 //! dsl share <id> <what> on|off
 //!                          turns one on or off: `drives`, a standard folder (`Documents`), or
@@ -57,6 +82,16 @@
 //! dsl port <id> <port>[/tcp|/udp] on|off [<host port>]
 //!                          opens or closes one at once, and keeps it so; with another number,
 //!                          that is the one it has on the host. A number alone is a port of TCP
+//! dsl mount <disk> [-d <id>] [--partition <number>] [--type <file system>] [--options <options>]
+//!           [--name <name>]
+//!                          has a distribution read and write a disk that this computer may not: a disk
+//!                          of its own by its name (`\\.\PHYSICALDRIVE1`, `/dev/sdb`, `/dev/disk4`), for
+//!                          which it asks for an administrator's consent, or the file of an image (raw,
+//!                          VHD or VHDX). It is at `/media/<name>` there. Nothing else can use it until it
+//!                          is unmounted or the distribution is off. The options are those of `mount -o`
+//! dsl mount <disk> [-d <id>] --bare
+//!                          only has the disk in the distribution's `/dev`, and mounts nothing of it
+//! dsl unmount [<disk>]     takes it away, or every one, once all that was written is on it
 //! dsl features <id> [list] [--all] [--json]
 //!                          the packages of a distribution that comes as it is used: how much of the
 //!                          disk each takes, how much comes back without it, and when it was used
@@ -68,6 +103,12 @@
 //! dsl features <id> after [<days> <days>|never]
 //!                          after how many days without a use goes what was used on one day, and
 //!                          what was used on several. What the user chose never does
+//! dsl cuda-packages [--json]
+//!                          NVIDIA's libraries that were fetched because a program needed them, and how
+//!                          much of the disk each takes
+//! dsl cuda-packages remove <name> <version>|--all
+//!                          has the disk have their room back. The next program that needs one has it
+//!                          fetched again
 //! dsl update               installs the newest DSL. Distributions that run are shut down only once
 //!                          you said so, here or with `--stop`
 //! dsl update --check       only says whether there is a newer one; with `--json`, as JSON
@@ -80,6 +121,7 @@
 //!
 //! `dsl --state <folder> ...` uses another folder than the user's own for DSL's state, for tests.
 
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
 
@@ -87,14 +129,16 @@ use dsl_host_core::commands::{self, ShellWords};
 use dsl_host_core::distros::{self, Processor};
 use dsl_host_core::integration::shares::{Chosen, ALL_DRIVES};
 use dsl_host_core::integration::{self, opener};
-use dsl_host_core::lock::Lock;
 use dsl_host_core::running::Running;
 use dsl_host_core::starting::Service;
+use dsl_host_core::systems::desktop_of;
 use dsl_host_core::{
-    choosing, features, file_commands, install, layout, places, ports, settings, update, versions,
+    choosing, cuda_packages, desktops, disks, features, file_commands, first_user, install, layout,
+    places, ports, settings, update, versions,
 };
 use dsx_api::guest_ports::Port;
 use dsx_files::file_share::FOLDERS;
+use dsx_files::lock::Lock;
 use dsx_process::terminal::NOT_STARTED;
 use dsx_protocol::host_api::types::SetGuestPort;
 
@@ -128,8 +172,10 @@ fn main() -> ExitCode {
         (Some(state), ["stop", "--force"]) => commands::stop(&state, None, true),
         (Some(state), ["stop", id]) => commands::stop(&state, Some(id), false),
         (Some(state), ["stop", id, "--force"]) => commands::stop(&state, Some(id), true),
-        (Some(state), ["status"]) => say(commands::status(&state, false)),
-        (Some(state), ["status", "--json"]) => say(commands::status(&state, true)),
+        (Some(state), ["status"]) => say(commands::status(&state, None, false)),
+        (Some(state), ["status", "--json"]) => say(commands::status(&state, None, true)),
+        (Some(state), ["status", id]) => say(commands::status(&state, Some(id), false)),
+        (Some(state), ["status", id, "--json"]) => say(commands::status(&state, Some(id), true)),
         (Some(state), ["set-default", id]) => choosing::set_default(&state, id),
         (Some(state), ["set-default-user", id, user]) => {
             commands::set_default_user(&state, id, user)
@@ -137,7 +183,14 @@ fn main() -> ExitCode {
         (Some(state), ["add-user", id, user]) => {
             return ended(commands::add_user(&state, id, user));
         }
-        (Some(state), ["set-up-user", id]) => commands::set_up_user(&state, id),
+        (Some(state), ["first-user", id]) => {
+            return ended(first_user::run_publishers(&state, id));
+        }
+        (Some(state), ["set-up-user", id]) => commands::open_terminal(&state, id),
+        (Some(state), ["set-up-user", id, user]) => set_up_user(&state, id, user),
+        (Some(state), ["open-terminal", id]) => commands::open_terminal(&state, id),
+        (Some(state), ["guided"]) => commands::guided(&state, None),
+        (Some(state), ["guided", id]) => commands::guided(&state, Some(id)),
         (Some(state), ["option", id]) => say(commands::options(&state, id)),
         (Some(state), ["option", id, name, "--reset"]) => {
             commands::set_option(&state, id, name, None)
@@ -149,6 +202,7 @@ fn main() -> ExitCode {
             let asked = ShellWords::parse(rest).unwrap_or_default();
             return ended(commands::shell(&state, &asked));
         }
+        (Some(state), ["ssh", id]) => return ended(commands::ssh(&state, id)),
         (Some(state), ["share", id]) => shared(&state, id),
         (Some(state), ["share", id, what, "on"]) => share(&state, id, what, true),
         (Some(state), ["share", id, what, "off"]) => share(&state, id, what, false),
@@ -160,6 +214,11 @@ fn main() -> ExitCode {
         (Some(state), ["features", rest @ ..]) => {
             features::run(&state, rest).unwrap_or_else(|| Err(format!("usage: {}", features::USAGE)))
         }
+        (Some(state), ["desktop", rest @ ..]) => {
+            desktops::run(&state, rest).unwrap_or_else(|| Err(format!("usage: {}", desktops::USAGE)))
+        }
+        (Some(state), ["cuda-packages", rest @ ..]) => cuda_packages::run(&state, rest)
+            .unwrap_or_else(|| Err(format!("usage: {}", cuda_packages::USAGE))),
         (Some(state), ["update", rest @ ..]) => update::run(&state, rest),
         (Some(state), ["--version"]) => versions::print(&state),
         (Some(state), ["settings"]) => open_settings(&state, is_named),
@@ -170,18 +229,25 @@ fn main() -> ExitCode {
         (Some(state), ["settings", "--json", "--watch"]) => {
             settings::watch(&state, std::io::stdin(), &mut std::io::stdout())
         }
+        (Some(state), words @ ["mount" | "unmount" | disks::rights::LEND, ..]) => {
+            disks::commands::run(&state, words)
+                .unwrap_or_else(|| Err(format!("usage: {}", disks::commands::USAGE)))
+        }
         (Some(state), words) => file_commands::run(&state, words).unwrap_or_else(|| {
             Err(format!(
                 "usage: {} | dsl list | dsl remove <id> | \
-             dsl start [<id>] | dsl stop [<id>|--all] [--force] | dsl status [--json] | \
+             dsl start [<id>] | dsl stop [<id>|--all] [--force] | dsl status [<id>] [--json] | \
              dsl shell [-d <id>] [-u <user>] [--cd <folder>] [-- <command>] | \
-             dsl set-default <id> | dsl set-default-user <id> <user> | dsl add-user <id> <user> | \
-             dsl set-up-user <id> | \
+             dsl set-default <id> | dsl set-default-user <id> <user> | dsl add-user <id> <user> | dsl first-user <id> | \
+             dsl set-up-user <id> [<user>] | dsl open-terminal <id> | \
              dsl option <id> [<name> [<value>|--reset]] | \
-             dsl share <id> [<folder>|drives on|off] | dsl port <id> [<port>[/udp] on|off [<host port>]] | \
-             dsl update [--check [--json] | --stop] | dsl --version | dsl settings | {}",
+             dsl ssh <id> | dsl share <id> [<folder>|drives on|off] | dsl port <id> [<port>[/udp] on|off [<host port>]] | \
+             dsl update [--check [--json] | --stop] | dsl --version | dsl settings | {} | {} | {} | {}",
                 file_commands::USAGE,
-                features::USAGE
+                cuda_packages::USAGE,
+                desktops::USAGE,
+                features::USAGE,
+                disks::commands::USAGE
             ))
         }),
     };
@@ -192,6 +258,17 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Sets up the first default user with the password on this program's input, which no other program can see
+/// as it could the words this one was started with.
+fn set_up_user(state: &Path, id: &str, user: &str) -> Result<(), String> {
+    let id = choosing::named(state, Some(id))?;
+    let mut password = String::new();
+    let read = std::io::stdin().lock().read_line(&mut password);
+    read.map_err(|why| format!("the password: {why}"))?;
+    let password = password.trim_end_matches(['\r', '\n']);
+    first_user::set_up_with(state, &id, user, password)
 }
 
 /// Opens DSX's settings app, which asks this program for everything it shows.
@@ -220,15 +297,12 @@ fn list(state: &Path) -> Result<(), String> {
         } else {
             " "
         };
-        let note = if offered.recommended {
-            " (recommended)"
-        } else {
-            ""
-        };
-        println!("{mark} {:<16} {}{note}", offered.id, offered.name);
+        println!("{mark} {:<16} {}", offered.id, offered.name);
     }
     for id in installed.ids() {
-        if !distros::OFFERED.iter().any(|offered| offered.id == id) {
+        if desktop_of(id).is_some() {
+            println!("* {id:<16} {}", distros::display_name(id));
+        } else if !distros::OFFERED.iter().any(|offered| offered.id == id) {
             println!("* {id:<16} yours");
         }
     }
@@ -371,8 +445,8 @@ mod tests {
     use std::sync::mpsc;
 
     use dsl_host_core::layout;
-    use dsl_host_core::lock::Lock;
     use dsl_host_core::running::Running;
+    use dsx_files::lock::Lock;
 
     use super::{port_words, stop, Port};
 

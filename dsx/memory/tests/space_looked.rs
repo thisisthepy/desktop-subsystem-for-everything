@@ -26,6 +26,19 @@ fn reserve(len: u64) -> u64 {
     at as u64
 }
 
+/// Where a guest is: [`GUEST`] bytes of addresses that take no memory. Addresses are looked after up to the next
+/// multiple of 32 MiB at a time, for which the process is asked each time. A guest over such a place would be asked
+/// for in two parts, wherever the host happened to put it, so none is.
+fn guest_place() -> u64 {
+    const LOOKED: u64 = 32 << 20;
+    let at = reserve(2 * GUEST);
+    let next = at.next_multiple_of(LOOKED);
+    match next < at + GUEST {
+        true => next,
+        false => at,
+    }
+}
+
 /// The calls of the process, counted.
 struct Counted {
     inner: local::Local,
@@ -131,7 +144,7 @@ fn guest_with(looked: bool, away: bool) -> Guest {
     // SAFETY: the descriptor was made above and nothing else uses it.
     let file = Arc::new(unsafe { PoolFile::open(copy as usize, POOL) });
     let room = Room::new(reserve(Room::len_for(POOL)), POOL);
-    let at = reserve(GUEST);
+    let at = guest_place();
     let (count, bare) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU64::new(0)));
     let emptied = Arc::new(AtomicU64::new(0));
     let read_soon = Arc::new(AtomicU64::new(0));

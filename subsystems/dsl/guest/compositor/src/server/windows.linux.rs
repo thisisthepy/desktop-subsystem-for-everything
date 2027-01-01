@@ -2,8 +2,8 @@
 //! and what the host's user did to it. The host moves, sizes and stacks windows; nothing of
 //! that is decided here.
 
-use dsl_windows_protocol::types::envelope::Body;
-use dsl_windows_protocol::types::{
+use dsx_guest_windows::types::envelope::Body;
+use dsx_guest_windows::types::{
     window_call::Call, AppDescribed, Edge, MenuPlace, Popup, WindowCall, WindowConfigure,
     WindowUpdated,
 };
@@ -37,9 +37,12 @@ use smithay::wayland::xdg_activation::{
 use smithay::wayland::xdg_toplevel_icon::{ToplevelIconCachedState, XdgToplevelIconHandler};
 use smithay::xwayland::X11Surface;
 
+use dsx_base::process_states::Said;
+
 use super::frames::Frames;
 use super::State;
 use crate::frame::units;
+use crate::maximize::Button;
 
 /// What an app calls its window.
 #[derive(Debug, Clone, PartialEq)]
@@ -53,6 +56,8 @@ pub struct Window {
     pub role: Role,
     /// The renderer's display its frames go to, which the host gives; 0 until then.
     pub display: u32,
+    /// The renderer's own number for that; 0 where it has none.
+    pub renderer_display: u32,
     /// The host's pixels for one of the window's units.
     pub scale: f64,
     /// The size the host's window has, when the host decides it.
@@ -84,6 +89,7 @@ impl Window {
         Window {
             role,
             display: 0,
+            renderer_display: 0,
             scale,
             asked: None,
             place: (0, 0),
@@ -140,6 +146,16 @@ pub fn scale_of(scale_120: u32) -> f64 {
     f64::from(scale_120.clamp(60, 1200)) / 120.0
 }
 
+/// What a window always is. The host's window has the frame's edges, its round corners and its shadow,
+/// so an app that draws its own title bar is to fill its window to the corners and to draw no shadow
+/// around it: what an app leaves clear at a corner is black on the host.
+const FRAMED: [TopState; 4] = [
+    TopState::TiledLeft,
+    TopState::TiledRight,
+    TopState::TiledTop,
+    TopState::TiledBottom,
+];
+
 /// A side or a corner as an app's menu names it (xdg_positioner's numbers).
 fn side(positioner: u32) -> Edge {
     match positioner {
@@ -153,6 +169,15 @@ fn side(positioner: u32) -> Edge {
         8 => Edge::BottomRight,
         _ => Edge::Unspecified,
     }
+}
+
+/// The app ID of a window's app; empty when it says none.
+fn app_of(toplevel: &ToplevelSurface) -> String {
+    with_states(toplevel.wl_surface(), |states| {
+        let data = states.data_map.get::<XdgToplevelSurfaceData>()?;
+        data.lock().ok()?.app_id.clone()
+    })
+    .unwrap_or_default()
 }
 
 fn pixels(units: i32, scale: f64) -> u32 {
@@ -211,6 +236,38 @@ impl State {
         }
         window.frames.end(self.pictures.as_mut(), window.display);
         self.input_window_gone(id);
+        self.tell_away();
+    }
+
+    /// The process of the app that a window is of, 0 when it is not known.
+    fn process_of(&self, role: &Role) -> u32 {
+        let toplevel = match role {
+            Role::Toplevel(toplevel) => toplevel,
+            Role::Popup(_) => return 0,
+            Role::X11(x11) => return x11.pid().unwrap_or(0),
+        };
+        let client = toplevel.wl_surface().client();
+        let program = client.and_then(|one| one.get_credentials(&self.display).ok());
+        program.map_or(0, |one| one.pid as u32)
+    }
+
+    /// Tells the kernel of the apps that the user sees no window of any more, or one again.
+    pub(super) fn tell_away(&mut self) {
+        let Some(states) = super::devices::states() else {
+            return;
+        };
+        let windows: Vec<(u32, bool)> = (self.windows.values())
+            .filter(|window| !window.is_popup())
+            .map(|window| (self.process_of(&window.role), window.suspended))
+            .collect();
+        for (process, away) in self.away.now(windows) {
+            let said = if away { Said::Away } else { Said::Shown };
+            if let Err(why) = states.say(said, process) {
+                eprintln!(
+                    "dsl-compositor: the kernel does not take that {process} is {said:?}: {why}"
+                );
+            }
+        }
     }
 
     /// The part of a window's surface that is the window, in its units: without the shadow an
@@ -219,7 +276,12 @@ impl State {
         let window = self.windows.get(&id)?;
         let surface = window.surface()?;
         let drawn = bbox_from_surface_tree(&surface, (0, 0));
-        if drawn.is_empty() {
+        // An app of X11 that draws with the GPU alone gives the X server nothing to show.
+        let is_over = matches!(&window.role, Role::X11(window) if {
+            let mut overs = self.overs.of(window.window_id());
+            overs.any(|(over, _)| !bbox_from_surface_tree(over, (0, 0)).is_empty())
+        });
+        if drawn.is_empty() && !is_over {
             return None;
         }
         if let Role::X11(window) = &window.role {
@@ -236,6 +298,27 @@ impl State {
         said.and_then(|said| said.intersection(drawn))
             .or(Some(drawn))
             .filter(|geometry| !geometry.is_empty())
+    }
+
+    /// The part of a window's surface that the host shows, in its units. A popup has no frame of
+    /// the host's, so the shadow its app draws around it is all it has: everything it drew is
+    /// shown, while only the popup itself ([`State::geometry`]) says where it is.
+    pub fn picture(&self, id: i32) -> Option<Rectangle<i32, Logical>> {
+        let window = self.windows.get(&id)?;
+        let Role::Popup(popup) = &window.role else {
+            return self.geometry(id);
+        };
+        let drawn = bbox_from_surface_tree(popup.wl_surface(), (0, 0));
+        Some(drawn).filter(|drawn| !drawn.is_empty())
+    }
+
+    /// Where the corner of what the host shows of a window is from the window's own, in its
+    /// units: up and to the left by the shadow a popup draws there.
+    pub fn around(&self, id: i32) -> Point<i32, Logical> {
+        match (self.picture(id), self.geometry(id)) {
+            (Some(picture), Some(own)) => picture.loc - own.loc,
+            _ => Point::default(),
+        }
     }
 
     /// The monitor a window is on.
@@ -299,7 +382,8 @@ impl State {
 
     /// Something was committed on the window's surfaces.
     pub fn committed(&mut self, root: &WlSurface) {
-        let Some(id) = self.window_of(root) else {
+        let window = self.window_of(root).or_else(|| self.window_below(root));
+        let Some(id) = window else {
             return;
         };
         let Some(window) = self.windows.get_mut(&id) else {
@@ -346,6 +430,7 @@ impl State {
                     {
                         toplevel.reset_initial_configure_sent();
                     }
+                    self.tell_away();
                 }
             }
             return;
@@ -355,13 +440,13 @@ impl State {
     }
 
     /// The window as the host is told of it.
-    fn described(&self, id: i32) -> Option<WindowUpdated> {
+    pub(super) fn described(&self, id: i32) -> Option<WindowUpdated> {
         let window = self.windows.get(&id)?;
-        let geometry = self.geometry(id)?;
+        let picture = self.picture(id)?;
         let scale = window.scale;
         let (width, height) = window.frames.size.unwrap_or((
-            pixels(geometry.size.w, scale).max(1),
-            pixels(geometry.size.h, scale).max(1),
+            pixels(picture.size.w, scale).max(1),
+            pixels(picture.size.h, scale).max(1),
         ));
         let (left, top) = window.place;
         let mut told = WindowUpdated {
@@ -393,14 +478,12 @@ impl State {
                     (now.min_size, now.max_size)
                 });
                 limits(least, most);
-                let client = toplevel.wl_surface().client();
-                let program = client.and_then(|one| one.get_credentials(&self.display).ok());
-                told.process_id = program.map_or(0, |one| one.pid as u32);
+                about.package_name = app_of(toplevel);
+                told.process_id = self.process_of(&window.role);
                 with_states(toplevel.wl_surface(), |states| {
                     if let Some(data) = states.data_map.get::<XdgToplevelSurfaceData>() {
                         if let Ok(data) = data.lock() {
                             about.label = data.title.clone().unwrap_or_default();
-                            about.package_name = data.app_id.clone().unwrap_or_default();
                         }
                     }
                 });
@@ -409,9 +492,13 @@ impl State {
                 let (place, wanted) =
                     popup.with_pending_state(|state| (state.geometry, state.positioner));
                 let host = |units: i32| (f64::from(units) * scale).round() as i32;
+                // From corner to corner of what the host shows of the two: the parent may be a
+                // popup with a shadow as well.
+                let around = self.around(id);
+                let from = place.loc + around - self.around(window.parent);
                 let mut popup = Popup {
-                    left: host(place.loc.x),
-                    top: host(place.loc.y),
+                    left: host(from.x),
+                    top: host(from.y),
                     touchable: true,
                     ..Default::default()
                 };
@@ -432,6 +519,14 @@ impl State {
                     popup.offset_x = host(wanted.offset.x);
                     popup.offset_y = host(wanted.offset.y);
                     popup.adjust = wanted.constraint_adjustment.bits();
+                    // It places the popup itself, and the shadow lies where it falls.
+                    let own = self.geometry(id)?.size;
+                    popup.body = Some(rect(
+                        host(-around.x),
+                        host(-around.y),
+                        host(own.w - around.x),
+                        host(own.h - around.y),
+                    ));
                 }
                 told.popup = Some(popup.into());
             }
@@ -440,7 +535,7 @@ impl State {
                     x11.min_size().unwrap_or_default(),
                     x11.max_size().unwrap_or_default(),
                 );
-                told.process_id = x11.pid().unwrap_or(0);
+                told.process_id = self.process_of(&window.role);
                 about.label = x11.title();
                 about.package_name = x11.class();
                 if window.is_popup() {
@@ -459,7 +554,41 @@ impl State {
                 }
             }
         }
+        if let Some(button) = (told.window.as_ref())
+            .filter(|about| window.draws_frame && !window.is_popup() && !about.non_resizeable)
+            .and_then(|about| self.maximize.of(&about.package_name))
+        {
+            let [left, top, right, bottom] = button
+                .area(f64::from(width) / scale)
+                .map(|side| (side * scale).round() as i32);
+            told.maximize_button = Some(rect(left, top, right, bottom));
+        }
         Some(told)
+    }
+
+    /// The app asks to maximize its window, or to restore it: when the user just clicked in its
+    /// title bar, that was its button.
+    pub fn learn_maximize(&mut self, id: i32) {
+        let Some(window) = self.windows.get(&id).filter(|window| window.draws_frame) else {
+            return;
+        };
+        let app = match &window.role {
+            Role::Toplevel(toplevel) => app_of(toplevel),
+            Role::X11(x11) => x11.class(),
+            Role::Popup(_) => return,
+        };
+        let units = |pixels: f64| pixels / window.scale;
+        let button = self
+            .clicked(id)
+            .zip(window.frames.size)
+            .and_then(|((x, y), (width, _))| {
+                Button::clicked(units(f64::from(width)), (units(x), units(y)))
+            });
+        if button.is_some_and(|button| self.maximize.learn(&app, button)) {
+            for id in self.windows.keys().copied().collect::<Vec<_>>() {
+                self.announce(id);
+            }
+        }
     }
 
     /// Tells the host of the window when something about it is new.
@@ -522,13 +651,21 @@ impl State {
         let first = window.display != now.display_id;
         if first && window.display != 0 {
             let display = window.display;
-            std::mem::take(&mut window.frames).end(self.pictures.as_mut(), display);
+            let mut before = std::mem::take(&mut window.frames);
+            // The app still waits for them, and draws nothing until they come.
+            window.frames.callbacks = std::mem::take(&mut before.callbacks);
+            before.end(self.pictures.as_mut(), display);
         }
         let shown_again = window.suspended && !now.suspended;
+        let hidden_or_not = window.suspended != now.suspended;
         let activated = !window.activated && now.activated;
         let deactivated = window.activated && !now.activated;
         let moved = window.place != (now.left, now.top);
         window.display = now.display_id;
+        if let Some(pictures) = self.pictures.as_mut() {
+            (pictures.screen).numbered(now.display_id, now.renderer_display);
+        }
+        window.renderer_display = now.renderer_display;
         if !now.keeps_size {
             window.asked = (now.width > 0 && now.height > 0).then_some((now.width, now.height));
         }
@@ -556,12 +693,6 @@ impl State {
                         (TopState::Activated, now.activated),
                         (TopState::Resizing, now.resizing),
                         (TopState::Suspended, now.suspended),
-                        // The host's window has the frame's edges and its shadow, so an app
-                        // that draws its own title bar draws no shadow around it.
-                        (TopState::TiledLeft, true),
-                        (TopState::TiledRight, true),
-                        (TopState::TiledTop, true),
-                        (TopState::TiledBottom, true),
                     ] {
                         if on {
                             state.states.set(state_of);
@@ -617,6 +748,9 @@ impl State {
                     }
                 }
             }
+        }
+        if hidden_or_not {
+            self.tell_away();
         }
         if rescaled || moved {
             self.enter_output(id);
@@ -781,6 +915,12 @@ impl XdgShellHandler for State {
     }
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
+        // Before its first frame, which stays for as long as the app draws no other.
+        surface.with_pending_state(|state| {
+            for side in FRAMED {
+                state.states.set(side);
+            }
+        });
         let window = Window::new(Role::Toplevel(surface), self.main_scale());
         self.add_window(window);
     }
@@ -854,10 +994,16 @@ impl XdgShellHandler for State {
     }
 
     fn maximize_request(&mut self, surface: ToplevelSurface) {
+        if let Some(id) = self.id_of(&Role::Toplevel(surface.clone())) {
+            self.learn_maximize(id);
+        }
         self.state_request(surface, Call::Maximize(true), |window| window.maximized);
     }
 
     fn unmaximize_request(&mut self, surface: ToplevelSurface) {
+        if let Some(id) = self.id_of(&Role::Toplevel(surface.clone())) {
+            self.learn_maximize(id);
+        }
         self.state_request(surface, Call::Maximize(false), |window| !window.maximized);
     }
 

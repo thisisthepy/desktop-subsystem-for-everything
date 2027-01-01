@@ -1,159 +1,50 @@
+using System.ComponentModel;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Input;
+using System.Windows.Threading;
 using Dsx.Settings.Core;
+using Dsx.Settings.Pages;
 
 namespace Dsx.Settings;
 
-/// <summary>The page of one system.</summary>
+/// <summary>The settings of one system. It is made anew for each that is opened, so that nothing of the one
+/// before stays, on screen or in memory.</summary>
 public partial class InstanceView : UserControl
 {
-    public InstanceView() => InitializeComponent();
+    private readonly InstanceRow _instance;
 
-    private static T? RowOf<T>(object sender) where T : class => (sender as FrameworkElement)?.DataContext as T;
-
-    private async void OnMadeDefault(object sender, RoutedEventArgs e)
+    public InstanceView(InstanceRow instance)
     {
-        if (RowOf<InstanceRow>(sender) is { } instance)
+        _instance = instance;
+        DataContext = instance;
+        InitializeComponent();
+        ShowItems();
+        Navigation.Navigated += (_, _) =>
         {
-            await instance.MakeDefaultAsync();
-        }
+            if (Window.GetWindow(this) is { } window)
+            {
+                WorkingSetTrim.PageLeft(window);
+            }
+        };
+        Loaded += (_, _) =>
+        {
+            _instance.PropertyChanged += OnChanged;
+            Navigation.Navigate(typeof(GeneralPage));
+            PaneKeys.Attach(Navigation);
+            // The entry that had the focus is gone from the screen.
+            Dispatcher.BeginInvoke(() => BackButton.Focus(), DispatcherPriority.Input);
+        };
+        Unloaded += (_, _) => _instance.PropertyChanged -= OnChanged;
     }
 
-    private async void OnOptionSwitched(object sender, RoutedEventArgs e)
+    private void OnChanged(object? sender, PropertyChangedEventArgs e) => ShowItems();
+
+    /// <summary>A page that has nothing for this system is not offered.</summary>
+    private void ShowItems()
     {
-        if (RowOf<OptionRow>(sender) is { } option)
-        {
-            await option.SetOnAsync(((SettingSwitch)sender).IsChecked == true);
-        }
+        DesktopsItem.Visibility = _instance.HasDesktops ? Visibility.Visible : Visibility.Collapsed;
+        FeaturesItem.Visibility = _instance.HasFeaturesPage ? Visibility.Visible : Visibility.Collapsed;
     }
 
-    private async void OnUserSetUp(object sender, RoutedEventArgs e)
-    {
-        if (RowOf<OptionRow>(sender) is { } option)
-        {
-            await option.SetUpUserAsync();
-        }
-    }
-
-    private async void OnOptionLeft(object sender, KeyboardFocusChangedEventArgs e)
-    {
-        if (RowOf<OptionRow>(sender) is { } option)
-        {
-            await option.SetTextAsync(((TextBox)sender).Text);
-        }
-    }
-
-    private async void OnOptionKey(object sender, KeyEventArgs e)
-    {
-        if (RowOf<OptionRow>(sender) is not { } option)
-        {
-            return;
-        }
-        if (e.Key == Key.Enter)
-        {
-            e.Handled = true;
-            await option.SetTextAsync(((TextBox)sender).Text);
-        }
-        else if (e.Key == Key.Escape)
-        {
-            // What was typed is given up.
-            e.Handled = true;
-            ((TextBox)sender).Text = option.Text;
-        }
-    }
-
-    private async void OnPortSwitched(object sender, RoutedEventArgs e)
-    {
-        if (RowOf<PortRow>(sender) is { } port)
-        {
-            await port.SetOpenAsync(((SettingSwitch)sender).IsChecked == true);
-        }
-    }
-
-    private async void OnHostPortLeft(object sender, KeyboardFocusChangedEventArgs e)
-    {
-        if (RowOf<PortRow>(sender) is { } port)
-        {
-            await port.SetHostPortAsync(((TextBox)sender).Text);
-        }
-    }
-
-    private async void OnHostPortKey(object sender, KeyEventArgs e)
-    {
-        if (RowOf<PortRow>(sender) is not { } port)
-        {
-            return;
-        }
-        if (e.Key == Key.Enter)
-        {
-            e.Handled = true;
-            await port.SetHostPortAsync(((TextBox)sender).Text);
-        }
-        else if (e.Key == Key.Escape)
-        {
-            // What was typed is given up.
-            e.Handled = true;
-            ((TextBox)sender).Text = port.HostPort;
-        }
-    }
-
-    private async void OnShareSwitched(object sender, RoutedEventArgs e)
-    {
-        if (RowOf<ShareRow>(sender) is { } share)
-        {
-            await share.SetAsync(((SettingSwitch)sender).IsChecked == true);
-        }
-    }
-
-    private async void OnFolderRemoved(object sender, RoutedEventArgs e)
-    {
-        if (RowOf<FolderRow>(sender) is { } folder)
-        {
-            await folder.RemoveAsync();
-        }
-    }
-
-    private async void OnFeatureAdded(object sender, RoutedEventArgs e)
-    {
-        if (RowOf<FeatureRow>(sender) is { } feature)
-        {
-            await feature.AddAsync();
-        }
-    }
-
-    private async void OnFeatureRemoved(object sender, RoutedEventArgs e)
-    {
-        if (RowOf<FeatureRow>(sender) is { } feature)
-        {
-            await feature.RemoveAsync();
-        }
-    }
-
-    private async void OnOfflineSwitched(object sender, RoutedEventArgs e)
-    {
-        if (RowOf<FeatureList>(sender) is { } features)
-        {
-            await features.SetOfflineAsync(((SettingSwitch)sender).IsChecked == true);
-        }
-    }
-
-    private async void OnUnchosenRemoved(object sender, RoutedEventArgs e)
-    {
-        if (RowOf<FeatureList>(sender) is { } features)
-        {
-            await features.RemoveUnchosenAsync();
-        }
-    }
-
-    private void OnMoreFeatures(object sender, RoutedEventArgs e) => RowOf<FeatureList>(sender)?.ShowMore();
-
-    private async void OnFolderAdded(object sender, RoutedEventArgs e)
-    {
-        if (DataContext is InstanceRow instance && Window.GetWindow(this) is { } window
-            && FolderPicker.Pick(window) is { } folder)
-        {
-            await instance.AddFolderAsync(folder);
-        }
-    }
+    private void OnBack(object sender, RoutedEventArgs e) => App.Model.Back();
 }

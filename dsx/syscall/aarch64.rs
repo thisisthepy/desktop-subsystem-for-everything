@@ -482,13 +482,36 @@ pub const SCTLR_KEYS: u64 = (1 << 31) | (1 << 30) | (1 << 27) | (1 << 13);
 /// [`SCTLR`] with the keys of pointer authentication on that `enabled` names, a bit each in the
 /// order APIA, APIB, APDA and APDB, as a Linux kernel's PR_PAC_APIAKEY to PR_PAC_APDBKEY: EnIA,
 /// EnIB, EnDA and EnDB. Other bits of `enabled` are ignored.
-pub fn sctlr_keys(enabled: u64) -> u64 {
+///
+/// `keeps_off` as [`sctlr`] has it.
+pub fn sctlr_keys(enabled: u64, keeps_off: bool) -> u64 {
     const ENABLES: [u64; 4] = [1 << 31, 1 << 30, 1 << 27, 1 << 13];
     ENABLES
         .iter()
         .enumerate()
         .filter(|&(key, _)| enabled & (1 << key) != 0)
-        .fold(SCTLR, |sctlr, (_, &enable)| sctlr | enable)
+        .fold(sctlr(keeps_off), |sctlr, (_, &enable)| sctlr | enable)
+}
+
+/// The bit of SCTLR_EL1 without which each exception that comes to EL1 turns [`PSTATE_PAN`] on (SPAN).
+const SPAN: u64 = 1 << 23;
+/// The bit of the state that keeps EL1 off the memory that EL0 may use, but for the instructions that have
+/// EL0's rights there (PAN).
+const PSTATE_PAN: u64 = 1 << 22;
+
+/// [`SCTLR`], with EL1 kept off a program's memory from its first instruction on where the processor can do
+/// that (`keeps_off`).
+pub const fn sctlr(keeps_off: bool) -> u64 {
+    if keeps_off {
+        SCTLR & !SPAN
+    } else {
+        SCTLR
+    }
+}
+
+/// The state in which an exception begins at EL1 on a processor whose SCTLR_EL1 is `sctlr`.
+pub fn el1_state(sctlr: u64) -> u64 {
+    EL1_MASKED | if sctlr & SPAN == 0 { PSTATE_PAN } else { 0 }
 }
 /// The single step's bit of the state: one instruction runs, then a step exception.
 pub const PSTATE_SS: u64 = 1 << 21;
@@ -825,14 +848,15 @@ mod tests {
 
     #[test]
     fn fr48_the_keys_a_kernel_enables_turn_on_their_own_sctlr_bits() {
-        assert_eq!(sctlr_keys(0), SCTLR);
-        assert_eq!(sctlr_keys(0b1111), SCTLR | SCTLR_KEYS);
-        assert_eq!(sctlr_keys(0b0001), SCTLR | (1 << 31));
-        assert_eq!(sctlr_keys(0b0010), SCTLR | (1 << 30));
-        assert_eq!(sctlr_keys(0b0100), SCTLR | (1 << 27));
-        assert_eq!(sctlr_keys(0b1000), SCTLR | (1 << 13));
+        assert_eq!(sctlr_keys(0, false), SCTLR);
+        assert_eq!(sctlr_keys(0b0001, true), SCTLR & !SPAN | (1 << 31));
+        assert_eq!(sctlr_keys(0b1111, false), SCTLR | SCTLR_KEYS);
+        assert_eq!(sctlr_keys(0b0001, false), SCTLR | (1 << 31));
+        assert_eq!(sctlr_keys(0b0010, false), SCTLR | (1 << 30));
+        assert_eq!(sctlr_keys(0b0100, false), SCTLR | (1 << 27));
+        assert_eq!(sctlr_keys(0b1000, false), SCTLR | (1 << 13));
         // The generic key has no bit of its own: it is always on where the processor has it.
-        assert_eq!(sctlr_keys(0b1_0000), SCTLR);
+        assert_eq!(sctlr_keys(0b1_0000, false), SCTLR);
     }
 
     #[test]

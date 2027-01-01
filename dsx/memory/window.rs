@@ -238,8 +238,8 @@ impl Window {
     }
 
     /// Gives the host back the memory of the `len` bytes from `at` of the window's own memory, which
-    /// are committed. What was in them is lost: they read as zeros then, or as they were, and take
-    /// memory again once they are written. Where the host counts what it promised, it still does:
+    /// are committed. What was in them is lost: what is read there then is undefined, zeros or anything
+    /// that was ever in them, and they take memory again once they are written. Where the host counts what it promised, it still does:
     /// taking that back would have a thread that reads them at that moment fail.
     pub fn discard(&self, at: u64, len: u64) -> Result<()> {
         self.check_own(at, len)?;
@@ -259,6 +259,25 @@ impl Window {
         let from = pool.window_at();
         gone.iter_mut().for_each(|(place, _)| *place += from);
         Ok(gone)
+    }
+
+    /// Names the pieces that the `len` bytes from `at` are in, as [`Window::give_back`] does, and gives them other
+    /// numbers. Nothing of what is in them changes, and this process goes on with them.
+    #[cfg(windows)]
+    pub fn apart(&self, pool: &Pool, at: u64, len: u64) -> Result<Vec<(u64, u64)>> {
+        self.check_own(at, len)?;
+        let mut gone = self.host.apart(at, len);
+        let from = pool.window_at();
+        gone.iter_mut().for_each(|(place, _)| *place += from);
+        Ok(gone)
+    }
+
+    /// Gives the host back the memory of the `len` bytes from `at`, as [`Window::give_back`] does, and tells nobody.
+    /// It takes no lock and allocates nothing: the kernel calls it under a lock of its own.
+    #[cfg(windows)]
+    pub fn empty(&self, at: u64, len: u64) -> Result<()> {
+        self.check_own(at, len)?;
+        self.host.empty(at, len)
     }
 
     /// Makes the `len` bytes of addresses from `at` show nothing again. Addresses that showed

@@ -13,6 +13,9 @@ path = "lib.rs"
 [features]
 # Says how often the kernel asks for what a boot is measured by. For builds made to be tested.
 counts = []
+# Windows: keeps for each processor where the kernel's code called the host from, for the report of one that stands
+# still. A build with debug assertions does so too.
+callers = []
 
 [dependencies]
 # The connections the host's programs in this process take from the guest, and the memory both
@@ -49,6 +52,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Pipes",
+    # Which pages are in memory, for a build that counts.
+    "Win32_System_ProcessStatus",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",

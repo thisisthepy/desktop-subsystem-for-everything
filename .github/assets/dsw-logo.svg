@@ -1,24 +1,65 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
-  <!-- The DSW (Windmill) symbol: a window with windmill sails. Draft, drawn in the style of the DSA symbol: one app window with a title bar. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none">
+  <!-- The DSW symbol, drawn for Windows from 32 px up -->
   <defs>
-    <linearGradient id="body" gradientUnits="userSpaceOnUse" x1="8" y1="12" x2="56" y2="60">
-      <stop offset="0" stop-color="#1f62b8"/><stop offset="1" stop-color="#071f4a"/>
-    </linearGradient>
-    <linearGradient id="bar" gradientUnits="userSpaceOnUse" x1="10" y1="2" x2="54" y2="28">
-      <stop offset="0" stop-color="#bfe1ff"/><stop offset=".5" stop-color="#69b4ff"/><stop offset="1" stop-color="#2f86f0"/>
-    </linearGradient>
+  <linearGradient id="w5b" gradientUnits="userSpaceOnUse" x1="8" y1="12" x2="56" y2="60"><stop offset="0" stop-color="#2369c2"/><stop offset="1" stop-color="#0a2757"/></linearGradient>
+  <linearGradient id="w5t" gradientUnits="userSpaceOnUse" x1="10" y1="2" x2="54" y2="28"><stop offset="0" stop-color="#bfe1ff"/><stop offset="0.5" stop-color="#69b4ff"/><stop offset="1" stop-color="#2f86f0"/></linearGradient>
+  <linearGradient id="w5o" gradientUnits="userSpaceOnUse" x1="14" y1="24" x2="46" y2="58"><stop offset="0" stop-color="#f7fbff"/><stop offset="1" stop-color="#bcdcff"/></linearGradient>
+  <linearGradient id="w5m" gradientUnits="userSpaceOnUse" x1="10" y1="24" x2="50" y2="58"><stop offset="0" stop-color="#7cc0ff"/><stop offset="1" stop-color="#3b90f2"/></linearGradient>
+  <clipPath id="w5c">
+  <path d="M4 22.5H60V49A9 9 0 0 1 51 58H13A9 9 0 0 1 4 49z"/></clipPath>
+  <filter id="w5s" filterUnits="userSpaceOnUse" x="-8" y="-8" width="80" height="80"><feDropShadow dx="0" dy=".15" stdDeviation=".25" flood-color="#03122e" flood-opacity=".14"/><feDropShadow dx="0" dy=".450" stdDeviation=".500" flood-color="#03122e" flood-opacity=".17"/></filter>
   </defs>
-  <g>
-    <path d="M13 12h38a9 9 0 0 1 9 9v28a9 9 0 0 1-9 9H13a9 9 0 0 1-9-9V21a9 9 0 0 1 9-9z" fill="url(#body)"/>
-    <path d="M13 12h38a9 9 0 0 1 9 9v4H4v-4a9 9 0 0 1 9-9z" fill="url(#bar)"/>
-    <circle cx="40" cy="18.5" r="2.3" fill="#0b3570"/>
-    <circle cx="48" cy="18.5" r="2.3" fill="#0b3570"/>
-    <g transform="translate(32 41)" fill="#bfe1ff">
-      <path d="M0 0L2.5-12.5a3 3 0 0 0-5 0z" transform="rotate(20)"/>
-      <path d="M0 0L2.5-12.5a3 3 0 0 0-5 0z" transform="rotate(110)"/>
-      <path d="M0 0L2.5-12.5a3 3 0 0 0-5 0z" transform="rotate(200)"/>
-      <path d="M0 0L2.5-12.5a3 3 0 0 0-5 0z" transform="rotate(290)"/>
-      <circle r="2.6" fill="#0b3570"/>
-    </g>
+  <g clip-path="url(#w5c)">
+  <path d="M0 20H64V64H0z" fill="url(#w5b)"/>
+  <g transform="translate(32 40.500)">
+  <path d="M-31 12C-18 8-5 9 6 11S22 12 31 9V19H-31z" fill="#1f63bf"/>
   </g>
-</svg>
+  <g filter="url(#w5s)">
+  <g transform="translate(32 40.500)">
+  <g transform="translate(-15.5 -0.8) scale(0.72)">
+  <path d="M-4.400 0H4.400L7 15H-7z" fill="#62b0ff"/>
+  <path d="M1.600 0H4.400L7 15H2.600z" fill="#3b8cf0"/>
+  <path d="M-5.200 .8C-5-3.500-2.800-5.600 0-5.600S5-3.500 5.200 .8z" fill="#1f63bf"/>
+  <g transform="rotate(22)">
+  <g transform="rotate(0)">
+  <path d="M-.65 0H.65V-13H-.65z" fill="#f7fbff"/>
+  <path d="M-0.65 -3.4L2.64 -3.4L2.64 -13L-0.65 -13z" fill="#f7fbff"/>
+  <path d="M2.464 -3.4L3.9 -3.4A0.5 0.5 0 0 0 4.4 -3.9L4.4 -12.5A0.5 0.5 0 0 0 3.9 -13L2.464 -13z" fill="#b9dcff"/>
+  </g>
+  <g transform="rotate(90)">
+  <path d="M-.65 0H.65V-13H-.65z" fill="#f7fbff"/>
+  <path d="M-0.65 -3.4L2.64 -3.4L2.64 -13L-0.65 -13z" fill="#f7fbff"/>
+  <path d="M2.464 -3.4L3.9 -3.4A0.5 0.5 0 0 0 4.4 -3.9L4.4 -12.5A0.5 0.5 0 0 0 3.9 -13L2.464 -13z" fill="#b9dcff"/>
+  </g>
+  <g transform="rotate(180)">
+  <path d="M-.65 0H.65V-13H-.65z" fill="#f7fbff"/>
+  <path d="M-0.65 -3.4L2.64 -3.4L2.64 -13L-0.65 -13z" fill="#f7fbff"/>
+  <path d="M2.464 -3.4L3.9 -3.4A0.5 0.5 0 0 0 4.4 -3.9L4.4 -12.5A0.5 0.5 0 0 0 3.9 -13L2.464 -13z" fill="#b9dcff"/>
+  </g>
+  <g transform="rotate(270)">
+  <path d="M-.65 0H.65V-13H-.65z" fill="#f7fbff"/>
+  <path d="M-0.65 -3.4L2.64 -3.4L2.64 -13L-0.65 -13z" fill="#f7fbff"/>
+  <path d="M2.464 -3.4L3.9 -3.4A0.5 0.5 0 0 0 4.4 -3.9L4.4 -12.5A0.5 0.5 0 0 0 3.9 -13L2.464 -13z" fill="#b9dcff"/>
+  </g>
+  </g>
+  <circle cx="0" cy="0" r="1.7" fill="#123f88"/>
+  </g>
+  </g>
+  </g>
+  <g filter="url(#w5s)">
+  <g transform="translate(32 40.500)">
+  <g transform="translate(14 15.9) scale(1.62 1.83)">
+  <path d="M-22 0C-13-1.500-6-8 0-14L3-10.500 6.500-3V0z" fill="#62b0ff"/>
+  <path d="M0-14C7-9.500 14-2.500 22 0H1.500C2.700-.5 3.700-1.600.6-4-2.700-6.550-2.600-9.800 0-14z" fill="#3b8cf0"/>
+  </g>
+  </g>
+  </g>
+  <g filter="url(#w5s)">
+  <g transform="translate(32 40.500)">
+  <path d="M-31 14.500C-19 11.300-6 15.200 8 15.200H31V19H-31z" fill="#123f88"/>
+  </g>
+  </g>
+  </g>
+  <path d="M13 10H51A9 9 0 0 1 60 19V23H4V19A9 9 0 0 1 13 10z" fill="url(#w5t)"/>
+  <circle cx="40" cy="16.500" r="2.300" fill="#0b3570"/>
+  <circle cx="48" cy="16.500" r="2.300" fill="#0b3570"/></svg>

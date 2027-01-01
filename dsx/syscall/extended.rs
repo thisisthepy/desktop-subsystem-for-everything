@@ -31,6 +31,8 @@ const COMPACTED: u64 = 1 << 63;
 pub const X87: u64 = 1;
 /// The SSE state: the XMM registers and MXCSR.
 pub const SSE: u64 = 1 << 1;
+/// The AVX state: the upper halves of the YMM registers.
+const AVX: u64 = 1 << 2;
 /// The parts of the area user code may be given: x87, SSE, AVX, the three of AVX-512 and the
 /// protection keys register. The tile registers of AMX are left out: a kernel gives them to a
 /// process only when it asks.
@@ -149,12 +151,57 @@ impl Layout {
         Some(standard)
     }
 
+    /// Whether a processor loads the standard area `standard` for a thread that has the parts
+    /// `features` names. `mxcsr_mask` has the bits of MXCSR the processor knows.
+    ///
+    /// `xrstor` refuses an area that says a part holds values that is not among `features`, that
+    /// has anything in the 16 bytes of the header behind that word, or that sets a bit of MXCSR
+    /// the processor does not know, which it reads whether or not the parts it belongs to hold
+    /// values. An area too short for the parts it says hold values is refused here as well.
+    pub fn takes(&self, standard: &[u8], features: u64, mxcsr_mask: u32) -> bool {
+        if standard.len() < FIXED {
+            return false;
+        }
+        let valued = header(standard).map_or(u64::MAX, |(valued, _)| valued);
+        let form = &standard[LEGACY + 8..LEGACY + 24];
+        valued & !features == 0
+            && standard.len() >= self.standard_len(valued)
+            && form.iter().all(|&byte| byte == 0)
+            && mxcsr(standard) & !mxcsr_mask == 0
+    }
+
+    /// Puts the standard area `standard` in the place of the one in `frame`, which a host's kernel
+    /// wrote for a thread with the parts `features` names and gives the processor as it is. The
+    /// host's own words stay: the processor's for MXCSR's bits, and the notes about the frame.
+    ///
+    /// `false`, with `frame` as it was, when the thread cannot take the area ([`Layout::takes`])
+    /// or `frame` is shorter.
+    pub fn into_frame(&self, standard: &[u8], features: u64, frame: &mut [u8]) -> bool {
+        if standard.len() < FIXED || frame.len() < standard.len() {
+            return false;
+        }
+        let known = u32::from_le_bytes(frame[MXCSR + 4..MXCSR + 8].try_into().expect("four bytes"));
+        // A processor from before the word has the bits every one has.
+        let known = if known == 0 { 0xFFBF } else { known };
+        if !self.takes(standard, features, known) {
+            return false;
+        }
+        frame[..MXCSR + 4].copy_from_slice(&standard[..MXCSR + 4]);
+        frame[REGISTERS].copy_from_slice(&standard[REGISTERS]);
+        frame[LEGACY..LEGACY + 8].copy_from_slice(&standard[LEGACY..LEGACY + 8]);
+        frame[FIXED..standard.len()].copy_from_slice(&standard[FIXED..]);
+        // The processor loads MXCSR from here also where no part it belongs to holds values.
+        if header(standard).is_some_and(|(valued, _)| valued & (SSE | AVX) == 0) {
+            frame[MXCSR..MXCSR + 4].copy_from_slice(&SSE_CONTROL.to_le_bytes());
+        }
+        true
+    }
+
     /// Puts the parts `features` names from a standard area into a compacted one, which keeps
     /// its other parts. `mxcsr_mask` has the bits of MXCSR the processor knows.
     ///
     /// `false`, with `compacted` as it was, when the standard area is not one the thread can
-    /// take: it is too short, it says a part holds values that is not among `features`, or it
-    /// sets a bit of MXCSR the processor does not know.
+    /// take ([`Layout::takes`]).
     pub fn into_compacted(
         &self,
         standard: &[u8],
@@ -166,10 +213,7 @@ impl Layout {
         else {
             return false;
         };
-        if held & COMPACTED == 0
-            || valued & !features != 0
-            || standard.len() < self.standard_len(valued)
-        {
+        if held & COMPACTED == 0 || !self.takes(standard, features, mxcsr_mask) {
             return false;
         }
         let places: Vec<(Part, usize)> = self.compacted(held).collect();
@@ -181,11 +225,7 @@ impl Layout {
         }
         // The standard form's MXCSR counts when either the SSE or the AVX part holds values;
         // the compacted form's only with the SSE part.
-        let vectors = valued & (SSE | 1 << 2) != 0;
-        let mxcsr = u32::from_le_bytes(standard[MXCSR..MXCSR + 4].try_into().expect("four bytes"));
-        if vectors && mxcsr & !mxcsr_mask != 0 {
-            return false;
-        }
+        let vectors = valued & (SSE | AVX) != 0;
         // Only what a processor reads from the legacy part is taken: the x87 state, MXCSR
         // when it counts, and the XMM registers. The rest stays as the hypervisor gave it:
         // the processor's own word for MXCSR's bits, and the bytes at the end that are left
@@ -222,6 +262,11 @@ pub fn described(area: &[u8]) -> String {
         ),
         _ => format!("{} bytes, too short for a header", area.len()),
     }
+}
+
+/// MXCSR in an area that has its legacy part.
+fn mxcsr(area: &[u8]) -> u32 {
+    u32::from_le_bytes(area[MXCSR..MXCSR + 4].try_into().expect("four bytes"))
 }
 
 /// The two words of an area's header: which parts hold values, and how the area is laid out.
@@ -414,7 +459,67 @@ mod tests {
         let mut mxcsr = good.clone();
         mxcsr[24..28].copy_from_slice(&0x1_1F80u32.to_le_bytes());
         assert!(!layout.into_compacted(&mxcsr, FEATURES, 0xFFFF, &mut area));
+        // The processor reads it also where neither SSE nor AVX holds values.
+        mxcsr[LEGACY..LEGACY + 8].fill(0);
+        assert!(!layout.into_compacted(&mxcsr, FEATURES, 0xFFFF, &mut area));
+        // A word behind the first one of the header.
+        for at in [LEGACY + 8, LEGACY + 16] {
+            let mut form = good.clone();
+            form[at] = 1;
+            assert!(!layout.into_compacted(&form, FEATURES, 0xFFFF, &mut area));
+        }
         assert_eq!(area, before);
+    }
+
+    /// A host's kernel gives the processor the frame as it is, and what the processor refuses would
+    /// be the host's to answer.
+    #[test]
+    fn x_fr33_a_hosts_frame_gets_no_area_that_the_processor_refuses() {
+        let layout = layout();
+        let good = layout.to_standard(&compacted_area(), FEATURES).unwrap();
+        let mut frame = good.clone();
+        frame[28..32].copy_from_slice(&0xFFFFu32.to_le_bytes());
+        // The host's notes about the frame, and what follows the area.
+        frame[416..512].fill(0x11);
+        frame.extend([0x22; 4]);
+        let before = frame.clone();
+
+        let broken = |at: usize, bytes: &[u8]| {
+            let mut area = good.clone();
+            area[at..at + bytes.len()].copy_from_slice(bytes);
+            area
+        };
+        for area in [
+            broken(24, &[0xFF; 4]),
+            broken(LEGACY, &[0xFF; 8]),
+            broken(LEGACY, &0x807u64.to_le_bytes()),
+            broken(LEGACY + 8, &[1]),
+            broken(LEGACY + 15, &[0x80]),
+            broken(LEGACY + 16, &[1]),
+            good[..1000].to_vec(),
+            good[..LEGACY].to_vec(),
+        ] {
+            assert!(!layout.into_frame(&area, FEATURES, &mut frame));
+        }
+        assert!(!layout.into_frame(&good, FEATURES, &mut frame[..1000]));
+        assert_eq!(frame, before);
+
+        // One it takes: the thread's values, and the host's own words as they were. The mask that a
+        // program wrote does not become the one its next area is looked over with.
+        let mut area = broken(576, &[20]);
+        area[28..32].fill(0xFF);
+        area[416..512].fill(0x33);
+        assert!(layout.into_frame(&area, FEATURES, &mut frame));
+        assert_eq!((frame[160], frame[576], frame[2688]), (1, 20, 3));
+        assert_eq!(frame[28..32], before[28..32]);
+        assert_eq!(frame[416..512], before[416..512]);
+        assert_eq!(frame[good.len()..], [0x22; 4]);
+        assert!(!layout.into_frame(&broken(24, &[0xFF; 4]), FEATURES, &mut frame));
+
+        // A frame without an extended state is given as zeros: MXCSR is as a processor starts.
+        assert!(layout.into_frame(&vec![0; good.len()], FEATURES, &mut frame));
+        assert_eq!(header(&frame), Some((0, 0)));
+        assert_eq!(frame[24..28], SSE_CONTROL.to_le_bytes());
     }
 
     #[test]

@@ -3,11 +3,11 @@
 
 use crate::{Connection, Host, BLOCK};
 use dsl_cuda_calls::ring::Bell;
-use dsl_cuda_calls::{Ask, Hello, TAKEN};
+use dsl_cuda_calls::{hash, Ask, Hello, Library, LineKind, Said, ARGUMENTS, HANDLE, TAKEN};
 use std::cell::UnsafeCell;
 use std::fs::File;
 use std::io::{self, Read};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
 use std::os::unix::net::UnixStream;
 
 const DEVICE: &str = "/dev/host-cuda";
@@ -124,37 +124,35 @@ impl Drop for Socket {
     }
 }
 
-impl Socket {
-    /// Sends all of it. A host that is gone is an error, and no signal, which would end a program
-    /// that never heard of this connection.
-    fn send(&self, mut bytes: &[u8]) -> io::Result<()> {
-        while !bytes.is_empty() {
-            // SAFETY: the bytes are there for the call.
-            let sent = unsafe {
-                libc::send(
-                    self.0.as_raw_fd(),
-                    bytes.as_ptr().cast(),
-                    bytes.len(),
-                    libc::MSG_NOSIGNAL,
-                )
-            };
-            match usize::try_from(sent) {
-                Ok(sent) => bytes = &bytes[sent..],
-                Err(_) => {
-                    let error = io::Error::last_os_error();
-                    if error.kind() != io::ErrorKind::Interrupted {
-                        return Err(error);
-                    }
+/// Sends all of it. A host that is gone is an error, and no signal, which would end a program that
+/// never heard of this connection.
+fn send(socket: &UnixStream, mut bytes: &[u8]) -> io::Result<()> {
+    while !bytes.is_empty() {
+        // SAFETY: the bytes are there for the call.
+        let sent = unsafe {
+            libc::send(
+                socket.as_raw_fd(),
+                bytes.as_ptr().cast(),
+                bytes.len(),
+                libc::MSG_NOSIGNAL,
+            )
+        };
+        match usize::try_from(sent) {
+            Ok(sent) => bytes = &bytes[sent..],
+            Err(_) => {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
                 }
             }
         }
-        Ok(())
     }
+    Ok(())
 }
 
 impl Bell for Socket {
     fn ring(&self) -> io::Result<()> {
-        self.send(&[1])
+        send(&self.0, &[1])
     }
 
     fn wait(&self) -> io::Result<()> {
@@ -205,7 +203,75 @@ impl Connection for Socket {
     }
 
     fn answer(&self, answer: u64) -> io::Result<()> {
-        self.send(&answer.to_le_bytes())
+        send(&self.0, &answer.to_le_bytes())
+    }
+}
+
+/// A connection to the host, on which nothing was said yet.
+fn connection() -> io::Result<UnixStream> {
+    let device = File::options().read(true).write(true).open(DEVICE)?;
+    // SAFETY: a request without an argument.
+    let socket = unsafe { libc::ioctl(device.as_raw_fd(), CONNECT) };
+    if socket < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the new file is nobody else's.
+    Ok(unsafe { UnixStream::from_raw_fd(socket) })
+}
+
+/// Says `hello` and what goes with it, and hears whether the host takes the connection.
+fn greet(mut socket: &UnixStream, hello: &[u8], more: &[u8]) -> io::Result<()> {
+    send(socket, hello)?;
+    send(socket, more)?;
+    let mut answer = [0];
+    socket.read_exact(&mut answer)?;
+    if answer[0] != TAKEN {
+        return Err(io::ErrorKind::ConnectionRefused.into());
+    }
+    Ok(())
+}
+
+/// Has the host's `nvidia-smi` answer `arguments`, gives `write` what it says, with whether it is of its
+/// errors, and returns what it ended with.
+pub fn manager(
+    arguments: &[&[u8]],
+    mut write: impl FnMut(bool, &[u8]) -> io::Result<()>,
+) -> io::Result<i32> {
+    let mut asked = Vec::new();
+    for argument in arguments {
+        asked.extend_from_slice(argument);
+        asked.push(0);
+    }
+    if asked.len() > ARGUMENTS {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let hello = Hello {
+        library: Library::Nvml,
+        line: LineKind::Manager,
+        hash: hash(Library::Nvml).map_err(io::Error::other)?,
+        key: [0; 2],
+    };
+    let mut socket = connection()?;
+    greet(&socket, &hello.to_bytes(asked.len() as u64), &asked)?;
+    let mut bytes = Vec::new();
+    loop {
+        let mut head = [0; Said::HEAD];
+        let ended = |why: io::Error| match why.kind() {
+            io::ErrorKind::UnexpectedEof => io::Error::other("it could not be started"),
+            _ => why,
+        };
+        socket.read_exact(&mut head).map_err(ended)?;
+        let (kind, len) = Said::from_head(head);
+        bytes.resize(len, 0);
+        socket.read_exact(&mut bytes)?;
+        match kind {
+            Said::OUTPUT => write(false, &bytes)?,
+            Said::ERRORS => write(true, &bytes)?,
+            _ => {
+                let code = bytes.as_slice().try_into();
+                return Ok(i32::from_le_bytes(code.map_err(io::Error::other)?));
+            }
+        }
     }
 }
 
@@ -215,23 +281,40 @@ impl Host for Device {
         hello: &[u8; Hello::LEN],
         environment: &[u8],
     ) -> io::Result<Box<dyn Connection>> {
-        let device = File::options().read(true).write(true).open(DEVICE)?;
-        // SAFETY: a request without an argument.
-        let socket = unsafe { libc::ioctl(device.as_raw_fd(), CONNECT) };
-        if socket < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: the new file is nobody else's.
-        let socket = Socket(unsafe { UnixStream::from_raw_fd(socket) });
+        let socket = Socket(connection()?);
         COPIES.locked(|copies| copies.sockets.push(socket.0.as_raw_fd()));
-        socket.send(hello)?;
-        socket.send(environment)?;
-        let mut answer = [0];
-        (&socket.0).read_exact(&mut answer)?;
-        if answer[0] != TAKEN {
-            return Err(io::ErrorKind::ConnectionRefused.into());
-        }
+        greet(&socket.0, hello, environment)?;
         Ok(Box::new(socket))
+    }
+
+    /// A process that is copied from this one has the file as well, as it has every other.
+    fn hand_over(&self, hello: &[u8; Hello::LEN], name: &[u8; HANDLE]) -> io::Result<i32> {
+        let socket = connection()?;
+        greet(&socket, hello, name)?;
+        // They came with the answer, in one piece.
+        if self.handed(socket.as_raw_fd())? != *name {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(socket.into_raw_fd())
+    }
+
+    fn handed(&self, file: i32) -> io::Result<[u8; HANDLE]> {
+        let mut name = [0; HANDLE];
+        // SAFETY: room for as many bytes. Any other file is refused, or has something else in it
+        // that the host then does not know. It is left as it was and not waited for.
+        let read = unsafe {
+            libc::recv(
+                file,
+                name.as_mut_ptr().cast(),
+                name.len(),
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        match usize::try_from(read) {
+            Ok(HANDLE) => Ok(name),
+            Ok(_) => Err(io::ErrorKind::InvalidData.into()),
+            Err(_) => Err(io::Error::last_os_error()),
+        }
     }
 
     fn map(&self, near: u64, len: usize) -> io::Result<*mut u8> {

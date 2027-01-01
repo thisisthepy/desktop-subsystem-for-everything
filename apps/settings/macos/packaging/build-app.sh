@@ -23,7 +23,7 @@ sed "s/@VERSION@/$version/g" "$here/Info.plist" > "$app/Contents/Info.plist"
 # The icon in the sizes that macOS asks for, from the logo.
 icons="$(mktemp -d)/DsxSettings.iconset"
 mkdir -p "$icons"
-logo="$own/../windows/DsxSettings/Assets/logo.png"
+logo="$here/logo.png"
 for size in 16 32 128 256 512; do
   sips -z "$size" "$size" "$logo" --out "$icons/icon_${size}x${size}.png" >/dev/null
   double=$((size * 2))

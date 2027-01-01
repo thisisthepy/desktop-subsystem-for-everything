@@ -158,7 +158,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           bash .github/scripts/ci/apt-update.sh -q
-          sudo apt-get install -y -q libgtk-4-dev libadwaita-1-dev desktop-file-utils xvfb xdotool imagemagick dbus-x11
+          sudo apt-get install -y -q libgtk-4-dev libadwaita-1-dev desktop-file-utils libxml2-utils xvfb xdotool imagemagick dbus-x11
 
       - name: Test the app for Linux
         if: runner.os == 'Linux'
@@ -175,6 +175,7 @@ jobs:
           root="$PWD/.scratch/package"
           bash subsystems/dsl/host/packaging/linux/settings-app.sh apps/settings/linux/target/release/dsx-settings "$root"
           desktop-file-validate "$root"/usr/share/applications/*.desktop
+          xmllint --noout "$root"/usr/share/metainfo/*.metainfo.xml
           find "$root" -type f
 
       - name: Open the app for Linux and take its picture
@@ -182,7 +183,7 @@ jobs:
         env:
           GSK_RENDERER: cairo
         run: >-
-          xvfb-run -s "-screen 0 800x760x24" dbus-run-session --
+          xvfb-run -s "-screen 0 1100x820x24" dbus-run-session --
           bash .github/scripts/settings/pictures.sh .scratch/package/usr/lib/dsl/bin .scratch/pictures
 
       - name: Test the app for macOS

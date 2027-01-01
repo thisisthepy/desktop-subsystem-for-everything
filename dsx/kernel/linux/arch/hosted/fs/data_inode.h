@@ -52,6 +52,8 @@ struct data_fs {
 	struct list_head held;
 	/* The file system is being taken away: they wait no longer, and the host's files stay. */
 	bool closing;
+	/* The kernel ends, and the ext4 may not be written any more: what waits stays as it is. */
+	bool ended;
 	/* What the host's files were as a checkpoint of the ext4 began: NULL when it has none. */
 	struct checkpoint *checkpoint;
 	/* A remount says that the checkpoint is committed. */
@@ -164,6 +166,18 @@ struct data_inode {
 static inline struct data_inode *DI(struct inode *inode)
 {
 	return container_of(inode, struct data_inode, vfs);
+}
+
+/*
+ * Whether `inode` is this file system's for ext4's `lower`, which has its number. One that goes has let go of
+ * ext4's before it is done (data_evict_inode()). It is found all the same, and who looks waits until it is gone:
+ * a second one for the file would lose what the first still puts away by the number.
+ */
+static inline bool data_is_over(struct inode *inode, const struct inode *lower)
+{
+	const struct inode *has = READ_ONCE(DI(inode)->lower);
+
+	return has ? has == lower : inode->i_ino == lower->i_ino;
 }
 
 static inline struct data_fs *FS(struct super_block *sb)

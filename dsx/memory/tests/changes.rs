@@ -152,24 +152,34 @@ fn x_fr33_a_queue_that_both_sides_write_is_one_queue() {
     // To be read and written, mapped, and the process's own.
     let flags = 1 | 2 | 1 << 8 | 1 << 10 | (at / PAGE) << 32;
     for (field, what) in [guest, 1, at, flags].into_iter().enumerate() {
-        write(5 + 4 * (number % read(3)) + field as u64, what);
+        write(6 + 4 * (number % read(3)) + field as u64, what);
     }
     write(0, number + 1);
     // Two pages that are not written any more.
     for (field, what) in [guest, 2, 0, 1 << 16].into_iter().enumerate() {
-        write(5 + 4 * ((number + 1) % read(3)) + field as u64, what);
+        write(6 + 4 * ((number + 1) % read(3)) + field as u64, what);
     }
     // One where nothing is any more.
     for (field, what) in [guest, 1, 0, 0].into_iter().enumerate() {
-        write(5 + 4 * ((number + 2) % read(3)) + field as u64, what);
+        write(6 + 4 * ((number + 2) % read(3)) + field as u64, what);
     }
-    write(0, number + 3);
-    write(4, number + 3);
+    // The memory of two pages of the process's own goes back.
+    for (field, what) in [0, 2, at, 1 << 12 | (at / PAGE) << 32]
+        .into_iter()
+        .enumerate()
+    {
+        write(6 + 4 * ((number + 3) % read(3)) + field as u64, what);
+    }
+    assert!(kernel.drops_applied());
+    write(0, number + 4);
+    write(4, number + 4);
+    write(5, number + 4);
 
     assert_eq!(
         (kernel.written(), kernel.room()),
-        (4, kernel.capacity() - 4)
+        (5, kernel.capacity() - 5)
     );
+    assert!(!kernel.drops_applied());
     assert!(kernel.push(change(2)));
     let own = Change::MapOwn {
         guest,
@@ -180,11 +190,16 @@ fn x_fr33_a_queue_that_both_sides_write_is_one_queue() {
     };
     let read_only = Change::ReadOnly { guest, pages: 2 };
     let nothing = Change::Unmap { guest, pages: 1 };
+    let dropped = Change::Drop {
+        pages: 2,
+        at,
+        own: at,
+    };
     assert_eq!(
         process.take(),
-        [change(1), own, read_only, nothing, change(2)]
+        [change(1), own, read_only, nothing, dropped, change(2)]
     );
-    assert!(kernel.applied_since(5));
+    assert!(kernel.applied_since(6) && kernel.drops_applied());
 
     // The lock and what is beside it are the two halves of the third word.
     // SAFETY: the queue's page is there.
@@ -193,7 +208,7 @@ fn x_fr33_a_queue_that_both_sides_write_is_one_queue() {
         Changes::open(pool.address(0), Opens::ByPage);
     }
     assert_eq!(read(2), 7 | 1 << 32);
-    assert_eq!(kernel.written(), 5);
+    assert_eq!(kernel.written(), 6);
 }
 
 /// The kernel's side reaches the memory a change gives back only once the process has applied
@@ -276,6 +291,7 @@ fn nfr4_nobody_waits_for_what_is_only_to_be_noted() {
         guest: 7 * PAGE,
         at: 7 * PAGE,
         own: 7 * PAGE,
+        filled: false,
     };
     assert!(queue.push(whole));
     assert!(!queue.hold() && queue.behind());

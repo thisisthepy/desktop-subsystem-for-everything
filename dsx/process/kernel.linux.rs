@@ -18,7 +18,7 @@
 
 use super::Asked;
 use crate::alarms::{self, Alarm};
-use crate::answers::{Answers, Question};
+use crate::answers::Answers;
 use crate::debug::{self, Ask, Words};
 use crate::errands::PAGES_LEN;
 use crate::handover::{begin as begin_with, pair_that_ends};
@@ -27,7 +27,7 @@ use crate::layout::{Layout, NO_SEQUENCES, PAGE, THREAD_CHANNEL, THREAD_PAGES};
 use crate::priority::Level;
 use crate::Start;
 use dsx_kernel::apart::Done;
-use dsx_kernel::links::{hear, Fetch, Fetched, Hearing, PipeEnd};
+use dsx_kernel::links::{hear, Fetch, Hearing, PipeEnd};
 use dsx_kernel::waits::{noted, Noted, Wait};
 use dsx_memory::calls::empty_file;
 use dsx_memory::{Access, AddressSpace, Change, Changes, Empties, Peer, Pool, Room};
@@ -1276,6 +1276,19 @@ impl crate::guests::Process for Guest {
         Guest::thread(self)
     }
 
+    // A thread's pages and what the host knows of it go with it, and the process's leader makes the next one.
+    fn waits_on(&self, _thread: &Arc<Channel>) -> bool {
+        false
+    }
+
+    fn waiting(&self) -> Option<(Arc<Channel>, u32)> {
+        None
+    }
+
+    fn makes_next(self: Arc<Self>) {}
+
+    fn none_waits(&self) {}
+
     fn set_debug(&self, place: u32, words: &Words) -> Option<bool> {
         let set = (self.check_thread(place)).and_then(|()| debug::ask(place, &Ask::Set(*words)));
         if let Err(why) = &set {
@@ -1585,18 +1598,11 @@ impl crate::guests::Process for Guest {
     }
 
     fn names(&self, datagrams: bool) -> Result<PipeEnd> {
-        let question = if datagrams {
-            Question::NamesInDatagrams
-        } else {
-            Question::NamesInStream
-        };
-        Ok((self.answers.ask(question)?.into_raw_fd() as usize).into())
+        self.answers.names(datagrams)
     }
 
     fn proxy(self: Arc<Self>) -> Result<(PipeEnd, Fetch)> {
-        let pipe = self.answers.ask(Question::Proxy)?.into_raw_fd() as usize;
-        let fetch = Box::new(move |socket| self.answers.fetch(socket).map(Fetched::Own));
-        Ok((pipe.into(), fetch))
+        self.answers.proxy()
     }
 
     fn place_host(&self, address: u64) {

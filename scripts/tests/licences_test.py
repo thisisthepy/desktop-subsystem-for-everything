@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Everything of others that a package of DSL's has is in the notices that come with it
+"""Everything of others that a package of DSL, DSW or DSG has is in the notices that come with it
 (subsystems/dsl/host/packaging/licenses/notices.py), under a licence that goes with the project's.
 
 It asks Cargo which crates the programs are made of, and builds nothing. x-nfr6-licences.test.sh runs
@@ -27,6 +27,14 @@ HOSTS = {
     "linux": ["--host", "aarch64-unknown-linux-gnu", "--guest", "aarch64-unknown-linux-musl"],
     "macos": ["--host", "aarch64-apple-darwin", "--guest", "aarch64-unknown-linux-musl"],
 }
+# The packages of the subsystems whose guest has no program of this repository's, with their build scripts.
+OTHERS = {
+    "dsw-windows": ("windows/setup.ps1", ["--of", "dsw", "--windows", "--host", "x86_64-pc-windows-msvc"]),
+    "dsg-windows": ("windows/setup.ps1", ["--of", "dsg", "--windows", "--host", "x86_64-pc-windows-msvc"]),
+    "dsg-linux": ("linux/build-packages.sh", ["--of", "dsg", "--host", "x86_64-unknown-linux-gnu"]),
+}
+# What the build of DSG's kernel puts beside it (dsx/kernel/xnu/build.sh).
+KERNEL = ("xnu.txt", "libpthread.txt", "bearssl.txt", "monocypher.md", "minidarwin.txt")
 # Every package of .NET that a project of the installer names, and the notice that has its licence.
 DOTNET = {
     "WixToolset.BootstrapperApplicationApi": "wix-ms-rl.txt",
@@ -98,9 +106,15 @@ class Bundles(unittest.TestCase):
         glibc.mkdir()
         (glibc / "source").write_text("glibc 2.39-0ubuntu8.6\n")
         (glibc / "copyright").write_text("glibc's own notices\n")
-        for host, options in HOSTS.items():
-            if host == "linux":
+        kernel = cls.folder / "kernel"
+        kernel.mkdir()
+        for name in KERNEL:
+            (kernel / name).write_text(f"{name} of the kernel\n")
+        for host, options in {**HOSTS, **{name: options for name, (_, options) in OTHERS.items()}}.items():
+            if host.endswith("linux"):
                 options = [*options, "--glibc", str(glibc)]
+            if host.startswith("dsg"):
+                options = [*options, "--kernel", str(kernel)]
             subprocess.run([sys.executable, str(SCRIPT), str(cls.folder / host), "--version", "0.0.1", *options],
                            check=True)
 
@@ -116,6 +130,25 @@ class Bundles(unittest.TestCase):
             text = (PACKAGING / script).read_text(encoding="utf-8")
             for name in self.names(host):
                 self.assertIn(name, text, f"{script} does not look for {name}")
+
+        for host, (script, _) in OTHERS.items():
+            text = (ROOT / "subsystems" / host[:3] / "host/packaging" / script).read_text(encoding="utf-8")
+            for name in self.names(host):
+                self.assertIn(name, text, f"{script} of {host[:3]} does not look for {name}")
+
+    def test_x_nfr6_the_kernel_of_dsg_is_there_with_its_licences_and_where_its_source_is(self):
+        for host in ("dsg-windows", "dsg-linux"):
+            notice = self.read(host, "NOTICE.txt")
+            for part in ("Source License, version 2.0 (xnu.txt)", "BearSSL", "Monocypher", "minidarwin", "libdispatch",
+                         "Nothing of Apple's corecrypto is in the kernel"):
+                self.assertIn(part, notice, host)
+            self.assertLessEqual(set(KERNEL), self.names(host), host)
+        self.assertIn("GNU C Library", self.read("dsg-linux", "NOTICE.txt"))
+        # What is not in it is not named as if it were.
+        for host in OTHERS:
+            for part in ("WinFsp", "vmlinux", "Canonical"):
+                self.assertNotIn(part, self.read(host, "NOTICE.txt"), host)
+        self.assertIn("Nothing of the guest's system is part", self.read("dsw-windows", "NOTICE.txt"))
 
     def test_x_nfr6_what_is_built_into_the_programs_is_named(self):
         for host in HOSTS:
@@ -139,8 +172,13 @@ class Bundles(unittest.TestCase):
         self.assertIn("LESSER GENERAL PUBLIC", self.read("linux", "lgpl-2.1.txt").upper())
         self.assertIn("winfsp/tree/v", self.read("windows", "NOTICE.txt"))
         self.assertIn("Free/Libre and Open Source Software", self.read("windows", "winfsp.txt"))
+        # What draws for the apps that use the GPU.
+        self.assertIn("graphics.txt", self.read("windows", "NOTICE.txt"))
+        for part in ("gfxstream", "Mesa", "libdrm", "GLM", "RenderDoc", "ANGLE"):
+            self.assertIn(part, self.read("windows", "graphics.txt"))
         for host in ("linux", "macos"):
             self.assertNotIn("WinFsp", self.read(host, "NOTICE.txt"))
+            self.assertNotIn("graphics.txt", self.names(host))
 
     def test_x_nfr6_the_sources_a_notice_offers_are_files_of_the_release(self):
         published = set(os.environ["RELEASE_FILES"].split())
@@ -148,10 +186,15 @@ class Bundles(unittest.TestCase):
             offered = re.findall(r"DSL-v\S+-source-[^\s,]+", self.read(host, "NOTICE.txt"))
             self.assertEqual(len(offered), count, host)
             self.assertLessEqual(set(offered), published, host)
+        for host, count in (("dsw-windows", 0), ("dsg-windows", 1), ("dsg-linux", 2)):
+            offered = re.findall(r"DS[WG]-v\S+-source-[^\s,]+", self.read(host, "NOTICE.txt"))
+            self.assertEqual(len(offered), count, host)
+            self.assertLessEqual(set(offered), published, host)
 
     def test_x_nfr6_every_dotnet_package_is_known(self):
-        projects = [*(PACKAGING / "windows").rglob("*.csproj"), *(ROOT / "apps/settings/windows").rglob("*.csproj"),
-                    *(ROOT / "apps/settings/windows").rglob("*.props")]
+        projects = [*(PACKAGING / "windows").rglob("*.csproj"), *(ROOT / "dsx/setup").rglob("*.csproj"), *(ROOT / "apps/settings/windows").rglob("*.csproj"),
+                    *(ROOT / "apps/settings/windows").rglob("*.props"), *(ROOT / "dsx/settings").rglob("*.csproj"),
+                    *(ROOT / "dsx/settings").rglob("*.props")]
         found = set()
         for project in projects:
             if ".Tests" not in project.name:

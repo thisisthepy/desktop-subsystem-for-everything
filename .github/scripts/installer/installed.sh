@@ -63,13 +63,24 @@ check_home() {
     sudo test -d "$1/$state/distros/$2" || fail "$1 lost $2"
 }
 
+# check_terminal <count>: how many profiles of DSL's the user's terminal program has: Konsole's on Linux,
+# and the files that Terminal takes one from on macOS.
+check_terminal() {
+    local folder="$HOME/.local/share/konsole" ending=profile found
+    [ "$(uname)" = Linux ] || { folder="$HOME/$state/terminal"; ending=terminal; }
+    found="$(find "$folder" -name "* (DSL).$ending" 2>/dev/null | wc -l | tr -d ' ')"
+    [ "$found" = "$1" ] || fail "$folder has $found profiles of DSL's, not $1"
+}
+
 # at_a_terminal <command>...: runs a command as a terminal does, where sudo can ask.
 at_a_terminal() {
     python3 -B -c 'import os, pty, sys; sys.exit(os.waitstatus_to_exitcode(pty.spawn(sys.argv[1:])))' "$@"
 }
 
-# The version of the list of releases in a folder.
-listed_version() { sed 's/.*"version":"\([^"]*\)".*/\1/' "$(ls "$1"/program-*.json | head -n 1)"; }
+# The version of the list of releases in a folder. A list is JSON, over one line or many.
+listed_version() {
+    sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$(ls "$1"/program-*.json | head -n 1)"
+}
 
 # check_offered <folder>: puts a newer DSL and its list where the installed one looks for them. DSL
 # finds it, and takes no list that the project did not sign.

@@ -7,15 +7,21 @@
 use std::io;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, LocalFree, ERROR_PRIVILEGE_NOT_HELD, HANDLE, HLOCAL,
+    CloseHandle, LocalFree, ERROR_FILE_NOT_FOUND, ERROR_PRIVILEGE_NOT_HELD, ERROR_SUCCESS, HANDLE,
+    HLOCAL,
 };
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, PSID, TOKEN_QUERY, TOKEN_USER};
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, HKEY_LOCAL_MACHINE, KEY_READ,
+};
 use windows_sys::Win32::System::RemoteDesktop::{
     WTSActive, WTSConnected, WTSDisconnected, WTSEnumerateSessionsW, WTSFreeMemory,
     WTSQueryUserToken, WTS_SESSION_INFOW,
 };
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 
 #[path = "ordinary_token.mingw.rs"]
 mod ordinary_token;
@@ -45,6 +51,40 @@ pub fn current_user_sid() -> io::Result<String> {
     let mut token: HANDLE = std::ptr::null_mut();
     // SAFETY: our own process token, opened for query only.
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(last_error());
+    }
+    token_user_sid(&OwnedHandle(token))
+}
+
+/// Whether this computer still has the account with the SID `sid`: Windows keeps a profile for each that
+/// signed in, and forgets it as the account's files are removed. One that cannot be asked about counts as
+/// there.
+pub fn has_profile(sid: &str) -> bool {
+    let place = format!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\{sid}");
+    let place: Vec<u16> = place.encode_utf16().chain([0]).collect();
+    let mut key = std::ptr::null_mut();
+    // SAFETY: a name that ends with a zero, and an out pointer; the key is closed once.
+    let opened = unsafe {
+        let opened = RegOpenKeyExW(HKEY_LOCAL_MACHINE, place.as_ptr(), 0, KEY_READ, &mut key);
+        if opened == ERROR_SUCCESS {
+            RegCloseKey(key);
+        }
+        opened
+    };
+    opened != ERROR_FILE_NOT_FOUND
+}
+
+/// The user SID of the process `id`, as an `S-1-...` string.
+pub fn process_user_sid(id: u32) -> io::Result<String> {
+    // SAFETY: opened for query only, closed by OwnedHandle.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id) };
+    if process.is_null() {
+        return Err(last_error());
+    }
+    let process = OwnedHandle(process);
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: a process handle with query access.
+    if unsafe { OpenProcessToken(process.0, TOKEN_QUERY, &mut token) } == 0 {
         return Err(last_error());
     }
     token_user_sid(&OwnedHandle(token))
@@ -167,4 +207,15 @@ pub fn user_token(sid: &str) -> io::Result<OwnedHandle> {
                 format!("{sid} is not signed in to any session"),
             )
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn x_fr41_an_account_that_is_gone_is_told_from_one_that_is_there() {
+        assert!(has_profile(&current_user_sid().unwrap()));
+        assert!(!has_profile("S-1-5-21-1-2-3-4000000000"));
+    }
 }

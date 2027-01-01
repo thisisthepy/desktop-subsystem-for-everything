@@ -222,6 +222,38 @@ if(TARGET gfxstream_backend)
     endif()
 endif()
 
+# Tests of patches that no renderer has to run for, each a program that ends with 0. They are
+# compiled with what the library they are about is compiled with, or they would read other tables.
+add_executable(dsx_missing_function_test EXCLUDE_FROM_ALL
+    "${CMAKE_CURRENT_SOURCE_DIR}/missing_function_test.cpp")
+target_compile_definitions(dsx_missing_function_test PRIVATE VK_GOOGLE_gfxstream)
+target_include_directories(dsx_missing_function_test PRIVATE
+    "${GFXSTREAM_DIR}/host/vulkan/cereal/common"
+    "${GFXSTREAM_DIR}/host/vulkan"
+    "${GFXSTREAM_DIR}/host"
+    "${GFXSTREAM_DIR}/include")
+target_link_libraries(dsx_missing_function_test PRIVATE OpenglRender_vulkan_cereal)
+add_executable(dsx_app_pictures_test EXCLUDE_FROM_ALL
+    "${CMAKE_CURRENT_SOURCE_DIR}/app_pictures_test.cpp")
+target_include_directories(dsx_app_pictures_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../include")
+find_package(Threads REQUIRED)
+target_link_libraries(dsx_app_pictures_test PRIVATE Threads::Threads)
+add_executable(dsx_shared_memory_test EXCLUDE_FROM_ALL
+    "${CMAKE_CURRENT_SOURCE_DIR}/shared_memory_test.cpp")
+target_include_directories(dsx_shared_memory_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../include")
+# Not a test: it says how this computer's driver takes a frame's copy into a window's texture.
+set(DSX_GFX_PROBES)
+set(DSX_GFX_PROBE_FILES)
+if(WIN32)
+    add_executable(dsx_window_copy_probe EXCLUDE_FROM_ALL
+        "${CMAKE_CURRENT_SOURCE_DIR}/window_copy_probe.mingw.cpp")
+    target_include_directories(dsx_window_copy_probe BEFORE PRIVATE
+        "${GFXSTREAM_DIR}/common/vulkan/include")
+    target_link_libraries(dsx_window_copy_probe PRIVATE d3d11 d3d12 dxgi)
+    set(DSX_GFX_PROBES dsx_window_copy_probe)
+    set(DSX_GFX_PROBE_FILES "$<TARGET_FILE:dsx_window_copy_probe>")
+endif()
+
 # Suppress warning escalation to error for compiler variations
 set(SUPPRESS_FLAGS -Wno-error -Wno-c++98-compat -Wno-c++98-compat-pedantic)
 
@@ -387,3 +419,17 @@ add_custom_target(dist_host_gfxstream_test_library
     DEPENDS gfxstream_backend
     VERBATIM
 )
+
+# The programs above, beside it.
+add_custom_target(dist_host_gfxstream_tests
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${DIST_DIR}/test"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE:dsx_missing_function_test>"
+        "$<TARGET_FILE:dsx_app_pictures_test>"
+        "$<TARGET_FILE:dsx_shared_memory_test>"
+        ${DSX_GFX_PROBE_FILES}
+        "${DIST_DIR}/test/"
+    DEPENDS dsx_missing_function_test dsx_app_pictures_test dsx_shared_memory_test ${DSX_GFX_PROBES}
+    VERBATIM
+)
+add_dependencies(dist_host_gfxstream_test_library dist_host_gfxstream_tests)

@@ -85,7 +85,7 @@ SYM_FUNC_START(memcpy)
 	movq	%r9, 8(%rdi)
 	movq	%r10, -16(%rdi,%rdx)
 	movq	%r11, -8(%rdi,%rdx)
-	ret
+	RET
 .Lunder_16:
 	cmpq	$8, %rdx
 	jb	.Lunder_8
@@ -93,7 +93,7 @@ SYM_FUNC_START(memcpy)
 	movq	-8(%rsi,%rdx), %r9
 	movq	%r8, (%rdi)
 	movq	%r9, -8(%rdi,%rdx)
-	ret
+	RET
 .Lunder_8:
 	cmpq	$4, %rdx
 	jb	.Lunder_4
@@ -101,7 +101,7 @@ SYM_FUNC_START(memcpy)
 	movl	-4(%rsi,%rdx), %r9d
 	movl	%r8d, (%rdi)
 	movl	%r9d, -4(%rdi,%rdx)
-	ret
+	RET
 .Lunder_4:
 	cmpq	$2, %rdx
 	jb	.Lunder_2
@@ -109,14 +109,14 @@ SYM_FUNC_START(memcpy)
 	movzwl	-2(%rsi,%rdx), %r9d
 	movw	%r8w, (%rdi)
 	movw	%r9w, -2(%rdi,%rdx)
-	ret
+	RET
 .Lunder_2:
 	testq	%rdx, %rdx
 	jz	.Lnone
 	movzbl	(%rsi), %r8d
 	movb	%r8b, (%rdi)
 .Lnone:
-	ret
+	RET
 
 	/* The last eight are read first, since the words before them may be written over them. */
 .Lmany:
@@ -126,6 +126,6 @@ SYM_FUNC_START(memcpy)
 	shrq	$3, %rcx
 	rep movsq
 	movq	%r8, (%r9)
-	ret
+	RET
 SYM_FUNC_END(memcpy)
 EXPORT_SYMBOL(memcpy)

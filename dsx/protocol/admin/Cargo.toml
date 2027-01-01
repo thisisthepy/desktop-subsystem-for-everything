@@ -1,0 +1,22 @@
+[package]
+name = "dsx-admin-protocol"
+version = "0.1.0"
+description = "What a user's program asks the small service that does what needs an administrator"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+dsx-protocol = { path = ".." }
+dsx-transport = { path = "../transport" }
+prost = "0.14"
+
+[build-dependencies]
+dsx-protocol-schema = { path = "../schema" }
+prost-build = { version = "0.14", default-features = false }
+# Reads the definition in Rust, so building needs no protoc on the computer.
+protox = "0.9"

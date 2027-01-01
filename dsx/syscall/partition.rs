@@ -23,7 +23,7 @@ use crate::SyscallTrap;
 use dsx_memory::{Access, Memory};
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 use std::time::Duration;
 
@@ -116,6 +116,10 @@ pub(crate) unsafe trait Hypervisor: Sized + Send + Sync {
     /// ([`Hypervisor::passes`]).
     const LATER_ONES_REMEMBER: bool = false;
 
+    /// Whether a processor that another thread had before forgets where the page tables led as a thread
+    /// comes to it. The guest's kernel then knows of each thread what its processor may still remember.
+    const FORGETS_FOR_ANOTHER: bool;
+
     /// The size of the host's pages: where memory that [`Hypervisor::map`] takes starts and ends.
     const GRAIN: u64;
 
@@ -185,6 +189,15 @@ pub(crate) unsafe trait Hypervisor: Sized + Send + Sync {
     /// no memory that it needs for that; it forgets once that is attached.
     fn forget(&self, index: u32) -> Result<Option<u64>, Error>;
 
+    /// As [`Hypervisor::forget`], for a thread that changes to other page tables before anything else
+    /// ([`Thread::forgets_itself`]). False where that is not enough this time.
+    fn forgets_with_tables(&self, index: u32) -> bool;
+
+    /// What the code on processor `index` gives the processor to change to the guest kernel's page tables,
+    /// and what to change to the process's.
+    #[cfg(target_arch = "x86_64")]
+    fn tables(&self, index: u32) -> [u64; 2];
+
     /// Has processor `index` run an instruction of the compartment's own, and leaves its registers as they
     /// were. A cancel that comes meanwhile is lost. Or says where in the compartment it needs memory that is
     /// not attached: it ran nothing then.
@@ -244,6 +257,34 @@ pub(crate) enum Ran<L> {
     Canceled { stopped: L },
 }
 
+/// What the process and the kernel's code in its compartment tell each other, in the kernel's memory. That code
+/// takes entries out of the page tables itself, or rights, while the only thread in the compartment is its own:
+/// nobody else is to be told to forget them then.
+///
+/// It changes the entries, then counts that it did, and then looks who is there. A thread that begins to run
+/// counts itself, and then looks at what was taken. So one of the two sees the other, and a thread that the
+/// kernel's code did not see has its processor forget before it runs.
+#[derive(Clone, Copy)]
+pub(crate) struct Visits<'a>(&'a [AtomicU64; 3]);
+
+impl Visits<'_> {
+    /// A thread begins to run on a processor, or somebody else is about to have entries be other than the
+    /// kernel's code finds them.
+    fn begin(self) {
+        self.0[0].fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The same is over.
+    fn end(self) {
+        self.0[1].fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// How often the kernel's code took something away.
+    pub(crate) fn took(self) -> u64 {
+        self.0[2].load(Ordering::SeqCst)
+    }
+}
+
 /// The ways from the process's addresses to its memory.
 pub(crate) struct Ways<F> {
     pub(crate) tables: Tables<F>,
@@ -253,7 +294,9 @@ pub(crate) struct Ways<F> {
     /// What the hypervisor is to take up before the code touches it.
     given: Vec<Given>,
     /// Entries that are out of the tables while a thread finds which of them it used.
-    pub(crate) hidden: Vec<(u64, u64)>,
+    hidden: Vec<(u64, u64)>,
+    /// That is counted in [`Visits`].
+    hides: bool,
 }
 
 impl<F: Format> Ways<F> {
@@ -265,6 +308,7 @@ impl<F: Format> Ways<F> {
             stale: false,
             given: Vec::new(),
             hidden: Vec::new(),
+            hides: false,
         }
     }
 
@@ -276,7 +320,7 @@ impl<F: Format> Ways<F> {
 
     /// Has the hidden entries be there again. A thread that did not use them yet hides them
     /// once more.
-    pub(crate) fn show(&mut self) {
+    fn show(&mut self) {
         for (guest, entry) in self.hidden.drain(..) {
             self.tables.show(guest, entry);
         }
@@ -315,6 +359,10 @@ pub struct Compartment<H: Hypervisor> {
     seats: Seats<H::Saved>,
     /// How often the processors were told to forget the ways their page tables led.
     forgets: AtomicU64,
+    /// Where [`Visits`] is, or nowhere.
+    visits: AtomicPtr<[AtomicU64; 3]>,
+    /// What of [`Visits::took`] every processor forgot, or was told to.
+    settled: AtomicU64,
     /// Where the one who tells waits for the threads that were inside.
     followed: (Mutex<()>, Condvar),
     #[cfg(feature = "counts")]
@@ -345,6 +393,10 @@ pub(crate) struct Awake<'a, H: Hypervisor>(
 /// How often the kernel's code leaves a partition for the time before its processors
 /// say how their counter goes with the host's ([`Thread::misses_clock`]).
 const CLOCKS_MISSED: u64 = 32;
+
+/// How many processors that nobody uses are worth another partition ([`Compartment::rest_with_many`]): the
+/// hypervisor keeps more than 2 MiB for them.
+const MANY: usize = 4;
 
 /// The hypervisor's part of a compartment.
 pub(crate) struct Partition<H> {
@@ -479,6 +531,8 @@ impl<H: Hypervisor> Compartment<H> {
             on_the_way: Mutex::default(),
             seats: Seats::default(),
             forgets: AtomicU64::new(0),
+            visits: AtomicPtr::new(std::ptr::null_mut()),
+            settled: AtomicU64::new(0),
             followed: (Mutex::new(()), Condvar::new()),
             #[cfg(feature = "counts")]
             settling: Default::default(),
@@ -507,11 +561,64 @@ impl<H: Hypervisor> Compartment<H> {
         self.settling[which + 1].fetch_add(from.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 
+    /// Counts at `visits` who is in the compartment from here on, for the kernel's code there ([`Visits`]).
+    ///
+    /// # Safety
+    /// No thread runs its code now. The words are there until this is called again or the compartment goes, and
+    /// are reached as atomics alone.
+    #[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
+    pub unsafe fn count_visits(&self, visits: *const [AtomicU64; 3]) {
+        self.visits.store(visits.cast_mut(), Ordering::SeqCst);
+    }
+
+    fn visits(&self) -> Option<Visits<'_>> {
+        // SAFETY: what [`Compartment::count_visits`] was promised.
+        unsafe { self.visits.load(Ordering::SeqCst).as_ref() }.map(Visits)
+    }
+
+    /// Takes the entries that lead to the page at `at` of the compartment out of the tables until
+    /// [`Compartment::show`], and has every processor forget them. The kernel's code finds the thread that
+    /// calls this in the compartment meanwhile: it takes no entry for what the program has.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    pub(crate) fn hide(&self, at: u64) -> Result<(), Error> {
+        let mut ways = self.ways();
+        if let (false, Some(visits)) = (ways.hides, self.visits()) {
+            visits.begin();
+            ways.hides = true;
+        }
+        let hidden = ways.tables.hide(at);
+        ways.hidden.extend(hidden);
+        self.forget_ways(&|| ())
+    }
+
+    /// Has the hidden entries be there again. A thread that did not use them yet hides them once more.
+    fn show(&self, ways: &mut Ways<H::Format>) {
+        ways.show();
+        if let (true, Some(visits)) = (std::mem::take(&mut ways.hides), self.visits()) {
+            visits.end();
+        }
+    }
+
+    /// [`Compartment::show`], for the thread that found what it used.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    pub(crate) fn show_all(&self) {
+        self.show(&mut self.ways());
+    }
+
     /// The partition, or `None` while the compartment rests.
     fn partition(&self) -> RwLockReadGuard<'_, Option<Partition<H>>> {
         self.partition
             .read()
             .unwrap_or_else(|held| held.into_inner())
+    }
+
+    /// Has the hypervisor's partition do `work`, unless the compartment rests: the one that is made next has
+    /// nothing of the threads before it.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn where_it_stands(&self, work: impl FnOnce(&H)) {
+        if let Some(partition) = &*self.partition() {
+            work(&partition.hypervisor);
+        }
     }
 
     /// The partition, made again if the compartment rested.
@@ -597,6 +704,20 @@ impl<H: Hypervisor> Compartment<H> {
         *held = None;
         ways.tables.fold();
         Ok(true)
+    }
+
+    /// Rests although a thread used the compartment within the last `long`, if [`MANY`] of its processors were
+    /// not used for that long and nobody used any within the last `still`: the hypervisor gives back what it
+    /// keeps for a processor only with the whole partition. The next one has as many as are needed then.
+    /// Returns whether the compartment rests now and did not before.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn rest_with_many(&self, long: Duration, still: Duration) -> Result<bool, Error> {
+        let idle = |one: &Partition<H>| one.processors.idle_for(long);
+        // Where processors are bound each goes by itself.
+        if H::BOUND || self.partition().as_ref().map_or(0, idle) < MANY {
+            return Ok(false);
+        }
+        self.rest(still)
     }
 
     /// Folds the page tables again that a change had unfolded, if the compartment still rests.
@@ -869,15 +990,8 @@ impl<H: Hypervisor> Compartment<H> {
             return Err(UNALIGNED);
         }
         let mut ways = self.ways();
-        ways.show();
+        self.show(&mut ways);
         ways.not_given(guest, len);
-        let Ways {
-            tables,
-            blocks,
-            stale,
-            given,
-            ..
-        } = &mut *ways;
         let mut done = 0;
         while done < len {
             let from = at + done;
@@ -885,44 +999,72 @@ impl<H: Hypervisor> Compartment<H> {
             let here = (BLOCK - within).min(len - done);
             let whole = (memory.len - index * BLOCK).min(BLOCK);
             let base = memory.base as usize;
-            let (place, new) = blocks.place(base, index, whole).ok_or(FULL)?;
+            let (place, new) = (ways.blocks.place(base, index, whole)).ok_or(FULL)?;
             if new {
                 let start = memory.base.add((index * BLOCK) as usize);
                 self.attach(place, start, whole as usize, memory.write)?;
             }
-            let first = place + within;
-            let table = |at, table, len| {
-                if at + len as u64 > H::Format::TABLES_END {
-                    return Err(FULL);
-                }
-                // SAFETY: a table's memory lives as long as `tables`, as the fixed pages do, or
-                // until a rest, after which the host is told of the new one.
-                unsafe { self.attach(at, table, len, true) }
-            };
-            let mut kept = 0;
-            tables.put(
-                guest + done,
-                here / PAGE,
-                |page| H::Format::page_entry(first + page * PAGE, access),
-                table,
-                |before, now| {
-                    *stale |= H::Format::takes_away(before, now);
-                    kept += u64::from(H::Format::leads_to(before) == H::Format::leads_to(now));
-                },
-            )?;
-            // Pages that were there already, with another access, were taken up then.
-            if kept * PAGE < here {
-                given.push(Given {
-                    guest: guest + done,
-                    at: first,
-                    len: here,
-                    write: access.write,
-                });
-                if given.len() == GIVEN {
-                    self.take_up(given);
-                }
-            }
+            self.lead(&mut ways, guest + done, place + within, here, access)?;
             done += here;
+        }
+        Ok(())
+    }
+
+    /// As [`Compartment::attach_part`], for memory that is attached at `at` of the compartment already, or
+    /// whose addresses are ([`Compartment::attach_addresses`]).
+    pub fn attach_there(&self, guest: u64, at: u64, len: u64, access: Access) -> Result<(), Error> {
+        debug_assert!(guest + len <= H::Format::USER_END);
+        let mut ways = self.ways();
+        self.show(&mut ways);
+        ways.not_given(guest, len);
+        self.lead(&mut ways, guest, at, len, access)
+    }
+
+    /// Has the page tables lead from the `len` bytes at `guest` to those at `at` of the compartment.
+    fn lead(
+        &self,
+        ways: &mut Ways<H::Format>,
+        guest: u64,
+        at: u64,
+        len: u64,
+        access: Access,
+    ) -> Result<(), Error> {
+        let Ways {
+            tables,
+            stale,
+            given,
+            ..
+        } = ways;
+        let table = |at, table, len| {
+            if at + len as u64 > H::Format::TABLES_END {
+                return Err(FULL);
+            }
+            // SAFETY: a table's memory lives as long as `tables`, as the fixed pages do, or
+            // until a rest, after which the host is told of the new one.
+            unsafe { self.attach(at, table, len, true) }
+        };
+        let mut kept = 0;
+        tables.put(
+            guest,
+            len / PAGE,
+            |page| H::Format::page_entry(at + page * PAGE, access),
+            table,
+            |before, now| {
+                *stale |= H::Format::takes_away(before, now);
+                kept += u64::from(H::Format::leads_to(before) == H::Format::leads_to(now));
+            },
+        )?;
+        // Pages that were there already, with another access, were taken up then.
+        if kept * PAGE < len {
+            given.push(Given {
+                guest,
+                at,
+                len,
+                write: access.write,
+            });
+            if given.len() == GIVEN {
+                self.take_up(given);
+            }
         }
         Ok(())
     }
@@ -931,25 +1073,63 @@ impl<H: Hypervisor> Compartment<H> {
     /// [`Compartment::settle`].
     pub fn detach_part(&self, guest: u64, len: u64) {
         let mut ways = self.ways();
-        ways.show();
+        self.show(&mut ways);
         ways.not_given(guest, len);
         let Ways { tables, stale, .. } = &mut *ways;
         tables.take(guest, guest + len, |_| *stale = true);
     }
 
+    /// As [`Compartment::detach_part`] of bytes that are all attached, but for what the kernel's code took out of the
+    /// tables itself and could not say.
+    pub fn detach_all_of(&self, guest: u64, len: u64) {
+        let mut ways = self.ways();
+        self.show(&mut ways);
+        ways.not_given(guest, len);
+        ways.stale |= ways.tables.gone(guest, guest + len);
+    }
+
     /// The kernel's code wrote the entries of the `len` bytes at `guest` into the tables itself.
     pub fn noted(&self, guest: u64, len: u64) {
         let mut ways = self.ways();
-        ways.show();
+        self.show(&mut ways);
         ways.tables.noted(guest, len / PAGE);
     }
 
-    /// The kernel's code may attach others of the piece that the page at `guest` is in, as that one is
-    /// ([`Tables::has_room`]).
-    pub fn has_room(&self, guest: u64) {
+    /// The kernel's code took the `len` bytes at `guest` out of the tables itself, all of which were in them.
+    pub fn taken(&self, guest: u64, len: u64) {
         let mut ways = self.ways();
-        ways.show();
+        self.show(&mut ways);
+        ways.tables.taken(guest, len / PAGE);
+    }
+
+    /// Takes the tables that nothing is in any more since [`Compartment::taken`] out of those above them. The
+    /// kernel's code writes no entry meanwhile, and what it wrote is noted.
+    pub fn tidy(&self) {
+        let mut ways = self.ways();
+        self.show(&mut ways);
+        ways.stale |= ways.tables.tidy();
+    }
+
+    /// The kernel's code may attach others of the piece that the page at `guest` is in, as that one is
+    /// ([`Tables::has_room`]). With `fill` those behind it in the piece are taken up with what was attached
+    /// since the last settling: they come to be by that, and the code finds them there.
+    pub fn has_room(&self, guest: u64, fill: bool) {
+        let mut ways = self.ways();
+        self.show(&mut ways);
         ways.tables.has_room(guest);
+        let Some(at) = ways.tables.leads(guest).filter(|_| fill) else {
+            return;
+        };
+        let (from, end) = (at + PAGE, at - at % dsx_memory::VIEW + dsx_memory::VIEW);
+        if from < end {
+            // The program has them nowhere yet, so nothing that goes from an address of its takes them back.
+            ways.given.push(Given {
+                guest: H::Format::USER_END,
+                at: from,
+                len: end - from,
+                write: true,
+            });
+        }
     }
 
     /// Returns once no thread reaches what was detached or replaced before. One that runs its
@@ -964,6 +1144,11 @@ impl<H: Hypervisor> Compartment<H> {
     pub fn settle_after(&self, asked: &dyn Fn()) -> Result<(), Error> {
         let mut ways = self.ways();
         self.take_up(&mut ways.given);
+        // What the kernel's code took away with another thread there is in the changes too, and the entries say so
+        // already: that a processor may remember more than they is seen by this alone.
+        if let Some(took) = self.visits().map(Visits::took) {
+            ways.stale |= self.settled.swap(took, Ordering::SeqCst) != took;
+        }
         if std::mem::take(&mut ways.stale) {
             self.forget_ways(asked)?;
             ways.tables.forgotten();
@@ -989,9 +1174,25 @@ impl<H: Hypervisor> Compartment<H> {
         Ok(())
     }
 
+    /// The pages of `memory` go, which nothing is attached from any more, and others come to the same
+    /// addresses, as when the process goes on with another program. The blocks of it stay where they are when
+    /// they are few: the hypervisor finds what is at the addresses then, as with a page that went and
+    /// came. To take a block away and attach it again takes the host longer than a call of the kernel's.
+    pub fn empties(&self, memory: Memory) -> Result<(), Error> {
+        /// A page of the hypervisor's own tables stays for each, 64 KiB at most.
+        const FEW: usize = 16;
+        let there = (self.ways().blocks).count(memory.base as usize);
+        match there <= FEW {
+            true => Ok(()),
+            false => self.release(memory),
+        }
+    }
+
     /// Gives the host back the page tables of a compartment that nothing is attached in any more. They
     /// are made again with the next entry.
     pub fn shed(&self) -> Result<(), Error> {
+        self.settle()?;
+        self.tidy();
         self.settle()?;
         let mut ways = self.ways();
         let gone = ways.tables.shed();
@@ -1011,6 +1212,8 @@ impl<H: Hypervisor> Compartment<H> {
             compartment: self,
             seat: self.seats.seat()?,
             forgets: std::cell::Cell::default(),
+            #[cfg(target_arch = "x86_64")]
+            tables: std::cell::Cell::default(),
             affinity: PhantomData,
             #[cfg(feature = "counts")]
             left_for_host: std::cell::Cell::default(),
@@ -1106,6 +1309,9 @@ pub struct Thread<'a, H: Hypervisor> {
     seat: Arc<Seat<H::Saved>>,
     /// What [`Thread::forgets_itself`] said, until its code ran or was given registers.
     forgets: std::cell::Cell<bool>,
+    /// What [`Thread::goes_by`] said.
+    #[cfg(target_arch = "x86_64")]
+    tables: std::cell::Cell<Option<std::ptr::NonNull<[u64; 2]>>>,
     affinity: PhantomData<H::Affinity>,
     #[cfg(feature = "counts")]
     left_for_host: std::cell::Cell<u64>,
@@ -1198,13 +1404,24 @@ impl<H: Hypervisor> Thread<'_, H> {
         })
     }
 
+    /// The processors that no thread has any more are as this thread's is ([`Processors::blank`]).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn blanks_others(&self) -> Result<(), Error> {
+        let held = self.sit()?;
+        let one = held.partition();
+        one.processors.blank(&one.hypervisor, held.index)
+    }
+
     /// Runs the thread's code until it leaves the compartment for a reason of its own.
     pub fn run(&mut self) -> Result<H::Left, Error> {
         let compartment = self.compartment;
         let held = self.sit()?;
         let processor = held.processor();
         processor.inside.store(true, Ordering::SeqCst);
+        let visits = compartment.visits();
+        visits.inspect(|visits| visits.begin());
         let left = self.run_inside(&held);
+        visits.inspect(|visits| visits.end());
         processor.inside.store(false, Ordering::SeqCst);
         #[cfg(feature = "counts")]
         self.counts_hypervisor(&held);
@@ -1220,14 +1437,16 @@ impl<H: Hypervisor> Thread<'_, H> {
     fn follow(&self, held: &Held<H>) -> Result<(), Error> {
         let processor = held.processor();
         let told = self.compartment.forgets.load(Ordering::SeqCst);
+        let took = self.compartment.visits().map_or(0, Visits::took);
         if processor.outdated.load(Ordering::Relaxed)
+            || processor.forgot_took.load(Ordering::Relaxed) != took
             || processor.forgot.load(Ordering::Relaxed) != told
         {
             let hypervisor = &held.partition().hypervisor;
             // Code that is to do it itself first needs nobody to have the processor do it.
             while let Some(at) = match self.forgets.get() {
-                true => None,
-                false => hypervisor.forget(held.index)?,
+                true if hypervisor.forgets_with_tables(held.index) => None,
+                _ => hypervisor.forget(held.index)?,
             } {
                 // The fixed pages are attached for as long as the compartment exists.
                 if self.compartment.attach_late(held.partition(), at)? != Some(true) {
@@ -1238,8 +1457,14 @@ impl<H: Hypervisor> Thread<'_, H> {
                 }
             }
             processor.outdated.store(false, Ordering::Relaxed);
+            processor.forgot_took.store(took, Ordering::Relaxed);
             processor.forgot.store(told, Ordering::SeqCst);
             self.compartment.moved();
+        }
+        #[cfg(target_arch = "x86_64")]
+        if let Some(tables) = self.tables.get() {
+            // SAFETY: the words are there as long as the thread, whose code does not run.
+            unsafe { tables.write_volatile(held.partition().hypervisor.tables(held.index)) };
         }
         let clock = H::clock();
         let now = u64::from(clock);
@@ -1405,6 +1630,17 @@ impl<H: Hypervisor> Thread<'_, H> {
         self.forgets.set(true);
     }
 
+    /// The thread's code takes what it gives the processor to change its page tables from `words`: first
+    /// the guest kernel's, then the process's ([`Hypervisor::tables`]). They are written before each run,
+    /// since they are another processor's as the thread comes to one.
+    ///
+    /// # Safety
+    /// `words` stay valid as long as the thread is there, and nobody else writes them.
+    #[cfg(target_arch = "x86_64")]
+    pub unsafe fn goes_by(&self, words: std::ptr::NonNull<[u64; 2]>) {
+        self.tables.set(Some(words));
+    }
+
     pub fn get(&self, registers: &[H::Reg]) -> Result<Vec<u64>, Error> {
         let held = self.sit()?;
         held.partition().hypervisor.get(held.index, registers)
@@ -1443,6 +1679,7 @@ impl<H: Hypervisor> Drop for Thread<'_, H> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::processors::AT_ONCE;
     use crate::x86_64::{TABLES_AT, X64};
     use crate::Pages;
     use std::cell::{Cell, RefCell};
@@ -1456,6 +1693,8 @@ mod tests {
     thread_local! {
         static MEANWHILE: RefCell<Option<Meanwhile>> = const { RefCell::new(None) };
         static MADE: Cell<u32> = const { Cell::new(0) };
+        /// What a test does as a processor is made.
+        static MAKING: RefCell<Option<Meanwhile>> = const { RefCell::new(None) };
         /// The most processors of a partition, and whether the host refuses to make one.
         static MOST: Cell<u32> = const { Cell::new(1) };
         static REFUSES: Cell<bool> = const { Cell::new(false) };
@@ -1468,6 +1707,8 @@ mod tests {
         static TAKEN_UP: RefCell<Vec<TakenUp>> = const { RefCell::new(Vec::new()) };
         /// The processors that ran an instruction of the compartment's own.
         static PASSES: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+        /// How often a processor was told to forget.
+        static FORGOT: Cell<u32> = const { Cell::new(0) };
     }
 
     /// A hypervisor that runs nothing, whose processors are bound to a host thread or not.
@@ -1484,6 +1725,7 @@ mod tests {
         const BOUND: bool = BOUND;
         const FORGETS_FIRST: bool = false;
         const LATER_ONES_REMEMBER: bool = !BOUND;
+        const FORGETS_FOR_ANOTHER: bool = true;
         const GRAIN: u64 = PAGE;
 
         fn available() -> bool {
@@ -1510,6 +1752,9 @@ mod tests {
             Ok(())
         }
         fn make(&self, _: u32) -> Result<(), Error> {
+            if let Some(meanwhile) = MAKING.take() {
+                meanwhile();
+            }
             match REFUSES.get() {
                 true => Err(Error {
                     call: "making a processor",
@@ -1534,7 +1779,15 @@ mod tests {
             Ok(Ran::Left(()))
         }
         fn forget(&self, _: u32) -> Result<Option<u64>, Error> {
+            FORGOT.set(FORGOT.get() + 1);
             Ok(None)
+        }
+        fn forgets_with_tables(&self, _: u32) -> bool {
+            true
+        }
+        #[cfg(target_arch = "x86_64")]
+        fn tables(&self, _: u32) -> [u64; 2] {
+            [0; 2]
         }
         fn passes(&self, index: u32) -> Result<Option<u64>, Error> {
             PASSES.with_borrow_mut(|passes| passes.push(index));
@@ -1565,6 +1818,47 @@ mod tests {
         fn set_area(&self, _: u32, _: &[u8]) -> Result<(), Error> {
             Ok(())
         }
+    }
+
+    /// The next program's pages are in the blocks that the last one's were in, unless those were many. What
+    /// is released goes in any case.
+    #[test]
+    fn x_nfr4_the_blocks_of_a_processs_own_memory_stay_for_its_next_program() {
+        let made =
+            Compartment::<Fake<false>>::new(SyscallTrap::Target, Ways::new(1 << 40)).unwrap();
+        // Nobody touches it: only where it would be counts.
+        let memory = Memory {
+            base: (1usize << 40) as *mut u8,
+            len: 64 * BLOCK,
+            write: true,
+        };
+        let guest = 1 << 30;
+        let blocks = || {
+            let mut regions = made.attached_from(0);
+            regions.retain(|&(_, len)| len == BLOCK);
+            regions
+        };
+        let program = |count: u64| {
+            for block in 0..count {
+                let to = guest + block * PAGE;
+                // SAFETY: the compartment runs nothing.
+                unsafe { made.attach_part(to, memory, block * BLOCK, PAGE, Access::READ) }.unwrap();
+            }
+            made.detach_part(guest, count * PAGE);
+            made.settle().unwrap();
+        };
+        let none = blocks().len();
+        program(16);
+        let few = blocks();
+        assert_eq!(few.len(), none + 16);
+        made.empties(memory).unwrap();
+        assert_eq!(blocks(), few);
+        program(17);
+        made.empties(memory).unwrap();
+        assert_eq!(blocks().len(), none);
+        program(3);
+        made.release(memory).unwrap();
+        assert_eq!(blocks().len(), none);
     }
 
     /// A process gets pages of its own from wherever the kernel had one free. They are taken up
@@ -1609,6 +1903,46 @@ mod tests {
         made.release(memory).unwrap();
         made.settle().unwrap();
         assert!(TAKEN_UP.take().is_empty(), "nothing new, and nothing gone");
+    }
+
+    /// A process that goes on to touch new memory has the rest of its piece taken up with the page that it is told
+    /// of, in the same call, and none of those before that page.
+    #[test]
+    fn nfr4_the_rest_of_a_piece_is_taken_up_with_the_page_that_has_room() {
+        const VIEW: u64 = dsx_memory::VIEW;
+        let made =
+            Compartment::<Fake<false>>::new(SyscallTrap::Target, Ways::new(1 << 40)).unwrap();
+        let mut pages = Pages::new(48);
+        let start = pages.bytes_mut().as_mut_ptr();
+        let memory = Memory {
+            base: start.wrapping_add(start.align_offset(VIEW as usize)),
+            len: 2 * VIEW,
+            write: true,
+        };
+        let guest = 1 << 30;
+        for (fill, page, calls) in [(false, 3, vec![1]), (true, 4, vec![1, 11])] {
+            // SAFETY: the pages are kept beside the compartment.
+            unsafe {
+                made.attach_part(guest, memory, VIEW + page * PAGE, PAGE, Access::READ_WRITE)
+            }
+            .unwrap();
+            made.has_room(guest, fill);
+            made.settle().unwrap();
+            let taken = TAKEN_UP.take();
+            assert_eq!(taken.len(), 1);
+            let lens: Vec<u64> = taken[0].0.iter().map(|&(_, len)| len / PAGE).collect();
+            assert_eq!(lens, calls);
+            let first = taken[0].0[0].0;
+            assert_eq!(first % VIEW, page * PAGE);
+            assert!(taken[0].0[1..].iter().all(|&(at, _)| at == first + PAGE));
+        }
+        // Nothing is behind the last one, and nowhere is no room.
+        made.has_room(guest + PAGE, true);
+        // SAFETY: as above.
+        unsafe { made.attach_part(guest, memory, VIEW - PAGE, PAGE, Access::READ_WRITE) }.unwrap();
+        made.has_room(guest, true);
+        made.settle().unwrap();
+        assert_eq!(TAKEN_UP.take()[0].0.len(), 1);
     }
 
     /// What was attached while the compartment rested, or before, is the partition's before the hypervisor
@@ -1679,6 +2013,43 @@ mod tests {
         }
     }
 
+    /// The kernel's code takes a right away in the page tables itself where nobody else is in the compartment. A
+    /// thread that comes after has its processor forget before it runs, once, and who is there is counted. What it
+    /// changed with another thread there is waited for with the process's next changes.
+    #[test]
+    fn nfr4_what_the_kernels_code_took_by_itself_is_forgotten_by_whoever_runs_next() {
+        let (compartment, _page) = with_a_page::<false>();
+        let visits = [const { AtomicU64::new(0) }; 3];
+        // SAFETY: nothing runs, and the words outlive the compartment's last use of them below.
+        unsafe { compartment.count_visits(&visits) };
+        let seen = || [0, 1, 2].map(|word: usize| visits[word].load(Ordering::SeqCst));
+        let mut thread = compartment.thread().unwrap();
+        thread.run().unwrap();
+        assert_eq!(seen(), [1, 1, 0]);
+        FORGOT.set(0);
+        thread.run().unwrap();
+        assert_eq!(FORGOT.get(), 0, "nothing went");
+        visits[2].store(1, Ordering::SeqCst);
+        thread.run().unwrap();
+        thread.run().unwrap();
+        assert_eq!((FORGOT.get(), seen()), (1, [4, 4, 1]));
+        // One that looks for the page it touched counts as there until the entries are.
+        compartment.hide(0).unwrap();
+        compartment.hide(0).unwrap();
+        assert_eq!(seen(), [5, 4, 1]);
+        compartment.show_all();
+        assert_eq!(seen(), [5, 5, 1]);
+        let told = || compartment.forgets.load(Ordering::SeqCst);
+        compartment.settle().unwrap();
+        let before = told();
+        compartment.settle().unwrap();
+        assert_eq!(told(), before);
+        visits[2].store(2, Ordering::SeqCst);
+        compartment.settle().unwrap();
+        assert_eq!(told(), before + 1);
+        drop(thread);
+    }
+
     /// Threads that run one after another at once have a processor each, unless the host has nothing
     /// left for one more: then they share, and the process goes on.
     #[test]
@@ -1704,27 +2075,103 @@ mod tests {
     #[test]
     fn x_fr2_a_processor_that_is_made_later_runs_after_one_that_was_there_did() {
         MOST.set(2);
-        // A thread takes the other one's processor when that rested for long, as on a busy computer.
-        let two = (0..1000).any(|_| {
-            let (compartment, _page) = with_a_page::<false>();
-            let mut first = compartment.thread().unwrap();
-            let mut second = compartment.thread().unwrap();
-            first.run().unwrap();
-            first.run().unwrap();
-            assert!(PASSES.take().is_empty(), "there is no later one");
-            second.run().unwrap();
-            if compartment.processors() < 2 {
-                assert!(PASSES.take().is_empty());
-                return false;
-            }
-            assert_eq!(PASSES.take(), [0]);
-            for thread in [&mut first, &mut second] {
+        let (compartment, _page) = with_a_page::<false>();
+        let mut first = compartment.thread().unwrap();
+        let mut second = compartment.thread().unwrap();
+        first.run().unwrap();
+        first.run().unwrap();
+        // The second is made while the first is used.
+        drop((first.sit().unwrap(), second.sit().unwrap()));
+        assert_eq!(compartment.processors(), 2);
+        assert!(PASSES.take().is_empty(), "nothing ran on the later one");
+        second.run().unwrap();
+        assert_eq!(PASSES.take(), [0]);
+        for thread in [&mut first, &mut second] {
+            thread.run().unwrap();
+        }
+        assert!(PASSES.take().is_empty(), "it is over");
+    }
+
+    /// The hypervisor keeps memory for each processor. With as many as the host runs threads at once, those
+    /// that rest go round, however short that was, and only a thread that finds all in use has one more.
+    #[test]
+    fn nfr1_no_more_processors_than_the_host_runs_threads_at_once_unless_all_are_used() {
+        MOST.set(8);
+        AT_ONCE.set(Some(2));
+        let (compartment, _page) = with_a_page::<false>();
+        let mut threads = [(); 6].map(|()| compartment.thread().unwrap());
+        drop((threads[0].sit().unwrap(), threads[1].sit().unwrap()));
+        for _ in 0..50 {
+            for thread in &mut threads {
                 thread.run().unwrap();
             }
-            assert!(PASSES.take().is_empty(), "it is over");
-            true
-        });
-        assert!(two, "the threads always shared a processor");
+        }
+        assert_eq!(compartment.processors(), 2);
+        let used = (threads[0].sit().unwrap(), threads[1].sit().unwrap());
+        // It may have what the other two wait for.
+        drop(threads[2].sit().unwrap());
+        assert_eq!(compartment.processors(), 3);
+        drop(used);
+    }
+
+    /// To make a processor takes the host milliseconds. A thread that needs one meanwhile has the first that
+    /// comes to rest.
+    #[test]
+    fn nfr4_a_processor_that_rests_is_had_while_another_one_is_made() {
+        MOST.set(8);
+        let (compartment, _page) = with_a_page::<false>();
+        // What a test does as a processor is made outlives what borrows the compartment.
+        let compartment: &'static Compartment<_> = Box::leak(Box::new(compartment));
+        let [first, second, mut third] = [(); 3].map(|()| compartment.thread().unwrap());
+        let first: &'static Thread<'_, _> = Box::leak(Box::new(first));
+        let used = first.sit().unwrap();
+        MAKING.set(Some(Box::new(move || {
+            drop(used);
+            third.run().unwrap();
+            assert_eq!(compartment.processors(), 1);
+        })));
+        assert_eq!(second.sit().unwrap().index, 1);
+        assert!(MAKING.take().is_none());
+        assert_eq!(compartment.processors(), 2);
+    }
+
+    /// The hypervisor gives back what it keeps for processors only with the partition. So one that has many that
+    /// nobody uses goes once the process is still for a moment, though some of its threads work.
+    #[test]
+    fn nfr1_a_partition_with_many_unused_processors_goes_while_threads_work() {
+        const LONG: Duration = Duration::from_millis(50);
+        MOST.set(8);
+        let (compartment, _page) = with_a_page::<false>();
+        let mut threads = [(); 6].map(|()| compartment.thread().unwrap());
+        drop(threads.each_ref().map(|thread| thread.sit().unwrap()));
+        assert_eq!(compartment.processors(), 6);
+        assert_eq!(
+            compartment.rest_with_many(Duration::from_secs(3600), Duration::ZERO),
+            Ok(false),
+            "they were just used"
+        );
+        std::thread::sleep(LONG);
+        threads[0].run().unwrap();
+        let used = threads[0].sit().unwrap();
+        assert_eq!(
+            compartment.rest_with_many(LONG, Duration::ZERO),
+            Ok(false),
+            "a thread works"
+        );
+        drop(used);
+        assert_eq!(
+            compartment.rest_with_many(LONG, Duration::from_secs(3600)),
+            Ok(false),
+            "it is not still"
+        );
+        assert_eq!(compartment.rest_with_many(LONG, Duration::ZERO), Ok(true));
+        assert!(compartment.rests());
+
+        // A few are not worth it.
+        threads[0].run().unwrap();
+        std::thread::sleep(LONG);
+        assert_eq!(compartment.rest_with_many(LONG, Duration::ZERO), Ok(false));
+        assert_eq!(compartment.processors(), 1);
     }
 
     /// A thread that begins to run need not wait for one that runs already. Whoever took something

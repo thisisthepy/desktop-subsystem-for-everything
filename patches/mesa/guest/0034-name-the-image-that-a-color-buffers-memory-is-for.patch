@@ -1,0 +1,27 @@
+diff --git a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+index 091fab3..40ec92a 100644
+--- a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
++++ b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+@@ -4421,6 +4421,22 @@ VkResult ResourceTracker::on_vkAllocateMemory(void* context, VkResult input_resu
+ #if defined(VK_USE_PLATFORM_ANDROID_KHR) || DETECT_OS_LINUX
+     shouldPassThroughDedicatedAllocInfo &= !requestedMemoryIsHostVisible;
+ #endif  // VK_USE_PLATFORM_FUCHSIA
++    // Memory that is a hardware buffer's or a dma-buf's is a ColorBuffer's on the host, whose own
++    // type the host takes, whatever type is asked for here. That memory may be dedicated to the
++    // ColorBuffer's image, and a driver may take it for nothing but an image then: Dozen opens it as
++    // a heap where none is named, and refuses it. The host leaves the image out where it is not used.
++#ifdef VK_USE_PLATFORM_ANDROID_KHR
++    constexpr VkExternalMemoryHandleTypeFlags kColorBufferHandle =
++        VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
++#else
++    constexpr VkExternalMemoryHandleTypeFlags kColorBufferHandle =
++        VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++#endif
++    const bool isColorBufferMemory =
++        importAhbInfoPtr || importFdInfoPtr ||
++        (exportAllocateInfoPtr && (exportAllocateInfoPtr->handleTypes & kColorBufferHandle));
++    shouldPassThroughDedicatedAllocInfo |= isColorBufferMemory && dedicatedAllocInfoPtr &&
++                                           dedicatedAllocInfoPtr->image != VK_NULL_HANDLE;
+ 
+     if (shouldPassThroughDedicatedAllocInfo && dedicatedAllocInfoPtr) {
+         dedicatedAllocInfo = vk_make_orphan_copy(*dedicatedAllocInfoPtr);

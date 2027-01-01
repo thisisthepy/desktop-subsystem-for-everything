@@ -111,8 +111,14 @@ fn l_fr14_an_exported_distribution_is_the_same_under_another_name() {
     let before = look(&shell);
     let file = shell.state.join("own.tar.gz");
     let file = file.to_str().unwrap().to_owned();
-    // It runs, and ends for this, with DSL. Then DSL runs for the export alone.
-    must(&shell, &["export", &shell.id, &file, "--gzip"]);
+    // It runs, and nobody here says that it may end: it goes on.
+    shell.script("touch /run/still-there");
+    let refused = dsl(&shell, &["export", &shell.id, &file, "--gzip"]);
+    assert!(!refused.status.success() && !Path::new(&file).exists());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("--stop"));
+    shell.script("[ -e /run/still-there ]");
+    // It ends for this, with DSL. Then DSL runs for the export alone.
+    must(&shell, &["export", &shell.id, &file, "--gzip", "--stop"]);
     std::fs::remove_file(&file).unwrap();
     must(&shell, &["export", &shell.id, &file, "--gzip"]);
     must(&shell, &["import", "copied", &file]);

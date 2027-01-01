@@ -88,6 +88,15 @@ impl Entrance {
     pub const STATE: u64 = 0;
 }
 
+/// What a processor of the kernel's sleeps on, or a program's thread in its place ([`Spaces::kernel_rings`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ring {
+    /// The host's number of it in this process.
+    pub number: usize,
+    /// Programs' threads sleep on it: a guest's process has to be let wait for it, and not only set it.
+    pub is_slept_on: bool,
+}
+
 /// What the kernel's host does for the address spaces of the guest's processes. The kernel
 /// calls it from its own thread, with a space named by the number [`Spaces::open`] gave.
 pub trait Spaces: Sync {
@@ -102,6 +111,11 @@ pub trait Spaces: Sync {
         false
     }
 
+    /// Which kind of its indirect branches and returns the kernel's image is to use, by the image's numbers
+    /// ([`crate::image::Image::uses_branches`]). 0 are the processor's own instructions, for a host where no
+    /// program shares a compartment with the kernel's code, and for a processor that needs no others.
+    fn branches(&self) -> u32;
+
     /// The kernel's memory is at `place` in this process, for a host that runs its code in the guest's
     /// processes ([`Spaces::runs_kernel`]). `false` when it has no place there: the kernel does not
     /// start then.
@@ -110,10 +124,13 @@ pub trait Spaces: Sync {
     }
 
     /// The kernel's code in a compartment may have an interrupt for a processor that sleeps. Processor n
-    /// sleeps on the event of this process whose handle is `rings[n]`, which is good for as long as the
+    /// sleeps on the event of this process whose number is that of `rings[n]`, which is good for as long as the
     /// kernel runs: the guest's processes started from here on are to set it when that code halts with n
     /// (`dsx_syscall::Exit::Rings`). `false` where they do not.
-    fn kernel_rings(&self, _rings: &[usize]) -> bool {
+    ///
+    /// Where programs' threads may carry processors as many handles follow, on which the threads sleep that do, and
+    /// one more, for a time that is asked for before the one that the kernel's process sleeps until.
+    fn kernel_rings(&self, _rings: &[Ring]) -> bool {
         false
     }
 
@@ -540,6 +557,9 @@ pub trait Spaces: Sync {
         0
     }
 
+    /// `task` waited for something else than a process, and that is there: [`Spaces::woken`] gives it.
+    fn wakes(&self, _task: u64) {}
+
     /// What the host calls once a task waits no more ([`Spaces::wait`]): it has the kernel ask
     /// [`Spaces::woken`] and [`Spaces::rung`] which. Called once, before any thread runs.
     fn on_wake(&self, _wake: Box<dyn Fn() + Send + Sync>) {}
@@ -881,9 +901,12 @@ pub trait Spaces: Sync {
 /// What a process is to the user of the guest, as the guest's own manager of its programs says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum State {
-    /// The user notices it: it shows a window, or plays what they hear. Each process begins so.
+    /// The user works with it. Each process begins so.
     #[default]
     Front,
+    /// The user notices it beside the one they work with: it shows another window, or plays what they
+    /// hear, or serves one that does.
+    Noticed,
     /// It works where the user does not notice it.
     Background,
     /// It does nothing, and is kept to start fast.
@@ -891,6 +914,9 @@ pub enum State {
     /// It is a part of the guest that works for every program, and shows and plays nothing itself.
     /// It goes as fast as one in front, whose calls it answers.
     Unseen,
+    /// It has windows, of which the user sees none, and it is not heard. A guest that says nothing else of its
+    /// processes says this one.
+    Away,
 }
 
 impl State {
@@ -900,6 +926,8 @@ impl State {
             0 => State::Front,
             1 => State::Background,
             3 => State::Unseen,
+            4 => State::Noticed,
+            5 => State::Away,
             _ => State::Cached,
         }
     }
@@ -1115,6 +1143,10 @@ pub const WHOLE: (u64, u64) = (0, 1 << 48);
 impl Spaces for NoSpaces {
     fn begin(&self, _memory: &Arc<Pool>) {}
 
+    fn branches(&self) -> u32 {
+        0
+    }
+
     /// No process of a host's runs, and none ends.
     fn on_gone(&self, _gone: Box<dyn Fn() + Send + Sync>) {}
 
@@ -1255,6 +1287,10 @@ impl Spaces for Recorded {
         if self.keeps_owners {
             let _ = (self.owners).set((memory.clone(), Owners::beside(memory)));
         }
+    }
+
+    fn branches(&self) -> u32 {
+        0
     }
 
     /// No process of a host's runs, and none ends.

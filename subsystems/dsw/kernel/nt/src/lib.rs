@@ -18,10 +18,12 @@
 //! - [`space`]: the guest's memory and the tables of the kernel's addresses.
 //! - [`linked`]: the kernel and its libraries in the guest's memory, each knowing where the others are.
 //! - [`acpi`]: what the computer has, in the tables an NT kernel looks for.
+//! - [`computer`]: what the computer says of itself, which programs look for.
 //! - [`processor`]: what the processor begins with, and its registers that no hypervisor knows.
 //! - [`firmware`]: the services of the firmware that the kernel finds, and its map of memory.
 //! - [`drivers`]: which drivers are there before the kernel can read a disk.
 //! - [`disk`]: the disk that the guest starts from, and our driver of it.
+//! - [`screen`]: what the guest shows, and our driver of it.
 //! - [`handed`]: what the loader hands the kernel.
 //! - [`start`]: all of it, and running the kernel.
 
@@ -29,23 +31,29 @@ pub mod acpi;
 pub mod api_sets;
 pub mod bytes;
 pub mod closed;
+pub mod computer;
 pub mod disk;
 pub mod drivers;
 pub mod firmware;
 pub mod handed;
 pub mod hive;
+pub mod input;
+pub mod link;
 pub mod linked;
 pub mod logged;
 pub mod made;
 pub mod pe;
 pub mod processor;
 pub mod release;
+pub mod screen;
 pub mod settings;
 pub mod space;
 pub mod start;
 pub mod symbols;
 #[cfg(test)]
 mod testing;
+pub mod traced;
+pub mod unit;
 pub mod whole;
 pub mod zone;
 

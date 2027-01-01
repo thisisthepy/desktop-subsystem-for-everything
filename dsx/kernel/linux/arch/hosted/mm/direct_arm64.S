@@ -9,12 +9,18 @@
  * inside is in hosted_direct_ways, with the place to go on at from there. The registers say at each of
  * them what is done, and nothing is on the stack.
  *
- * ldtr and sttr have the program's rights in EL1, so nothing is opened and nothing is to be closed.
+ * ldtr and sttr have the program's rights in EL1, so nothing is opened and nothing is to be closed. The word
+ * that is changed in one step has instructions of EL1's own rights, and what keeps those off is turned off
+ * for them. Code that leaves the compartment there needs nothing turned on again: it does not come back
+ * before the call is over, and the next exception does so itself.
  */
 
 #include <linux/linkage.h>
 
 #include <asm/door.h>
+
+/* SCTLR_EL1's bit without which an exception to EL1 turns on what keeps it off a program's memory (PAN). */
+#define SPAN	23
 
 .macro WAY begin:req, end:req, fixup:req
 	.pushsection .rodata.hosted_direct, "a", %progbits
@@ -161,13 +167,19 @@ SYM_FUNC_START(hosted_direct_word)
 	mov	w7, #0
 .Lword_begin:
 	INSIDE	x3, w4, .Lword_not
+	/* Where an exception turned PAN on, it is off for these alone. */
+	mrs	x8, sctlr_el1
+	tbnz	x8, #SPAN, 1f
+	.inst	0xd500409f				/* msr pan, #0 */
 1:	ldaxr	w6, [x0]
 	cmp	w6, w5
 	b.ne	2f
 	stlxr	w7, w2, [x0]
 .Lword_tried:
 	cbnz	w7, 1b
-2:	dmb	ish
+2:	tbnz	x8, #SPAN, 3f
+	.inst	0xd500419f				/* msr pan, #1 */
+3:	dmb	ish
 .Lword_end:
 	str	w6, [x1]
 	mov	w0, #1
@@ -268,6 +280,79 @@ SYM_FUNC_START(hosted_direct_forget)
 	ret
 SYM_FUNC_END(hosted_direct_forget)
 	WAY	.Lforget_begin, .Lforget_end, hosted_direct_not
+
+/*
+ * bool hosted_direct_save(struct fpsimd_context *record, const u32 *state)
+ *
+ * The thread's floating point and vector registers behind the head of `record`. False outside of a
+ * compartment, where they are another thread's, and where the thread left before all was written.
+ */
+SYM_FUNC_START(hosted_direct_save)
+.Lsave_begin:
+	INSIDE	x1, w2, .Lsave_not
+	mrs	x2, fpsr
+	mrs	x3, fpcr
+	stp	w2, w3, [x0, #8]
+	stp	q0, q1, [x0, #16]
+	stp	q2, q3, [x0, #48]
+	stp	q4, q5, [x0, #80]
+	stp	q6, q7, [x0, #112]
+	stp	q8, q9, [x0, #144]
+	stp	q10, q11, [x0, #176]
+	stp	q12, q13, [x0, #208]
+	stp	q14, q15, [x0, #240]
+	stp	q16, q17, [x0, #272]
+	stp	q18, q19, [x0, #304]
+	stp	q20, q21, [x0, #336]
+	stp	q22, q23, [x0, #368]
+	stp	q24, q25, [x0, #400]
+	stp	q26, q27, [x0, #432]
+	stp	q28, q29, [x0, #464]
+	stp	q30, q31, [x0, #496]
+.Lsave_end:
+	mov	w0, #1
+	ret
+.Lsave_not:
+	mov	w0, #0
+	ret
+SYM_FUNC_END(hosted_direct_save)
+	WAY	.Lsave_begin, .Lsave_end, hosted_direct_not
+
+/*
+ * bool hosted_direct_load(const struct fpsimd_context *record, const u32 *state)
+ *
+ * The other way. Where the thread left in between the host gives it all of them once more.
+ */
+SYM_FUNC_START(hosted_direct_load)
+.Lload_begin:
+	INSIDE	x1, w2, .Lload_not
+	ldp	w2, w3, [x0, #8]
+	ldp	q0, q1, [x0, #16]
+	ldp	q2, q3, [x0, #48]
+	ldp	q4, q5, [x0, #80]
+	ldp	q6, q7, [x0, #112]
+	ldp	q8, q9, [x0, #144]
+	ldp	q10, q11, [x0, #176]
+	ldp	q12, q13, [x0, #208]
+	ldp	q14, q15, [x0, #240]
+	ldp	q16, q17, [x0, #272]
+	ldp	q18, q19, [x0, #304]
+	ldp	q20, q21, [x0, #336]
+	ldp	q22, q23, [x0, #368]
+	ldp	q24, q25, [x0, #400]
+	ldp	q26, q27, [x0, #432]
+	ldp	q28, q29, [x0, #464]
+	ldp	q30, q31, [x0, #496]
+	msr	fpsr, x2
+	msr	fpcr, x3
+.Lload_end:
+	mov	w0, #1
+	ret
+.Lload_not:
+	mov	w0, #0
+	ret
+SYM_FUNC_END(hosted_direct_load)
+	WAY	.Lload_begin, .Lload_end, hosted_direct_not
 
 	.pushsection .rodata.hosted_direct, "a", %progbits
 	.globl	hosted_direct_ways_end

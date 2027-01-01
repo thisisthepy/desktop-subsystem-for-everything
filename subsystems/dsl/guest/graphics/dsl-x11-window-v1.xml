@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="dsl_x11_window_v1">
+  <copyright>
+    Copyright 2026 The DSX Authors
+    SPDX-License-Identifier: Apache-2.0
+  </copyright>
+
+  <description summary="what an app of X11 draws with the GPU">
+    An app of X11 that draws with Vulkan, or with OpenGL over it, has its pictures in buffers of the
+    host's renderer. The X server of the guest has no GPU and could only copy them. So the Vulkan
+    driver gives them to the compositor itself, on a surface that it says lies over the app's window.
+    The window, its place and its input stay the X server's.
+
+    Only DSL's own Vulkan driver uses this.
+  </description>
+
+  <interface name="dsl_x11_window_manager_v1" version="1">
+    <description summary="puts surfaces over windows of X11"/>
+
+    <request name="destroy" type="destructor">
+      <description summary="the surfaces stay where they are"/>
+    </request>
+
+    <request name="show_over">
+      <description summary="shows a surface over a window">
+        The surface gets no other role. It lies over the window and whatever the X server drew in
+        it, from the point (x, y) of the window, in the X server's pixels, for as long as the
+        object made here is there. The window may be unknown to the compositor yet.
+      </description>
+      <arg name="id" type="new_id" interface="dsl_x11_window_v1"/>
+      <arg name="surface" type="object" interface="wl_surface"/>
+      <arg name="window" type="uint" summary="the window that is a child of the root window, as the X server numbers it"/>
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+    </request>
+  </interface>
+
+  <interface name="dsl_x11_window_v1" version="1">
+    <description summary="a surface over a window of X11"/>
+
+    <request name="destroy" type="destructor">
+      <description summary="the surface lies over the window no longer"/>
+    </request>
+
+    <request name="move">
+      <description summary="says where the surface lies in the window from now on"/>
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+    </request>
+
+    <event name="resized">
+      <description summary="the window has another size">
+        The driver asks the X server for the size of what the app draws in when this comes, and
+        not at every picture.
+      </description>
+    </event>
+  </interface>
+</protocol>

@@ -7,10 +7,16 @@ pinned revision and applies the patches.
 
 | Folder | Library | Used by |
 |---|---|---|
+| `aemu/`, `gfxstream/` | gfxstream, the renderer of the guest's Vulkan on the host, and what it is built with | `dsx/hal/graphics/renderer/`, `subsystems/dsl/guest/graphics/` |
 | `dyld/` | Apple's dyld | `subsystems/dsg/userland/` |
 | `Libinfo/` | Apple's Libinfo | `subsystems/dsg/userland/` |
+| `mesa/` | Mesa's gfxstream driver, the guest's Vulkan driver | `subsystems/dsl/guest/graphics/` |
 | `objc4/` | Apple's Objective-C runtime | `subsystems/dsg/userland/` |
 | `xnu-libsyscall/` | `libsyscall` of Apple's XNU, which is the library `libsystem_kernel` | `subsystems/dsg/userland/` |
+
+`aemu/`, `gfxstream/` and `mesa/` are the same as in the repository of Desktop Subsystem for Android,
+which the renderer in `dsx/` is built with too, but for the folders `linux/`: those are for a guest
+that is no Android. A change to one of the others is made in both repositories.
 
 The patches to XNU's kernel are not here but in `dsx/kernel/xnu/patches/`: a guest's kernel is a part
 of the core.

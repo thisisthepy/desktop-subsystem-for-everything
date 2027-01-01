@@ -10,18 +10,24 @@
 //! the other half itself in a test.
 
 use dsl_cuda_calls::generate::{ERRORS, MORE, OUTPUT, PART, PRINTED};
-use dsl_cuda_calls::ring::{Bell, Producer, Region, Tickets, LONGEST, REGION, REPLY};
+use dsl_cuda_calls::ring::{Bell, Looks, Producer, Region, Tickets, LONGEST, REGION, REPLY, SPIN};
 use dsl_cuda_calls::wire::{Malformed, Reader, Writer};
-use dsl_cuda_calls::{environment, Ask, Hello, Library, LineKind};
+use dsl_cuda_calls::{environment, Ask, Hello, Library, LineKind, HANDLE};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
 #[path = "host.linux.rs"]
 mod system;
+#[cfg(target_os = "linux")]
+pub use system::manager;
+
+mod chosen;
+pub use chosen::chosen;
 
 /// How the host is reached.
 pub trait Host: Send + Sync {
@@ -43,6 +49,11 @@ pub trait Host: Send + Sync {
     fn keep(&self, at: u64, len: usize) -> bool;
     /// Gives back what [`Host::keep`] kept.
     fn release(&self, at: u64, len: usize);
+    /// Makes a connection that stands for memory of the GPU, as a file of this process
+    /// ([`LineKind::Shared`]), on which `hello` and `name` were said.
+    fn hand_over(&self, hello: &[u8; Hello::LEN], name: &[u8; HANDLE]) -> io::Result<i32>;
+    /// The name in such a file, which stays there.
+    fn handed(&self, file: i32) -> io::Result<[u8; HANDLE]>;
     /// Two words nobody can guess.
     fn chance(&self) -> io::Result<[u64; 2]>;
     /// Has `gone` called in a process that was copied from this one.
@@ -129,12 +140,15 @@ struct Line {
     memory: *mut u8,
     /// Room for the arguments of the next call.
     writer: Writer,
+    looks: Looks,
 }
 
 impl Drop for Line {
     fn drop(&mut self) {
         // What was written still has to run; then the host has no use for the ring.
-        let _ = self.producer.reach(&self.connection, self.producer.place());
+        let _ = self
+            .producer
+            .reach(&self.connection, SPIN, self.producer.place());
         // SAFETY: this line's own memory, which only it uses. The host, which may have it a
         // little longer, has pages that stay until it lets go.
         unsafe { self.process.host.unmap(self.memory, REGION) };
@@ -201,7 +215,9 @@ impl Lines {
             // The driver's start is the host's, but what it starts with is the program's.
             let environment = match self.library {
                 Library::Cuda => environment(|name| {
-                    std::env::var_os(name).map(|value| value.to_string_lossy().into_owned())
+                    let value = std::env::var_os(name);
+                    let value = value.map(|value| value.to_string_lossy().into_owned());
+                    chosen::variable(chosen(), name, value)
                 }),
                 Library::Nvml => Vec::new(),
             };
@@ -250,6 +266,7 @@ impl Lines {
                     connection,
                     memory,
                     writer: Writer::default(),
+                    looks: Looks::default(),
                 }),
                 Err(error) => {
                     // SAFETY: made just now.
@@ -352,6 +369,20 @@ impl Lines {
         lent.map_err(|_| self.errors.lost)
     }
 
+    /// A file that stands for memory of the GPU the host knows by `name`.
+    pub fn hand_over(&self, name: &[u8; HANDLE]) -> Result<i32, i32> {
+        let process = self.process()?;
+        let hello = self.hello(LineKind::Shared, process.key, HANDLE as u64);
+        let made = process.host.hand_over(&hello, name);
+        made.map_err(|_| self.errors.lost)
+    }
+
+    /// The name in such a file, whoever made it.
+    pub fn handed(&self, file: i32) -> io::Result<[u8; HANDLE]> {
+        let host = host().ok_or(io::ErrorKind::NotFound)?;
+        host.handed(file)
+    }
+
     /// Lends the host what this process has of a file ([`Connection::lend_file`]). `None` when no file can be
     /// lent.
     pub fn lend_file(&self, address: u64, len: u64, least: u64) -> Option<(u64, bool)> {
@@ -443,12 +474,14 @@ impl Line {
             return Ok(self.producer.failed());
         }
         let malformed = |Malformed| io::Error::from(io::ErrorKind::InvalidData);
-        let said = self.answered(&mut |bytes| {
+        let began = Instant::now();
+        let said = self.answered(self.looks.before(number), &mut |bytes| {
             if bytes.is_empty() {
                 return Ok(());
             }
             take(&mut Reader::new(bytes)).map_err(malformed)
         })?;
+        self.looks.after(number, began.elapsed());
         for which in [OUTPUT, ERRORS] {
             // What the kernels printed is there before the program goes on, as it would be.
             if said & which != 0 {
@@ -460,7 +493,7 @@ impl Line {
                     true,
                     &which.to_le_bytes(),
                 )?;
-                self.answered(&mut |text| {
+                self.answered(SPIN, &mut |text| {
                     host.print(which == ERRORS, text);
                     Ok(())
                 })?;
@@ -478,11 +511,15 @@ impl Line {
 
 impl Line {
     /// Waits for the answer of the call that was just written, has `take` read it, and gives its
-    /// first word.
-    fn answered(&mut self, take: &mut dyn FnMut(&[u8]) -> io::Result<()>) -> io::Result<u64> {
+    /// first word. It looks for as long as `look` before it sleeps.
+    fn answered(
+        &mut self,
+        look: Duration,
+        take: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<u64> {
         let malformed = |Malformed| io::Error::from(io::ErrorKind::InvalidData);
         let bell = &self.connection;
-        let reply = self.producer.finish(bell)?;
+        let reply = self.producer.finish(bell, look)?;
         let mut head = Reader::new(&reply[..16]);
         let said = head.word().map_err(malformed)?;
         let len = head.word().map_err(malformed)? as usize;
@@ -494,7 +531,7 @@ impl Line {
         while whole.len() < len {
             let from = (whole.len() as u64).to_le_bytes();
             (self.producer).push(bell, &self.process.tickets, MORE, true, &from)?;
-            let reply = self.producer.finish(bell)?;
+            let reply = self.producer.finish(bell, look)?;
             let more = (len - whole.len()).min(REPLY);
             whole.extend_from_slice(&reply[..more]);
         }

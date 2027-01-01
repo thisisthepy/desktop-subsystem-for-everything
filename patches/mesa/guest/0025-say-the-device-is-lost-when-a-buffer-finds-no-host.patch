@@ -1,0 +1,48 @@
+Subject: Say that the device is lost when its host is gone and a buffer has no ColorBuffer
+
+The host's renderer ends while nothing is shown and starts again when something is drawn. The
+first thing SurfaceFlinger does then is take the display's buffer as a texture. ANGLE asks for the
+buffer's properties for that (vkGetAndroidHardwareBufferPropertiesANDROID), which the guest
+answers by itself except for one call: it opens the buffer's ColorBuffer over renderControl. On an
+ended stream that fails, and renderControl has no way to say why, so the answer was
+VK_ERROR_INVALID_EXTERNAL_HANDLE, a buffer nobody can use. No lost device was seen, no new
+connection was made, and `screencap` gave a white picture however often it was asked.
+
+When a buffer has no ColorBuffer, the driver now sends the host one Vulkan call, which finds out
+whether the stream has ended. If it has, the buffer's properties are given all the same: the guest
+knows them by itself. The caller then makes an image of the buffer, and that call says
+VK_ERROR_DEVICE_LOST. The answer cannot be VK_ERROR_DEVICE_LOST here already: ANGLE asks for the
+properties first to check the buffer (ValidateHardwareBuffer), takes every error there for a buffer
+nobody can use, and does not note the loss, so SurfaceFlinger never built a new context. Nothing is
+sent while buffers open as they should.
+
+Applies after 0024 in patches/mesa/guest, on Mesa 224e91e39836d3ca31f80df2e0379e55c70574f8.
+---
+diff --git a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+--- a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
++++ b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+@@ -3062,7 +3062,23 @@ VkResult ResourceTracker::on_vkGetAndroidHardwareBufferPropertiesANDROID(
+ 
+     updateMemoryTypeBits(&pProperties->memoryTypeBits, mCaps.vulkanCapset.colorBufferMemoryIndex);
+ 
+-    return getAndroidHardwareBufferPropertiesANDROID(mGralloc.get(), buffer, pProperties);
++    const VkResult result =
++        getAndroidHardwareBufferPropertiesANDROID(mGralloc.get(), buffer, pProperties);
++    if (result == VK_ERROR_INVALID_EXTERNAL_HANDLE) {
++        // The host did not give the buffer's ColorBuffer. That call goes over renderControl,
++        // which cannot say that the stream ended, so a call that finds out is sent after it. On
++        // an ended stream the properties are given, and the image the caller makes next says
++        // that the device is lost. ANGLE takes any error from here for a buffer it cannot use
++        // and would not recover.
++        VkEncoder* enc = (VkEncoder*)context;
++        uint32_t version = 0;
++        enc->vkEnumerateInstanceVersion(&version, true /* do lock */);
++        if (enc->streamLost()) {
++            pProperties->allocationSize = mGralloc->getAllocatedSize(buffer);
++            return VK_SUCCESS;
++        }
++    }
++    return result;
+ }
+ 
+ VkResult ResourceTracker::on_vkGetMemoryAndroidHardwareBufferANDROID(

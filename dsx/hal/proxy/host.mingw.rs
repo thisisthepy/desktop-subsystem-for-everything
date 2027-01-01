@@ -324,6 +324,11 @@ struct Watch {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+// SAFETY: an event's handle may be used from any thread.
+unsafe impl Send for Watch {}
+// SAFETY: nothing is changed but by dropping it.
+unsafe impl Sync for Watch {}
+
 /// An open key, closed when dropped.
 struct Key(HKEY);
 

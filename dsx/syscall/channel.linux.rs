@@ -8,7 +8,7 @@
 //! Both sides make their calls without the C library, and as a guest thread's filter lets them run
 //! ([`crate::pass`]): the thread's side runs under one.
 
-use super::{Side, Slot};
+use super::{Side, Slot, Woken};
 use crate::own_call::{on_descriptor, own};
 use std::io::{Error, Result};
 use std::os::fd::{AsRawFd, BorrowedFd, IntoRawFd, OwnedFd};
@@ -235,6 +235,11 @@ pub(crate) fn thread() -> u64 {
 
 /// The host's processor that the calling thread is on. It is asked with a call and not from the
 /// C library's memory of the thread, which a guest's thread does not have.
+#[cfg(feature = "counts")]
+pub(crate) fn beside(_processor: usize) -> Option<usize> {
+    None
+}
+
 #[cfg(feature = "counts")]
 pub(crate) fn processor() -> usize {
     let mut processor: libc::c_uint = 0;
@@ -490,6 +495,15 @@ impl Shared {
     pub(crate) fn hand_over(&self, side: Side, most: Option<Duration>) -> bool {
         self.wake(side.other());
         self.sleep(side, most)
+    }
+
+    /// As [`Shared::sleep`]. No thread of the guest's carries a processor of the kernel's on this host, so
+    /// nobody has anything beside its own word to sleep on.
+    pub(crate) fn sleep_beside(&self, side: Side, _beside: usize, most: Option<Duration>) -> Woken {
+        match self.sleep(side, most) {
+            true => Woken::Itself,
+            false => Woken::Late,
+        }
     }
 
     /// Sleeps until `side` is woken, or for `most` if that is shorter. Returns whether it was

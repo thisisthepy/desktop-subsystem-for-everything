@@ -1,15 +1,6 @@
-//! Who answers names and finds the way through a proxy for a guest process on Linux: another run
-//! of the program that the guest process is a run of.
-//!
-//! The host knows who asks by the program, so the program is the guest process's own, and what
-//! filters or routes by it sees both alike. It is not the guest process itself, whose code is the
-//! guest's: a resolver opens files and makes connections, which nothing in that process may.
-//!
-//! [`Answers`] is the kernel's side. It starts the program ([`ANSWERS`]) when a question comes and
-//! none runs, and gives it the end of a pipe for each question, over the socket that is its input.
-//! It is given nothing else: no memory of the guest's, no channel, no file. The program ([`run`])
-//! ends when it has answered everything. It says so first, by taking no more questions, so one
-//! that comes then has the next program started.
+//! The program that answers for a guest process, on Linux: its line of questions is one of a pair of
+//! connected Unix sockets, which is its input. Each question is a byte that comes with the end of its
+//! pipe, and the program says over the same socket that it has answered everything.
 //!
 //! What keeps the guest's code from it is the seccomp filter of the guest's threads. No call that reaches
 //! another process is on its list (`ptrace`, `kill`, `tkill`, `tgkill`, `process_vm_readv`,
@@ -17,140 +8,73 @@
 //! made from: it goes to the guest's kernel, which knows no such process ([`dsx_syscall::pass`]). The
 //! two threads of a guest process that may do more run none of the guest's code ([`crate::errands`]).
 
+use super::{locked, takes_no_more, Question, ANSWERS};
+use crate::above::Above;
+use crate::handover;
 use crate::names;
 use crate::priority::Level;
-use dsx_kernel::links::{hear, Hearing};
+use dsx_kernel::links::{hear, Fetch, Fetched, Hearing, PipeEnd};
 use dsx_syscall::pass::{self, arch_word, bpf, Instruction, Processor, VERDICT_ALLOW};
 use std::ffi::c_long;
 use std::fs::File;
-use std::io::{Error, ErrorKind, Result};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::path::PathBuf;
+use std::io::{BufRead, Error, ErrorKind, Result};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
-/// What the program is started with to answer.
-pub(crate) const ANSWERS: &str = "--answers";
-
-/// The questions one program has the host look at together. More wait in its socket, and what the
-/// socket has no room for is refused.
-const AT_A_TIME: usize = 64;
-
-/// What the resolver's and the proxies' own calls need, with what they load the first time.
-const STACK: usize = 256 << 10;
-
-/// What is asked over a pipe, as the byte that comes with it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum Question {
-    /// Names, for a program that speaks to the server in a stream.
-    NamesInStream = 0,
-    /// Names, for one that sends datagrams.
-    NamesInDatagrams = 1,
-    /// The way for a request to a proxy.
-    Proxy = 2,
-}
-
-fn locked<T>(it: &Mutex<T>) -> MutexGuard<'_, T> {
-    it.lock().unwrap_or_else(|held| held.into_inner())
-}
-
-/// Who answers for one guest process.
-pub struct Answers {
-    program: PathBuf,
-    /// The last takes questions, if one does. Those before it finish theirs.
-    running: Mutex<Vec<Running>>,
-    /// What the guest process has, and who answers for it too.
-    level: Mutex<Option<Level>>,
-}
+/// What gives the socket of a way that was found: the run that has it.
+pub(super) type Given = Arc<Held>;
 
 /// One run of the program.
-struct Running {
-    held: Arc<Mutex<Held>>,
+pub(super) struct Run {
+    held: Arc<Held>,
     _end: Hearing,
+    _idle: Hearing,
 }
 
-struct Held {
-    child: Child,
-    /// The socket it takes questions from, and the process itself, until it ended.
-    open: Option<(OwnedFd, OwnedFd)>,
+pub(super) struct Held {
+    child: Mutex<Child>,
+    /// Its line, and the process itself, until it ended.
+    open: Mutex<Option<Ends>>,
 }
 
-impl Answers {
-    /// For a guest process that is a run of `program`. Nothing is started yet.
-    pub fn new(program: PathBuf) -> Self {
-        Self {
-            program,
-            running: Mutex::default(),
-            level: Mutex::new(None),
-        }
-    }
-
-    /// Who answers has the priority of who asks, now and when it starts.
-    pub fn give_level(&self, level: Level) {
-        *locked(&self.level) = Some(level);
-        for one in locked(&self.running).iter() {
-            one.give_level(level);
-        }
-    }
-
-    /// Has `question` answered, and returns the kernel's end of the pipe it goes over, which ends
-    /// at once when the program does. [`ErrorKind::WouldBlock`] when more questions wait already
-    /// than the program's socket holds.
-    pub fn ask(&self, question: Question) -> Result<OwnedFd> {
-        let (ours, theirs) = names::pair()?;
-        let mut running = locked(&self.running);
-        running.retain(|one| !one.ended());
-        if let Some(last) = running.last() {
-            match last.give(&theirs, question) {
-                Ok(()) => return Ok(ours),
-                Err(error) if error.kind() == ErrorKind::WouldBlock => return Err(error),
-                // It takes no more.
-                Err(_) => {}
-            }
-        }
-        let next = Running::start(&self.program)?;
-        if let Some(level) = *locked(&self.level) {
-            next.give_level(level);
-        }
-        next.give(&theirs, question)?;
-        running.push(next);
-        Ok(ours)
-    }
-
-    /// A descriptor of this process's for the socket that a program told as `handle`
-    /// ([`handle`]).
-    pub fn fetch(&self, handle: usize) -> Result<usize> {
-        let (pid, socket) = (handle >> 32, handle & u32::MAX as usize);
-        for one in locked(&self.running).iter() {
-            let held = locked(&one.held);
-            if held.child.id() as usize != pid {
-                continue;
-            }
-            let (_, process) = held.open.as_ref().ok_or(ErrorKind::NotFound)?;
-            // SAFETY: plain values; the result is a new descriptor of this process's, or an error.
-            let made =
-                unsafe { libc::syscall(libc::SYS_pidfd_getfd, process.as_raw_fd(), socket, 0u32) };
-            if made < 0 {
-                return Err(Error::last_os_error());
-            }
-            return Ok(made as usize);
-        }
-        Err(ErrorKind::NotFound.into())
-    }
+struct Ends {
+    line: OwnedFd,
+    process: OwnedFd,
+    /// Nothing more goes over the line.
+    over: bool,
 }
 
-impl Running {
-    fn start(program: &PathBuf) -> Result<Self> {
-        let (socket, theirs) = names::pair()?;
+/// `pipe`, for the guest's connections, which close it.
+pub(super) fn end_of(pipe: OwnedFd) -> PipeEnd {
+    (pipe.into_raw_fd() as usize).into()
+}
+
+/// What has the socket that a program told of be the kernel's ([`handle`]).
+pub(super) fn fetch(given: Given) -> Fetch {
+    Box::new(move |handle| given.fetch(handle).map(Fetched::Own))
+}
+
+impl Run {
+    pub(super) fn start(
+        program: &Path,
+        _above: Option<&Above>,
+        stays: Arc<AtomicBool>,
+    ) -> Result<Self> {
+        let (line, theirs) = names::pair()?;
         // Nothing happens between the fork and the program, so the host makes no copy of this
         // process's map for it.
         let mut child = Command::new(program)
             .arg(ANSWERS)
             .stdin(Stdio::from(theirs))
             .spawn()?;
-        let known = process_of(&child).and_then(|process| Ok((process.try_clone()?, process)));
-        let (process, watched) = match known {
+        let known = process_of(&child).and_then(|process| {
+            let others = (process.try_clone()?, line.try_clone()?);
+            Ok((process, others))
+        });
+        let (process, (watched, says)) = match known {
             Ok(known) => known,
             Err(error) => {
                 let _ = child.kill();
@@ -158,72 +82,137 @@ impl Running {
                 return Err(error);
             }
         };
-        let held = Arc::new(Mutex::new(Held {
-            child,
-            open: Some((socket, process)),
-        }));
-        let ended = held.clone();
+        let held = Arc::new(Held {
+            child: Mutex::new(child),
+            open: Mutex::new(Some(Ends {
+                line,
+                process,
+                over: false,
+            })),
+        });
+        let (ended, idle) = (held.clone(), Arc::downgrade(&held));
         let end = hear(watched, move |_| {
+            *locked(&ended.open) = None;
             // The host keeps an ended process until its maker looked.
-            let mut held = locked(&ended);
-            held.open = None;
-            if let Ok(Some(status)) = held.child.try_wait() {
+            let mut child = locked(&ended.child);
+            if let Ok(Some(status)) = child.try_wait() {
                 if !status.success() {
                     eprintln!(
                         "the process {} that asked names for a guest process ended: {status}",
-                        held.child.id()
+                        child.id()
                     );
                 }
             }
             false
         });
-        match end {
-            Ok(end) => Ok(Self { held, _end: end }),
+        let heard = end.and_then(|end| {
+            let idle = hear(says, move |line| {
+                let Some(held) = idle.upgrade() else {
+                    return false;
+                };
+                let mut said = [0u8; 16];
+                // SAFETY: the room is this frame's, and the socket has no call of it wait.
+                let came = unsafe { libc::read(line, said.as_mut_ptr().cast(), said.len()) };
+                if came > 0 && !stays.load(Ordering::SeqCst) {
+                    held.take_no_more();
+                }
+                came > 0 || (came < 0 && Error::last_os_error().kind() == ErrorKind::WouldBlock)
+            })?;
+            Ok((end, idle))
+        });
+        match heard {
+            Ok((end, idle)) => Ok(Self {
+                held,
+                _end: end,
+                _idle: idle,
+            }),
             Err(error) => {
-                locked(&held).end();
+                held.end();
                 Err(error)
             }
         }
     }
 
-    fn give(&self, pipe: &OwnedFd, question: Question) -> Result<()> {
-        let held = locked(&self.held);
-        let (socket, _) = held.open.as_ref().ok_or(ErrorKind::BrokenPipe)?;
-        let sent = crate::handover::send(socket, &[question as u8], Some(pipe.as_raw_fd()));
+    pub(super) fn give(&self, question: Question, pipe: &OwnedFd) -> Result<Given> {
+        let open = locked(&self.held.open);
+        let ends = open.as_ref().filter(|ends| !ends.over);
+        let line = &ends.ok_or_else(takes_no_more)?.line;
+        let sent = handover::send(line, &[question as u8], Some(pipe.as_raw_fd()));
         sent.map_err(|error| match error.raw_os_error() {
             // More descriptors are on their way than the host lets the user have.
             Some(libc::ETOOMANYREFS) => ErrorKind::WouldBlock.into(),
             _ => error,
-        })
+        })?;
+        Ok(self.held.clone())
     }
 
-    fn give_level(&self, level: Level) {
+    pub(super) fn take_no_more(&self) {
+        self.held.take_no_more();
+    }
+
+    pub(super) fn give_level(&self, level: Level) {
         // Its number is no other process's as long as nobody waited for its end.
-        let mut held = locked(&self.held);
-        if matches!(held.child.try_wait(), Ok(None)) {
-            let given = crate::priority::give(held.child.id() as libc::pid_t, level);
+        let mut child = locked(&self.held.child);
+        if matches!(child.try_wait(), Ok(None)) {
+            let given = crate::priority::give(child.id() as libc::pid_t, level);
             if let Err(why) = given {
                 eprintln!("who asks names for a guest process could not be made {level:?}: {why}");
             }
         }
     }
 
-    fn ended(&self) -> bool {
-        !matches!(locked(&self.held).child.try_wait(), Ok(None))
+    pub(super) fn id(&self) -> u32 {
+        locked(&self.held.child).id()
+    }
+
+    pub(super) fn ended(&self) -> bool {
+        !matches!(locked(&self.held.child).try_wait(), Ok(None))
+    }
+
+    pub(super) fn end(&self) {
+        self.held.end();
+    }
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        self.end();
     }
 }
 
 impl Held {
-    fn end(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+    /// The program answers what came over its line so far, and then ends.
+    fn take_no_more(&self) {
+        if let Some(ends) = locked(&self.open).as_mut().filter(|ends| !ends.over) {
+            ends.over = true;
+            // Not closed: with something unread in it the other end would lose what it did not read.
+            // SAFETY: plain values.
+            unsafe { libc::shutdown(ends.line.as_raw_fd(), libc::SHUT_WR) };
+        }
     }
-}
 
-impl Drop for Running {
-    fn drop(&mut self) {
-        // Its guest process is gone, or it ended before.
-        locked(&self.held).end();
+    fn end(&self) {
+        let mut child = locked(&self.child);
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    /// A descriptor of this process's for the socket that a program told as `handle`
+    /// ([`handle`]).
+    fn fetch(&self, handle: usize) -> Result<usize> {
+        let (pid, socket) = (handle >> 32, handle & u32::MAX as usize);
+        if locked(&self.child).id() as usize != pid {
+            return Err(ErrorKind::NotFound.into());
+        }
+        let open = locked(&self.open);
+        let process = &open.as_ref().ok_or(ErrorKind::NotFound)?.process;
+        // SAFETY: plain values; the result is a new descriptor of this process's, or an error.
+        let made =
+            unsafe { libc::syscall(libc::SYS_pidfd_getfd, process.as_raw_fd(), socket, 0u32) };
+        if made < 0 {
+            return Err(Error::last_os_error());
+        }
+        Ok(made as usize)
     }
 }
 
@@ -237,111 +226,65 @@ fn process_of(child: &Child) -> Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(made as RawFd) })
 }
 
-/// What the kernel's process fetches the descriptor `fd` of this process by
-/// ([`Answers::fetch`]): it says whose it is too, so that nothing else is taken for it once this
-/// process ended.
+/// What the kernel's process fetches the descriptor `fd` of this process by ([`fetch`]): it says whose
+/// it is too, so that nothing else is taken for it once this process ended.
 pub(crate) fn handle(fd: RawFd) -> u64 {
     u64::from(std::process::id()) << 32 | u64::from(fd as u32)
 }
 
-/// The questions this process answers now.
-struct Open {
-    count: Mutex<usize>,
-    fewer: Condvar,
-}
-
-/// Where the socket goes that questions come over: behind every pipe that one is answered on. The host lets
+/// Where the line of questions goes: behind every pipe that one is answered on. The host lets
 /// go of what an ended process had from the last number to the first. So whoever finds that a pipe ended
 /// with the process finds that it takes no more questions either, and starts another run for the next.
 const QUESTIONS_FROM: RawFd = 1000;
 
-/// Moves the program's input there, and returns its number. The input is its output for errors then.
-fn questions() -> Result<RawFd> {
-    // SAFETY: plain values; the descriptors are the process's own, and no other thread is there.
-    unsafe {
-        let socket = libc::fcntl(libc::STDIN_FILENO, libc::F_DUPFD_CLOEXEC, QUESTIONS_FROM);
-        if socket < 0 || libc::dup2(libc::STDERR_FILENO, libc::STDIN_FILENO) < 0 {
-            return Err(Error::last_os_error());
-        }
-        Ok(socket)
+/// The line of questions, in the program.
+pub(super) struct Line(RawFd);
+
+impl Line {
+    /// The next question and the end of its pipe, or `None` once the line ended. The pipe is missing where
+    /// none came with it.
+    pub(super) fn next(&mut self) -> Option<(u8, Option<(File, crate::proxy::Hand)>)> {
+        // SAFETY: the socket is this process's own, and only this thread reads it.
+        let (kind, pipe) = unsafe { handover::receive(self.0, 3, false) }?;
+        Some((kind[0], pipe.map(|it| (it.into(), crate::proxy::Hand))))
     }
 }
 
-/// One of them, for as long as it is, and where the next come from.
-struct One(Arc<Open>, RawFd);
+/// Says that this process has answered everything.
+pub(super) struct Idle(RawFd);
 
-impl Drop for One {
-    fn drop(&mut self) {
-        let mut count = locked(&self.0.count);
-        *count -= 1;
-        if *count == 0 {
-            // Whoever sends another hears that it is not taken. Those sent before still come.
-            // SAFETY: plain values.
-            unsafe { libc::shutdown(self.1, libc::SHUT_RD) };
-        }
-        self.0.fewer.notify_one();
+impl Idle {
+    pub(super) fn say(&self) {
+        // A kernel's process that did not hear of it yet, or is gone, needs no other word.
+        // SAFETY: a byte of this frame's, and the socket is the process's until it ends.
+        unsafe {
+            let how = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
+            libc::send(self.0, [0u8].as_ptr().cast(), 1, how)
+        };
     }
 }
 
-/// The whole life of the program that answers: it takes the questions that come over its input
-/// until it has answered all there are. Returns the status it ends with.
-pub(crate) fn run() -> i32 {
+/// Makes this process one that answers.
+pub(super) fn begin(_input: impl BufRead) -> Result<(Line, Idle)> {
     // SAFETY: plain values, before any thread is made.
     unsafe {
         libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
         // Nothing but its input and outputs is its own, whatever its maker left open.
         libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32);
     }
-    let Some(processor) = Processor::this() else {
-        return crate::guest::FAILED;
-    };
-    let questions = match questions() {
-        Ok(questions) => questions,
-        Err(error) => {
-            eprintln!("names cannot be asked for a guest process: {error}");
-            return crate::guest::FAILED;
+    let processor =
+        Processor::this().ok_or_else(|| Error::other("this processor's calls are not known"))?;
+    // The input is the output for errors then.
+    // SAFETY: plain values; the descriptors are the process's own, and no other thread is there.
+    let line = unsafe {
+        let line = libc::fcntl(libc::STDIN_FILENO, libc::F_DUPFD_CLOEXEC, QUESTIONS_FROM);
+        if line < 0 || libc::dup2(libc::STDERR_FILENO, libc::STDIN_FILENO) < 0 {
+            return Err(Error::last_os_error());
         }
+        line
     };
-    if let Err(error) = pass::install(&filter(processor), false) {
-        eprintln!("names cannot be asked for a guest process: {error}");
-        return crate::guest::FAILED;
-    }
-    let open = Arc::new(Open {
-        count: Mutex::new(0),
-        fewer: Condvar::new(),
-    });
-    loop {
-        {
-            let count = locked(&open.count);
-            let _room = (open.fewer.wait_while(count, |count| *count >= AT_A_TIME))
-                .unwrap_or_else(|held| held.into_inner());
-        }
-        // SAFETY: the socket is this process's own, and only this thread reads it.
-        let came = unsafe { crate::handover::receive(questions, 3, false) };
-        let Some((kind, pipe)) = came else { break };
-        *locked(&open.count) += 1;
-        let one = One(open.clone(), questions);
-        let Some(pipe) = pipe else { continue };
-        // Where no thread can be made, the pipe ends, and so does the question.
-        let _ = std::thread::Builder::new()
-            .name("answers".into())
-            .stack_size(STACK)
-            .spawn(move || {
-                let _one = one;
-                answer(kind[0], &mut File::from(pipe));
-            });
-    }
-    let count = locked(&open.count);
-    let _none = open.fewer.wait_while(count, |count| *count > 0);
-    0
-}
-
-fn answer(kind: u8, pipe: &mut File) {
-    if kind == Question::Proxy as u8 {
-        let _ = crate::proxy::find(pipe, crate::proxy::Hand);
-    } else {
-        names::serve(pipe, kind == Question::NamesInDatagrams as u8);
-    }
+    pass::install(&filter(processor), false)?;
+    Ok((Line(line), Idle(line)))
 }
 
 /// The calls of the program that answers, and no other: what the host's resolver and its modules

@@ -1,0 +1,261 @@
+diff --git a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+--- a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
++++ b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+@@ -19,6 +19,18 @@
+ #if DETECT_OS_ANDROID
+ #include <sys/system_properties.h>
+ #endif
++#if defined(VK_USE_PLATFORM_ANDROID_KHR) || DETECT_OS_LINUX
++#include <errno.h>
++#include <fcntl.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <unistd.h>
++
++#include <condition_variable>
++#include <deque>
++#include <mutex>
++#include <thread>
++#endif
+ 
+ #include "CommandBufferStagingStream.h"
+ #include "DescriptorSetVirtualization.h"
+@@ -2830,9 +2842,169 @@ VkResult ResourceTracker::on_vkCreateDevice(void* context, VkResult input_result
+     return input_result;
+ }
+ 
++#if defined(VK_USE_PLATFORM_ANDROID_KHR) || DETECT_OS_LINUX
++// DSA's sync device (dsa_sync in DSA's guest kernel). Each open file is a timeline: CREATE adds
++// the next point and returns a sync file that stays unsignalled until SIGNAL reaches it. Points
++// are signalled in order: SIGNAL signals every point up to the one it names. Points the process
++// leaves unsignalled are signalled with an error when the file closes, so a process that dies
++// never leaves a sync file pending in another one.
++struct dsa_sync_create {
++    __u64 point;
++    __s32 fd;
++    __u32 flags;
++};
++struct dsa_sync_signal {
++    __u64 point;
++    __s32 error;
++    __u32 flags;
++};
++#define DSA_SYNC_CREATE _IOWR('D', 0x60, struct dsa_sync_create)
++#define DSA_SYNC_SIGNAL _IOW('D', 0x61, struct dsa_sync_signal)
++
++// Exports fences as sync files the guest signals once the host has finished them. Without a
++// virtio-gpu device or a goldfish sync device (a Hyper-V VM) nothing else makes a sync file the
++// host's work signals. Each exported fence gets a point on the process's timeline and its sync
++// file goes back at once; one thread per process waits for the fences on the host, in the order
++// they were exported, and signals each point when its fence has finished. The thread has its own
++// connection to the host, so its waits hold only its own render thread there, never the app's
++// stream.
++class HostFenceSignaller {
++   public:
++    static HostFenceSignaller& get() {
++        static HostFenceSignaller signaller;
++        return signaller;
++    }
++
++    // A sync file for `fence`, whose submission the host has already seen, or -errno. The point
++    // is made and queued under one lock, so the queue is in the timeline's order.
++    int exportFence(VkDevice device, VkFence fence) {
++        std::lock_guard<std::mutex> lock(mMutex);
++        if (mStopping) return -ESHUTDOWN;
++        if (mDevice < 0) {
++            mDevice = open("/dev/dsa_sync", O_RDWR | O_CLOEXEC);
++            if (mDevice < 0) {
++                const int error = errno;
++                mesa_loge("cannot open /dev/dsa_sync (%s): a fence cannot be exported",
++                          strerror(error));
++                return -error;
++            }
++        }
++        if (!mThread.joinable()) {
++            mThread = std::thread([this] { run(); });
++        }
++        struct dsa_sync_create create = {};
++        create.fd = -1;
++        if (ioctl(mDevice, DSA_SYNC_CREATE, &create) != 0) {
++            const int error = errno;
++            mesa_loge("cannot make a sync file for a fence (%s)", strerror(error));
++            return -error;
++        }
++        mJobs.push_back({device, fence, create.point});
++        mWake.notify_one();
++        return create.fd;
++    }
++
++    // Returns once no exported fence of `device` (or only `fence`, when it is not null) is still
++    // waited for. Called before a fence is reset or destroyed and before its device is
++    // destroyed: the host must not lose the fence while the fence thread waits on it.
++    void waitUntilDone(VkDevice device, VkFence fence) {
++        std::unique_lock<std::mutex> lock(mMutex);
++        mDone.wait(lock, [&] {
++            for (const Job& job : mJobs) {
++                if (fence != VK_NULL_HANDLE ? job.fence == fence : job.device == device) {
++                    return false;
++                }
++            }
++            return true;
++        });
++    }
++
++    ~HostFenceSignaller() {
++        {
++            std::lock_guard<std::mutex> lock(mMutex);
++            mStopping = true;
++        }
++        mWake.notify_one();
++        if (mThread.joinable()) mThread.join();
++        std::lock_guard<std::mutex> lock(mMutex);
++        // Closing the timeline signals the points still queued, with an error.
++        mJobs.clear();
++        mDone.notify_all();
++        if (mDevice >= 0) close(mDevice);
++        mDevice = -1;
++    }
++
++   private:
++    struct Job {
++        VkDevice device;
++        VkFence fence;
++        uint64_t point;
++    };
++
++    HostFenceSignaller() = default;
++
++    void run() {
++        std::unique_lock<std::mutex> lock(mMutex);
++        for (;;) {
++            mWake.wait(lock, [this] { return mStopping || !mJobs.empty(); });
++            if (mStopping) return;
++            // The job stays queued until its point is signalled, so waitUntilDone sees it.
++            const Job job = mJobs.front();
++            lock.unlock();
++            // Asked for at each fence: the call gives the thread a new connection once the host
++            // renderer it was connected to has restarted.
++            GfxStreamConnectionManager* connection =
++                ResourceTracker::threadingCallbacks.hostConnectionGetFunc();
++            VkEncoder* enc = connection
++                                 ? ResourceTracker::threadingCallbacks.vkEncoderGetFunc(connection)
++                                 : nullptr;
++            if (!enc) mesa_loge("no host connection to wait for an exported fence on");
++            const VkResult result =
++                enc ? enc->vkWaitForFences(job.device, 1, &job.fence, VK_TRUE, UINT64_MAX,
++                                           true /* do lock */)
++                    : VK_ERROR_INITIALIZATION_FAILED;
++            struct dsa_sync_signal signal = {};
++            signal.point = job.point;
++            if (result != VK_SUCCESS) {
++                mesa_loge("waiting for an exported fence on the host failed (%d)", result);
++                signal.error = result == VK_ERROR_DEVICE_LOST ? -ENODEV : -EIO;
++            } else {
++                // Whoever waits on the sync file asks the driver nothing more, so the guest's
++                // copies of coherent memory must hold the device's writes before it is signalled.
++                ResourceTracker::get()->readBackAfterFence(enc, job.device, job.fence);
++            }
++            if (ioctl(mDevice, DSA_SYNC_SIGNAL, &signal) != 0) {
++                mesa_loge("cannot signal an exported fence's sync file (%s)", strerror(errno));
++            }
++            lock.lock();
++            mJobs.pop_front();
++            mDone.notify_all();
++        }
++    }
++
++    std::mutex mMutex;
++    std::condition_variable mWake;
++    std::condition_variable mDone;
++    std::deque<Job> mJobs;
++    std::thread mThread;
++    int mDevice = -1;
++    bool mStopping = false;
++};
++
++// Whether fences are exported through HostFenceSignaller: no device makes a sync file the host
++// signals.
++static bool guestSignalsFences(const GfxStreamVkFeatureInfo& features, int syncDeviceFd) {
++    bool hostSignals = features.hasVirtioGpuNativeSync;
++#if GFXSTREAM_ENABLE_GUEST_GOLDFISH
++    hostSignals = hostSignals || syncDeviceFd >= 0;
++#else
++    (void)syncDeviceFd;
++#endif
++    return !hostSignals;
++}
++#endif
++
+ void ResourceTracker::on_vkDestroyDevice_pre(void* context, VkDevice device,
+                                              const VkAllocationCallbacks*) {
+     (void)context;
++#if defined(VK_USE_PLATFORM_ANDROID_KHR) || DETECT_OS_LINUX
++    if (guestSignalsFences(mFeatureInfo, mSyncDeviceFd)) {
++        HostFenceSignaller::get().waitUntilDone(device, VK_NULL_HANDLE);
++    }
++#endif
+     // The device's staging grant and every grant its memory still maps of the graphics memory
+     // the host shares go with it: the host frees the device's memory, and the granules come
+     // back once the kernel has let go of them here. The staging first, under its own lock,
+@@ -5515,12 +5687,24 @@ VkResult ResourceTracker::on_vkCreateFence(void* context, VkResult input_result,
+ void ResourceTracker::on_vkDestroyFence(void* context, VkDevice device, VkFence fence,
+                                         const VkAllocationCallbacks* pAllocator) {
+     VkEncoder* enc = (VkEncoder*)context;
++#if defined(VK_USE_PLATFORM_ANDROID_KHR) || DETECT_OS_LINUX
++    if (fence != VK_NULL_HANDLE && guestSignalsFences(mFeatureInfo, mSyncDeviceFd)) {
++        HostFenceSignaller::get().waitUntilDone(device, fence);
++    }
++#endif
+     enc->vkDestroyFence(device, fence, pAllocator, true /* do lock */);
+ }
+ 
+ VkResult ResourceTracker::on_vkResetFences(void* context, VkResult, VkDevice device,
+                                            uint32_t fenceCount, const VkFence* pFences) {
+     VkEncoder* enc = (VkEncoder*)context;
++#if defined(VK_USE_PLATFORM_ANDROID_KHR) || DETECT_OS_LINUX
++    if (guestSignalsFences(mFeatureInfo, mSyncDeviceFd)) {
++        for (uint32_t i = 0; i < fenceCount; ++i) {
++            HostFenceSignaller::get().waitUntilDone(device, pFences[i]);
++        }
++    }
++#endif
+     VkResult res = enc->vkResetFences(device, fenceCount, pFences, true /* do lock */);
+ 
+     if (res != VK_SUCCESS) return res;
+@@ -5648,6 +5832,36 @@ VkResult ResourceTracker::on_vkGetFenceFdKHR(void* context, VkResult, VkDevice d
+         // Without a sync device the fence comes back signalled, so whoever waits on it reads
+         // the buffers at once: they must hold the drawing by then.
+         readBackForCpu(enc, device);
++
++        if (guestSignalsFences(mFeatureInfo, mSyncDeviceFd)) {
++            // No device makes a sync file the host signals. The fence used to come back as -1
++            // with VK_SUCCESS, which ANGLE gives the app as a fence that has already finished
++            // or could not be made, so an app's buffer could be shown before the GPU had drawn
++            // it. The sync file comes from DSA's sync device at once, and the process's
++            // fence thread signals it when the host has finished the fence. The status query
++            // above was a round trip on this thread's stream, so the host has already seen
++            // the fence's submission when the fence thread asks it to wait.
++            {
++                std::lock_guard<std::recursive_mutex> lock(mLock);
++                auto it = info_VkFence.find(pGetFdInfo->fence);
++                if (it == info_VkFence.end() || !it->second.external ||
++                    !(it->second.exportFenceCreateInfo.handleTypes &
++                      VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT)) {
++                    mesa_loge("%s: VK_ERROR_OUT_OF_HOST_MEMORY: no sync fd created\n", __func__);
++                    return VK_ERROR_OUT_OF_HOST_MEMORY;
++                }
++                it->second.syncFd.reset();
++            }
++            const int fd = HostFenceSignaller::get().exportFence(device, pGetFdInfo->fence);
++            if (fd < 0) {
++                *pFd = -1;
++                return fd == -EMFILE || fd == -ENFILE ? VK_ERROR_TOO_MANY_OBJECTS
++                                                      : VK_ERROR_OUT_OF_HOST_MEMORY;
++            }
++            *pFd = fd;
++            return VK_SUCCESS;
++        }
++
+         // Fence is valid. We also create a new sync fd for a signaled
+         // fence, because ANGLE will use the returned fd directly to
+         // implement eglDupNativeFenceFDANDROID, where -1 is only returned

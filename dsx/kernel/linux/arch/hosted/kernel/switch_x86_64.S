@@ -68,7 +68,7 @@ SYM_FUNC_START(hosted_switch_stack)
 	popq	%rbx
 	popq	%rbp
 	movq	%rdx, %rax
-	ret
+	RET
 SYM_FUNC_END(hosted_switch_stack)
 
 /*
@@ -80,7 +80,7 @@ SYM_FUNC_START(hosted_thread_start)
 	movq	%rax, %rdi
 	call	schedule_tail
 	movq	%r13, %rdi
-	call	*%r12
+	call	__x86_indirect_thunk_r12
 	/*
 	 * A kernel thread's function returns only after it has made the task a guest process
 	 * (kernel_execve), to go and run it.

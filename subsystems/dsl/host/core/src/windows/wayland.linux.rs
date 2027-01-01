@@ -11,13 +11,13 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
-use dsl_windows_protocol::types::envelope::Body;
-use dsl_windows_protocol::types::{
+use dsx_guest_windows::types::envelope::Body;
+use dsx_guest_windows::types::{
     clip_read::What, drag_step::Step, BufferFormat, BufferFormats, BufferReleased, ClipKind,
     ClipOffer, ClipRead, DragAction, DragStep, WindowFrame, WindowImage,
 };
@@ -27,7 +27,7 @@ use dsx_window::compositor::manager_looks::earliest;
 use dsx_window::compositor::resize_queue::{DrawnFrames, ResizeQueue};
 use dsx_window::compositor::task_frames::{GpuFrame, GpuImage, GpuPlane};
 use dsx_window::compositor::wayland::offers::{
-    DropAction, GuestOffer, OfferEvent, OfferKind, OfferPart,
+    DropAction, GuestFile, GuestOffer, OfferEvent, OfferKind, OfferPart,
 };
 use dsx_window::compositor::wayland::{
     self, Desktop, DesktopNames, DesktopSetup, Events, Output, OutputRecords, Wake,
@@ -43,6 +43,7 @@ use super::buffer_link::{BufferEvent, Shows};
 use super::clips::{self, Clips, Gives, HostRead, Offer};
 use super::drag::{Drag, Told};
 use super::guests::{Guest, GuestEvent, Hears};
+use super::paths::Paths;
 use super::tasks::{self, App, Tasks, GUEST, KEY_MAPS};
 use crate::integration::menu;
 
@@ -237,15 +238,6 @@ fn drag_action(action: DropAction) -> DragAction {
     }
 }
 
-/// A file of the host's, for a guest that pastes it.
-fn open(path: &Path) -> io::Result<File> {
-    let file = File::open(path)?;
-    if file.metadata()?.is_dir() {
-        return Err(io::Error::other("a folder cannot be read as a file"));
-    }
-    Ok(file)
-}
-
 /// An image of an app's as the desktop takes it: its first plane with it, and the others.
 fn image_of(about: &WindowImage) -> Option<(GpuImage, Vec<GpuPlane>)> {
     let mut planes = about.planes.iter().map(|plane| GpuPlane {
@@ -304,6 +296,7 @@ pub struct Screen {
     guests: HashMap<u32, Guest>,
     /// Shared with the threads on which the desktop's programs paste.
     clips: Arc<Mutex<Clips>>,
+    paths: Paths,
     gives: Gives,
     /// The drag over the windows.
     drag: Option<Drag>,
@@ -312,13 +305,13 @@ pub struct Screen {
 
 impl Screen {
     /// Connects to the desktop the session names (`WAYLAND_DISPLAY`).
-    pub fn connect(door: &Door, events: Receiver<Event>) -> Result<Screen, String> {
+    pub fn connect(door: &Door, events: Receiver<Event>, paths: &Paths) -> Result<Screen, String> {
         program_names::set(NAMES);
         let (to_says, says) = channel();
         let bell = Arc::clone(&door.bell);
         let mut desktop = Desktop::connect(Events::new(to_says, bell.clone()), setup())?;
-        if !desktop.state.takes_gpu_frames() {
-            return Err("the Wayland desktop does not show what the GPU drew".to_owned());
+        if !desktop.state.takes_app_frames() {
+            return Err("the Wayland desktop does not crop what a window shows".to_owned());
         }
         let (to_offers, offers) = channel();
         desktop.state.hear_offers(to_offers);
@@ -345,7 +338,8 @@ impl Screen {
             drawn,
             tasks: Tasks::default(),
             guests: HashMap::new(),
-            clips: Arc::default(),
+            clips: Arc::new(Mutex::new(Clips::reaching(paths.clone()))),
+            paths: paths.clone(),
             gives: Gives::default(),
             drag: None,
             ended: false,
@@ -499,6 +493,15 @@ impl Screen {
                 let taken = self.desktop().state.add_app_image(image, &others, memory);
                 if let Err(why) = taken {
                     eprintln!("dsl-hostd: a buffer of an app is not shown: {why}");
+                }
+            }
+            BufferEvent::Memory(about, memory) => {
+                let is_shown = self.tasks.whose(about.display_id).is_some();
+                let Some((image, _)) = image_of(&about).filter(|_| is_shown) else {
+                    return;
+                };
+                if let Err(why) = self.desktop().state.add_app_memory(image, memory) {
+                    eprintln!("dsl-hostd: a picture of an app is not shown: {why}");
                 }
             }
             BufferEvent::Gone { display, image } => {
@@ -673,11 +676,25 @@ impl Screen {
                 return;
             }
         }
+        let distribution = self
+            .guests
+            .get(&guest)
+            .map(|guest| guest.distribution.as_str());
+        let own = self
+            .paths
+            .on_host(distribution.unwrap_or_default(), &offer.files);
+        let files = (offer.files.into_iter().zip(own))
+            .map(|(file, own)| GuestFile {
+                name: file.name,
+                at: own.map(PathBuf::from),
+                is_folder: file.folder,
+            })
+            .collect();
         let clips = Arc::clone(&self.clips);
         let given = GuestOffer {
             number,
             formats: offer.mime_types,
-            files: offer.files.into_iter().map(|file| file.name).collect(),
+            files,
             icon: offer.icon.and_then(tasks::picture_of),
             read: Box::new(move |part| {
                 let what = match part {
@@ -705,7 +722,7 @@ impl Screen {
             return;
         };
         match what {
-            HostRead::File(path) => self.gives.start(reader, &read, move || open(&path)),
+            HostRead::File(path) => self.gives.start(reader, &read, move || clips::open(&path)),
             HostRead::Format(name) => {
                 let kind = offer_kind(ClipKind::try_from(read.kind).unwrap_or_default());
                 let from = kind
@@ -721,8 +738,9 @@ impl Screen {
 mod tests {
     use super::super::guests::tests::listening;
     use super::*;
-    use dsl_windows_protocol::types::BufferPlane;
+    use dsx_guest_windows::types::BufferPlane;
     use dsx_window::input::CapturedPointer;
+    use std::path::Path;
 
     #[test]
     fn lfr5_a_file_that_is_not_there_says_so() {
@@ -732,11 +750,10 @@ mod tests {
             length: 1,
             ..Default::default()
         };
-        Gives::default().start(guest, &read, || open(Path::new("/no/such/file")));
+        Gives::default().start(guest, &read, || clips::open(Path::new("/no/such/file")));
         assert!(
             matches!(told.recv(), Ok(Body::ClipData(data)) if data.end && !data.error.is_empty())
         );
-        assert!(open(Path::new("/")).is_err());
     }
 
     #[test]

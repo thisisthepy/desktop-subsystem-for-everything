@@ -5,46 +5,6 @@ namespace Dsx.Settings.Core.Tests;
 
 public class SettingsModelTests
 {
-    /// <summary>A subsystem's program that says what a test has it say, and keeps what it was
-    /// asked to do.</summary>
-    private sealed class FakeSubsystem : ISubsystem
-    {
-        private Action<string>? _told;
-        private TaskCompletionSource<string?>? _ends;
-
-        public List<string> Asked { get; } = new();
-        public string? Refuses { get; set; }
-        public string Answers { get; set; } = "";
-        public string Version { get; set; } = "0.1.0";
-        public bool Followed => _told is not null;
-
-        public Task<string?> DoAsync(params string[] arguments)
-        {
-            Asked.Add(string.Join(" ", arguments));
-            return Task.FromResult(Refuses);
-        }
-
-        public async Task<(string Printed, string? Why)> AskAsync(params string[] arguments) =>
-            (Answers, await DoAsync(arguments));
-
-        public Task<string?> FollowAsync(Action<string> told, CancellationToken cancel)
-        {
-            _told = told;
-            _ends = new TaskCompletionSource<string?>();
-            cancel.Register(() => End(null));
-            return _ends.Task;
-        }
-
-        public void End(string? why)
-        {
-            _told = null;
-            _ends?.TrySetResult(why);
-        }
-
-        public void Say(bool unreachable, params object[] instances) =>
-            _told!(JsonSerializer.Serialize(new { version = Version, unreachable, instances }));
-    }
-
     private static object Instance(string id, string state = "running", bool sandbox = false, params object[] ports) =>
         Instance("ana", id, state, sandbox, ports);
 
@@ -64,6 +24,11 @@ public class SettingsModelTests
         },
         shares = new[] { new { name = "drives", on = false }, new { name = "Documents", on = true } },
         folders = new[] { @"D:\work" },
+        disks = new[]
+        {
+            new { disk = @"\\.\PHYSICALDRIVE1", name = "sda", places = new[] { "/media/PHYSICALDRIVE1p1" } },
+            new { disk = @"D:\a disk.vhdx", name = "sdb", places = Array.Empty<string>() },
+        },
         ports,
     };
 
@@ -82,7 +47,7 @@ public class SettingsModelTests
     private static (SettingsModel, FakeSubsystem) Opened()
     {
         var program = new FakeSubsystem();
-        var model = new SettingsModel(new Texts(UiLanguage.English), new[] { (Kind.All[0], (ISubsystem)program) });
+        var model = new SettingsModel(new Texts(UiLanguage.English), new[] { (Kind.All[0], (ISubsystem)program) }, new FakeKernels());
         model.Follow();
         return (model, program);
     }
@@ -156,6 +121,58 @@ public class SettingsModelTests
         },
     };
 
+    private static object WithDesktops(params object[] desktops) => new
+    {
+        id = "ubuntu",
+        name = "UBUNTU",
+        sandbox = false,
+        @default = true,
+        state = "running",
+        problem = "",
+        options = Array.Empty<object>(),
+        shares = Array.Empty<object>(),
+        folders = Array.Empty<string>(),
+        ports = Array.Empty<object>(),
+        desktops,
+    };
+
+    private static object Desktop(string id, bool keeps, bool added, string state, bool recommended = false) => new
+    {
+        id, name = id.ToUpperInvariant(), recommended, added, keeps_programs = keeps, state, problem = "",
+    };
+
+    [Fact]
+    public async Task x_fr39_a_desktop_is_under_its_distribution_and_says_whose_programs_it_has()
+    {
+        var (model, program) = Opened();
+        program.Say(false, Instance("zorin"),
+            WithDesktops(Desktop("zorin", false, false, "", true), Desktop("gnome", true, false, "")));
+        Assert.Equal(2, model.Instances.Count);
+        Assert.False(model.Instances[0].HasDesktops);
+        var desktops = model.Instances[1].Desktops;
+        Assert.StartsWith("Recommended\nIt has its own files.", desktops[0].Detail);
+        Assert.Equal("The programs you installed in this distribution stay available.", desktops[1].Detail);
+        await desktops[0].AddAsync();
+        await desktops[1].AddAsync();
+
+        program.Say(false, Instance("zorin"),
+            WithDesktops(Desktop("zorin", false, true, "stopped", true), Desktop("gnome", true, true, "")));
+        Assert.StartsWith("Stopped\n", desktops[0].Detail);
+        Assert.StartsWith("Added\n", desktops[1].Detail);
+        await desktops[1].RemoveAsync();
+        // Its files go with the second press, after it was said.
+        await desktops[0].RemoveAsync();
+        Assert.Equal(("Its programs and its files on this computer will be deleted.", "Delete its files"),
+            (desktops[0].Detail, desktops[0].RemoveText));
+        Assert.Equal(3, program.Asked.Count);
+        await desktops[0].RemoveAsync();
+        Assert.Equal(new[]
+        {
+            "desktop ubuntu add zorin", "desktop ubuntu add gnome", "desktop ubuntu remove gnome",
+            "desktop ubuntu remove zorin",
+        }, program.Asked);
+    }
+
     [Fact]
     public async Task x_fr38_features_are_shown_found_added_and_removed()
     {
@@ -196,6 +213,29 @@ public class SettingsModelTests
     }
 
     [Fact]
+    public async Task l_fr8_the_cuda_runtime_is_on_the_features_page_where_the_program_tells_of_it()
+    {
+        var (model, program) = Opened();
+        program.Say(false, Instance("ubuntu"));
+        var ubuntu = model.Instances[0];
+        Assert.False(ubuntu.HasGpu || ubuntu.HasFeaturesPage);
+
+        program.Say(false, new
+        {
+            id = "ubuntu", name = "UBUNTU", sandbox = false, @default = true, state = "running", problem = "",
+            options = new[] { new { name = "cuda-runtime", @switch = true, value = "on", chosen = false } },
+            shares = Array.Empty<object>(), folders = Array.Empty<string>(), ports = Array.Empty<object>(),
+        });
+        // It is there for a system that was installed whole too.
+        Assert.True(ubuntu.HasGpu && ubuntu.HasFeaturesPage && !ubuntu.Features.IsShown);
+        Assert.Empty(ubuntu.GeneralOptions);
+        var runtime = Assert.Single(ubuntu.GpuOptions);
+        Assert.Equal(("Use the CUDA runtime of Windows", true), (runtime.Title, runtime.IsOn));
+        await runtime.SetOnAsync(false);
+        Assert.Equal(new[] { "option ubuntu cuda-runtime off" }, program.Asked);
+    }
+
+    [Fact]
     public async Task x_fr37_how_much_is_to_come_is_shown_before_all_is_used_offline()
     {
         var (model, program) = Opened();
@@ -223,6 +263,20 @@ public class SettingsModelTests
         features.ShowMore();
         features.ShowMore();
         Assert.Equal((250, false), (features.Rows.Count, features.HasMore));
+    }
+
+    [Fact]
+    public async Task l_fr16_a_disk_is_shown_where_it_is_and_taken_away_by_its_name()
+    {
+        var (model, program) = Opened();
+        program.Say(false, Instance("ubuntu"));
+        var disks = model.Instances[0].AttachedDisks;
+
+        Assert.True(model.Instances[0].HasAttachedDisks);
+        Assert.Equal(new[] { "/media/PHYSICALDRIVE1p1", "/dev/sdb" }, disks.Select(one => one.Where));
+        await disks[1].DetachAsync();
+
+        Assert.Equal(new[] { @"unmount D:\a disk.vhdx" }, program.Asked);
     }
 
     [Fact]
@@ -432,6 +486,14 @@ public class SettingsModelTests
         {
             "update --check --json", "update --stop", "update --check --json", "update",
         }, program.Asked);
+
+        // Another user's distributions run, which only the program knows.
+        program.Answers = "{\"version\":\"0.1.0\",\"newer\":\"0.2.0\",\"stops\":true}";
+        await update.PressAsync();
+        Assert.Contains("shuts down", update.Description);
+        Assert.Equal("Shut down and update", update.Button);
+        await update.PressAsync();
+        Assert.Equal("update --stop", program.Asked[^1]);
 
         program.Version = "0.2.0";
         program.Answers = "{\"version\":\"0.2.0\",\"newer\":null}";

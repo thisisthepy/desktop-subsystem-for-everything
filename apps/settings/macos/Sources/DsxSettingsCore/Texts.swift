@@ -9,8 +9,11 @@ public struct Texts: Sendable {
     ]
 
     private let table: [String: String]
+    /// The one of `languages` that they are in.
+    public let language: String
 
     public init(folder: URL, language: String) {
+        self.language = language
         table = Texts.table(folder: folder, language: "en")
             .merging(Texts.table(folder: folder, language: language)) { _, own in own }
     }
