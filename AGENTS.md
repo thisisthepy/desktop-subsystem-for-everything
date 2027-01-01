@@ -153,6 +153,9 @@ This file is shared by both repositories and kept identical in them (rule 5).
    text for that library's upstream (title and body, in the upstream's own language and
    conventions), so the patch can be offered upstream at any time. The README says which
    upstream revision the patches apply to.
+7. **DSA and DSX carry one version number** (owner, 2027-01-02). When one goes up, the other
+   goes up to the same number with it. DSA's 1.x, which gets bug fixes only, counts on by
+   itself.
 
 ## Spec Driven Development
 

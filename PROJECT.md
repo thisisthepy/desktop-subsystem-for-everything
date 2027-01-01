@@ -71,7 +71,7 @@ v0.0.1은 2026-12-28에 그때의 상태 그대로 낸다(소유자 결정). 설
 | L2 파일의 내용을 호스트 파일로, 내보내기, 가져오기, 파일로 설치, 옮기기, 크기의 상한 | X-FR-6, L-FR-14, L-FR-15 | `tarballs::*`, `user_files::*`. 옛 `data.img`가 있는 배포판을 여는 것까지 | 진짜 `wsl --export`의 파일을 가져오기, 10 GiB를 지운 뒤의 공간 |
 | L4 셸에서 Windows 프로그램 실행 | L-FR-18 | `windows_programs::*` | 없음 |
 | L5 Windows의 앱 창, X 서버가 없는 배포판의 X11 앱 | L-FR-4, L-FR-5, X-FR-9 | `windows::*` | PC에서 크기 바꾸기, 배율이 다른 모니터, IME, 스냅. 시작 메뉴, 클립보드, 소리는 단위 시험만 있다 |
-| L16 배포판마다 커널 하나, DE 추가, 이름에서 "Server" 빼기 | X-FR-39, L-FR-1, L-FR-2 | 커널 둘은 `two::*`, 자기 파일을 가진 DE(Zorin OS, Wild OS)는 Windows와 Linux의 x86_64에서 실행 52586415841 | 패키지로 더하는 GNOME과 KDE의 시험은 있지만 CI에서 돌린 적이 없다 |
+| L16 배포판마다 커널 하나, DE 추가, 이름에서 "Server" 빼기 | X-FR-39, L-FR-1, L-FR-2 | 커널 둘은 `two::*`, 자기 파일을 가진 DE(Zorin OS, Wild OS)는 Windows와 Linux의 x86_64에서 실행 52586415841 | 패키지로 더하는 GNOME과 KDE의 시험은 있지만 CI에서 돌린 적이 없다. Zorin OS와 Wild OS를 시스템 위의 DE로 바꾸기(D26, 2027-01-02): 지금은 통째로 다른 파일 시스템이고 프로그램도 따로다 |
 | `dsl shell`과 셸을 여는 폴더 | L-FR-6, L-FR-12 | `l_fr6_*`, `lfr12_*` | 터미널 등록은 L3 |
 | 설정 앱 | X-FR-20 | `Test`의 실행 52618652423. 세 호스트에서 열어 그림을 남긴다 | 실제 PC |
 | 설치 프로그램 | X-FR-11, L-FR-7 | `Installer test`의 실행 52631641457: Windows x64와 Linux x86_64에서 설치, 사용, 업데이트, 제거. Linux ARM64와 macOS는 설치, 업데이트, 제거만. Windows에서는 `.wslconfig`와 WSL의 배포판 목록이 그대로인지도 본다 | Windows ARM64, 실제 PC |

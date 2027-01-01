@@ -8,7 +8,7 @@
 
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/thisisthepy/desktop-subsystem-for-everything/blob/main/LICENSE)
 
-**English** · [한국어](docs/locales/README_ko.md)
+**English** · [한국어](docs/locales/README_ko.md) · [日本語](docs/locales/README_ja.md) · [简体中文](docs/locales/README_zh-CN.md) · [繁體中文](docs/locales/README_zh-TW.md) · [Español](docs/locales/README_es.md) · [Français](docs/locales/README_fr.md) · [Deutsch](docs/locales/README_de.md) · [Português (Brasil)](docs/locales/README_pt-BR.md) · [Русский](docs/locales/README_ru.md) · [Italiano](docs/locales/README_it.md) · [Tiếng Việt](docs/locales/README_vi.md) · [Bahasa Indonesia](docs/locales/README_id.md) · [Türkçe](docs/locales/README_tr.md)
 
 </div>
 
@@ -23,9 +23,13 @@ with that system's real kernel and real libraries underneath. It sits between a 
 and a compatibility layer: it is not a virtual machine, and it does not reimplement the
 guest the way Wine does.
 
-DSX is at its first pre-release, [v0.0.1](https://github.com/thisisthepy/desktop-subsystem-for-everything/releases/tag/v0.0.1).
+**Status.** DSX is at its first pre-release, [v0.0.1](https://github.com/thisisthepy/desktop-subsystem-for-everything/releases/tag/v0.0.1).
 DSL runs Linux apps. DSW and DSG run no app yet: their installers are there to look at, and
 `dsw-kernel` and `dsg-kernel` start their kernels in a terminal.
+
+**DSA 2.0 is here.** It has a new architecture with no virtual machine: apps run as ordinary host
+processes on the real Linux kernel and use the host's own memory, files and devices. The paper on the
+architecture will be published on arXiv.
 
 ## Guests
 
@@ -37,7 +41,7 @@ DSL runs Linux apps. DSW and DSG run no app yet: their installers are there to l
   </tr>
   <tr>
     <td align="center"><sub>hosts:&nbsp;Windows,&nbsp;macOS,&nbsp;Linux,&nbsp;Android,&nbsp;WASM</sub></td>
-    <td align="center"><sub>hosts:&nbsp;Windows,&nbsp;macOS,&nbsp;Linux,&nbsp;Android</sub></td>
+    <td align="center"><sub>hosts:&nbsp;Windows,&nbsp;macOS,&nbsp;Linux,&nbsp;Android,&nbsp;WASM</sub></td>
     <td align="center"><sub>hosts:&nbsp;Windows,&nbsp;macOS,&nbsp;Linux,&nbsp;Android,&nbsp;WASM</sub></td>
   </tr>
 </table>
@@ -91,10 +95,9 @@ distribution, Ubuntu, is supported from 24.04 LTS on, and Debian and Fedora can 
 version leaves the list when its publisher ends its standard support. A distribution that comes as
 a `.wsl` file is installed with `dsl install --from-file <file>`.
 
-Each installed distribution runs on a kernel process of its own. Desktops are added to a
-distribution and share its kernel: `dsl desktop <distribution>` lists them. GNOME and KDE
-Plasma are packages of the distribution, so your programs stay available. Zorin OS Core and Wild OS (a
-beta) are for x86_64 and have a file system of their own, so programs are installed there again.
+Desktop environments (DEs) are added to an installed distribution: GNOME, KDE Plasma, Zorin OS Core and
+Wild OS (beta). `dsl desktop <distribution>` lists them. They all run on that distribution's kernel, so
+adding one starts no second kernel. Zorin OS Core and Wild OS are for x86_64 PCs.
 
 <p align="center">
   <img src=".github/assets/dsl-support.svg" alt="DSL supports Ubuntu 24.04 LTS and 26.04 LTS, Debian 13 and Fedora Linux 45" width="860">
@@ -132,6 +135,8 @@ fix in hand.
 - **Found a bug or have an idea?** [Open an issue](https://github.com/thisisthepy/desktop-subsystem-for-everything/issues/new). Say what you did and
   what happened, with the subsystem (DSL, DSW or DSG), your host system and its version, and
   the guest version.
+- **Tag who looks after it.** In a bug report, mention the person for the part it is about:
+  [@b-re-w](https://github.com/b-re-w) (DSX Core, DSA), [@sung0911](https://github.com/sung0911) (DSA), [@nrono](https://github.com/nrono) (DSW), [@jookite](https://github.com/jookite) (DSG).
 - **Want to ask first or just talk it through?** Come to the
   [Discord](https://discord.gg/MtpQnR4eQQ). Questions, what you are trying to run, and early feedback are all
   welcome there.
@@ -161,3 +166,13 @@ and iOS are trademarks of Apple Inc., registered in the U.S. and other countries
 trademark or registered trademark of Cisco in the U.S. and other countries and is used
 under license. Ubuntu is a registered trademark of Canonical Ltd. Android is a trademark
 of Google LLC. DSX is not affiliated with, endorsed by or sponsored by any of them.
+
+## Star history
+
+<a href="https://www.star-history.com/#thisisthepy/desktop-subsystem-for-everything&Date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=thisisthepy/desktop-subsystem-for-everything&type=Date&theme=dark" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=thisisthepy/desktop-subsystem-for-everything&type=Date" />
+    <img alt="Star history of thisisthepy/desktop-subsystem-for-everything" src="https://api.star-history.com/svg?repos=thisisthepy/desktop-subsystem-for-everything&type=Date" width="720" />
+  </picture>
+</a>
