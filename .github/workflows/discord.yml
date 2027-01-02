@@ -1,0 +1,55 @@
+# Tells the Discord server of new issues and new versions. The same file is in the DSA and the DSX repository.
+#
+# An issue goes to the channel of the subsystem that its form names, and gets that one's label. A version goes to
+# the general channel. GitHub starts no workflow for a release that a workflow published, so this one follows the
+# workflows that publish, and asks what was published since they began.
+#
+# The channels' webhooks are secrets: DISCORD_GENERAL, DISCORD_ISSUE_DSA, DISCORD_ISSUE_DSL, DISCORD_ISSUE_DSW and
+# DISCORD_ISSUE_DSG. One that is missing is said in the run's log, and nothing fails.
+name: Discord
+
+on:
+  issues:
+    types: [opened]
+  release:
+    types: [published]
+  workflow_run:
+    workflows: [Release, Image release]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: The number of an issue to tell of again
+      tag:
+        description: The tag of a version to tell of again
+
+permissions: {}
+
+jobs:
+  tell:
+    name: Tell the Discord server
+    if: >-
+      github.repository_owner == 'thisisthepy' &&
+      (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts/discord
+          persist-credentials: false
+      - name: Send the message
+        # What people wrote is read from the event's file, and is never a part of a command.
+        run: python3 -I .github/scripts/discord/notify.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE: ${{ inputs.issue }}
+          TAG: ${{ inputs.tag }}
+          DISCORD_GENERAL: ${{ secrets.DISCORD_GENERAL }}
+          DISCORD_ISSUE_DSA: ${{ secrets.DISCORD_ISSUE_DSA }}
+          DISCORD_ISSUE_DSL: ${{ secrets.DISCORD_ISSUE_DSL }}
+          DISCORD_ISSUE_DSW: ${{ secrets.DISCORD_ISSUE_DSW }}
+          DISCORD_ISSUE_DSG: ${{ secrets.DISCORD_ISSUE_DSG }}

@@ -1,0 +1,97 @@
+name: "📱 An app does not work"
+description: "One app does not install, start, draw or sound right."
+title: "[App] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ## 📱 Tell us about the app
+        One issue for each app, please. English and Korean are both fine. 한국어로 쓰셔도 됩니다.
+  - type: dropdown
+    id: subsystem
+    attributes:
+      label: 🧭 Which one is it?
+      description: This decides who sees the issue first.
+      options:
+        - "🤖 DSA: Android apps"
+        - "🐧 DSL: Linux distributions and apps"
+        - "🪟 DSW: Windows apps"
+        - "🍏 DSG: macOS and iOS apps"
+        - "🧩 DSX: all of them, or I am not sure"
+    validations:
+      required: true
+  - type: input
+    id: app
+    attributes:
+      label: 📦 App and its version
+      placeholder: "Spotify 9.0.12"
+    validations:
+      required: true
+  - type: input
+    id: source
+    attributes:
+      label: 🛒 Where is it from?
+      description: A store, a package, or a link to its page. Please do not upload the app itself.
+      placeholder: "Google Play"
+    validations:
+      required: true
+  - type: dropdown
+    id: trouble
+    attributes:
+      label: 🚧 What goes wrong?
+      multiple: true
+      options:
+        - It does not install
+        - It does not start, or it closes by itself
+        - It is drawn wrong
+        - It is slow
+        - Sound, microphone or camera
+        - Keyboard, mouse or touch
+        - Signing in
+        - Something else
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: 💥 What happened?
+      description: What you did, what you saw, and a screenshot if there is something to see.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: 🏷️ Version
+      description: "From **Settings > About**, or from `dsa --version`, `dsl --version`, `dsw --version` or `dsg --version`."
+      placeholder: "1.1.2"
+    validations:
+      required: true
+  - type: dropdown
+    id: host
+    attributes:
+      label: 💻 Your computer runs
+      options:
+        - Windows 11
+        - Windows 10
+        - Linux
+        - macOS
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: 🔧 Processor, graphics card and memory
+      placeholder: "Ryzen 7 7840U, Radeon 780M, 32 GB"
+  - type: textarea
+    id: logs
+    attributes:
+      label: 📜 Logs
+      description: Drop the diagnostics file here, or paste the lines that matter. Look through them for anything private first.
+  - type: checkboxes
+    id: looked
+    attributes:
+      label: ✅ Before you send it
+      options:
+        - label: I looked through the open issues, and this one is not there yet.
+          required: true

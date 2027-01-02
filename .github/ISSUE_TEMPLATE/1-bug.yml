@@ -1,0 +1,90 @@
+name: "🐞 Something is broken"
+description: "A crash, a wrong picture, or something that does not do what it says."
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ## 🐞 Let us find it together
+        The more exactly we can repeat what you saw, the sooner it is fixed. English and Korean are both fine. 한국어로 쓰셔도 됩니다.
+  - type: dropdown
+    id: subsystem
+    attributes:
+      label: 🧭 Which one is it?
+      description: This decides who sees the issue first.
+      options:
+        - "🤖 DSA: Android apps"
+        - "🐧 DSL: Linux distributions and apps"
+        - "🪟 DSW: Windows apps"
+        - "🍏 DSG: macOS and iOS apps"
+        - "🧩 DSX: all of them, or I am not sure"
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: 💥 What happened?
+      description: A screenshot or a short video helps a lot. Drag it into this box.
+      placeholder: The window turns black when I drag it to my second monitor.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 👣 How can we see it ourselves?
+      value: |
+        1. 
+        2. 
+        3. 
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 🎯 What did you expect?
+      placeholder: The window keeps its picture on both monitors.
+  - type: input
+    id: version
+    attributes:
+      label: 🏷️ Version
+      description: "From **Settings > About**, or from `dsa --version`, `dsl --version`, `dsw --version` or `dsg --version`."
+      placeholder: "1.1.2"
+    validations:
+      required: true
+  - type: dropdown
+    id: host
+    attributes:
+      label: 💻 Your computer runs
+      options:
+        - Windows 11
+        - Windows 10
+        - Linux
+        - macOS
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: 🔧 Processor, graphics card and memory
+      placeholder: "Ryzen 7 7840U, Radeon 780M, 32 GB"
+  - type: dropdown
+    id: since
+    attributes:
+      label: 🕰️ Did it work before?
+      options:
+        - It never worked for me
+        - It worked in an earlier version
+        - I do not know
+  - type: textarea
+    id: logs
+    attributes:
+      label: 📜 Logs
+      description: Drop the diagnostics file here, or paste the lines that matter. Look through them for anything private first.
+  - type: checkboxes
+    id: looked
+    attributes:
+      label: ✅ Before you send it
+      options:
+        - label: I looked through the open issues, and this one is not there yet.
+          required: true

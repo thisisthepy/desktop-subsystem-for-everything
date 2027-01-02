@@ -1,0 +1,53 @@
+name: "✨ I have an idea"
+description: "Something new, or something that could be better."
+title: "[Feature Request] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ## ✨ What would make it better?
+        Start with what you want to get done. There may be more than one way to get you there. English and Korean are both fine. 한국어로 쓰셔도 됩니다.
+  - type: dropdown
+    id: subsystem
+    attributes:
+      label: 🧭 Which one is it?
+      description: This decides who sees the issue first.
+      options:
+        - "🤖 DSA: Android apps"
+        - "🐧 DSL: Linux distributions and apps"
+        - "🪟 DSW: Windows apps"
+        - "🍏 DSG: macOS and iOS apps"
+        - "🧩 DSX: all of them, or I am not sure"
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: 🌱 What do you want to do?
+      placeholder: I want to drag a photo from a folder straight into a chat.
+    validations:
+      required: true
+  - type: textarea
+    id: how
+    attributes:
+      label: 💡 How could it work?
+      description: A sketch, a picture or a link to something that does it well.
+  - type: textarea
+    id: now
+    attributes:
+      label: 🩹 What do you do until then?
+  - type: checkboxes
+    id: help
+    attributes:
+      label: 🙌 Would you like to help?
+      options:
+        - label: I can test it.
+        - label: I would like to write it myself.
+  - type: checkboxes
+    id: looked
+    attributes:
+      label: ✅ Before you send it
+      options:
+        - label: I looked through the open issues, and this one is not there yet.
+          required: true
