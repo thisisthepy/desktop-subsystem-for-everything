@@ -1,11 +1,11 @@
 # Tells the Discord server of new issues and new versions. The same file is in the DSA and the DSX repository.
 #
-# An issue goes to the channel of the subsystem that its form names, and gets that one's label. A version goes to
-# the general channel. GitHub starts no workflow for a release that a workflow published, so this one follows the
+# An issue goes to the channel of the subsystem that its form names, and gets that one's label. One that is of all of
+# them goes to the general channel, by a webhook of its own with the face of an issue. A version goes there as well. GitHub starts no workflow for a release that a workflow published, so this one follows the
 # workflows that publish, and asks what was published since they began.
 #
-# The channels' webhooks are secrets: DISCORD_GENERAL, DISCORD_ISSUE_DSA, DISCORD_ISSUE_DSL, DISCORD_ISSUE_DSW and
-# DISCORD_ISSUE_DSG. One that is missing is said in the run's log, and nothing fails.
+# The channels' webhooks are secrets: DISCORD_GENERAL, DISCORD_ISSUE_DSA, DISCORD_ISSUE_DSL, DISCORD_ISSUE_DSW,
+# DISCORD_ISSUE_DSG and DISCORD_ISSUE_DSX. One that is missing is said in the run's log, and nothing fails.
 name: Discord
 
 on:
@@ -53,3 +53,4 @@ jobs:
           DISCORD_ISSUE_DSL: ${{ secrets.DISCORD_ISSUE_DSL }}
           DISCORD_ISSUE_DSW: ${{ secrets.DISCORD_ISSUE_DSW }}
           DISCORD_ISSUE_DSG: ${{ secrets.DISCORD_ISSUE_DSG }}
+          DISCORD_ISSUE_DSX: ${{ secrets.DISCORD_ISSUE_DSX }}

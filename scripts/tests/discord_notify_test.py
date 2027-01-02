@@ -26,6 +26,9 @@ class Messages(unittest.TestCase):
             text = form.read_text(encoding="utf-8")
             choices = re.findall(r'^ +- "(.+: .+)"$', text, re.M)
             self.assertEqual([notify.message_of_issue(issue(filled(choice)), DSX)[0] for choice in choices], ["DSA", "DSL", "DSW", "DSG", "DSX"], form.name)
+            workflow = (ROOT / ".github/workflows/discord.yml").read_text(encoding="utf-8")
+            for which in notify.SUBSYSTEMS:
+                self.assertIn(f"DISCORD_ISSUE_{which}: ${{{{ secrets.DISCORD_ISSUE_{which} }}}}", workflow)
             for asked in ("Which one is it?", "Version" if "feature" not in form.name else "What do you want to do?"):
                 self.assertRegex(text, rf"label: .*{re.escape(asked)}", form.name)
 

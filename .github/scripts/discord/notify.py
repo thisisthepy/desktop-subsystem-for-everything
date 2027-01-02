@@ -120,7 +120,7 @@ def tell_issue(issue, repository):
         github(f"repos/{repository}/issues/{issue['number']}/labels", {"labels": [which.lower()]})
     except urllib.error.HTTPError as error:
         print(f"::warning::The label {which.lower()} was not added: {error.code}")
-    return send("GENERAL" if which == "DSX" else f"ISSUE_{which}", message)
+    return send(f"ISSUE_{which}", message)
 
 
 def main():
